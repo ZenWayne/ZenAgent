@@ -24,6 +24,7 @@ using json = nlohmann::json;
 std::string McpErrorJson(std::string_view message) {
   json err = {
       {"isError", true},
+      {"transportError", true},
       {"content", json::array({json::object({
                        {"type", "text"},
                        {"text", std::string(message)},
