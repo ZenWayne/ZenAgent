@@ -236,6 +236,39 @@ TEST(BuildRequestBodyTest, StrictToolsOnlyForDeepSeekFamily) {
   EXPECT_EQ(other.find(R"("additionalProperties":false)"), std::string::npos);
 }
 
+TEST(BuildRequestBodyTest, StrictToolsNormalizeObjectsInNullableArrays) {
+  ChatConversationOptions opts;
+  opts.tools_json = R"json([
+    {"type":"function","function":{"name":"update_entries","parameters":{
+      "type":"object","properties":{
+        "entries":{"anyOf":[{"type":"array","items":{"type":"object",
+          "properties":{"id":{"type":"integer"},"enabled":{"type":"boolean","default":true}},
+          "required":["id"]}},{"type":"null"}]},
+        "files":{"anyOf":[{"type":"array","items":{"type":"object",
+          "properties":{"filename":{"type":"string","default":""},
+                        "content":{"type":"string","default":"","minLength":1}}}},
+          {"type":"null"}]}
+      }
+    }}}
+  ])json";
+
+  const auto body = json::parse(
+      BuildRequestBody("deepseek-v4-flash", opts, {}, true, true));
+  const auto& function = body.at("tools").at(0).at("function");
+  EXPECT_EQ(function.at("strict"), true);
+  const auto& properties = function.at("parameters").at("properties");
+  const auto& entry_variants = properties.at("entries").at("anyOf");
+  const auto& entry = entry_variants.at(0).at("items");
+  EXPECT_EQ(entry.value("required", json::array()), json::array({"enabled", "id"}));
+  EXPECT_EQ(entry.value("additionalProperties", true), false);
+  EXPECT_EQ(entry_variants.at(1), (json{{"type", "null"}}));
+
+  const auto& file = properties.at("files").at("anyOf").at(0).at("items");
+  EXPECT_EQ(file.value("required", json::array()), json::array({"content", "filename"}));
+  EXPECT_EQ(file.value("additionalProperties", true), false);
+  EXPECT_FALSE(file.at("properties").at("content").contains("minLength"));
+}
+
 TEST(BuildRequestBodyTest, EmptyObjectFallsBackNonStrict) {
   // batch_update_shots.updates[] is {"type":"object","additionalProperties":
   // true} — DeepSeek strict rejects ANY object with no properties

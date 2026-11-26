@@ -328,28 +328,31 @@ json NormalizeStrictSchema(json func) {
   }
   func["strict"] = true;
   if (func.contains("parameters") && func["parameters"].is_object()) {
-    std::function<void(json&)> recurse = [&](json& p) -> void {
-      if (!p.is_object()) return;
-      if (p.contains("properties") && p["properties"].is_object()) {
-        std::vector<std::string> req;
-        for (auto& [key, val] : p["properties"].items()) {
-          req.push_back(key);
-          // Delete DeepSeek-unsupported validation keywords from every
-          // property node (strict schema validation rejects them).
-          if (val.is_object()) {
-            for (const char* k : {"minLength", "maxLength", "minItems",
+    std::function<void(json&)> recurse = [&](json& schema) -> void {
+      if (!schema.is_object()) return;
+      for (const char* keyword : {"minLength", "maxLength", "minItems",
                                   "maxItems"}) {
-              val.erase(k);
-            }
-            if (val.value("type", "") == "object") recurse(val);
-            if (val.contains("items") && val["items"].is_object()) {
-              recurse(val["items"]);
-            }
-          }
-        }
-        p["required"] = req;
+        schema.erase(keyword);
       }
-      p["additionalProperties"] = false;
+      if (auto properties = schema.find("properties");
+          properties != schema.end() && properties->is_object()) {
+        std::vector<std::string> required;
+        for (auto& [name, property] : properties->items()) {
+          required.push_back(name);
+          recurse(property);
+        }
+        schema["required"] = required;
+        schema["additionalProperties"] = false;
+      }
+      if (auto items = schema.find("items"); items != schema.end()) {
+        recurse(*items);
+      }
+      // Nullable fields can hide schemas behind a union. Walk schema branches
+      // without interpreting defaults and examples as schemas.
+      if (auto variants = schema.find("anyOf");
+          variants != schema.end() && variants->is_array()) {
+        for (auto& variant : *variants) recurse(variant);
+      }
     };
     recurse(func["parameters"]);
   }
