@@ -77,6 +77,19 @@ absl::Status ValidateForkableHistory(const std::vector<json>& messages) {
   return absl::OkStatus();
 }
 
+bool ContainsImageUrl(const std::vector<json>& messages) {
+  for (const auto& message : messages) {
+    auto content = message.find("content");
+    if (content == message.end() || !content->is_array()) continue;
+    for (const auto& part : *content) {
+      if (part.is_object() && part.contains("type") && part["type"] == "image_url") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 class OpenAiConversation : public IConversation {
  public:
   OpenAiConversation(OpenAiOptions opts, net::IHttpClient& http,
@@ -131,7 +144,6 @@ class OpenAiConversation : public IConversation {
 
       // image_ref 只存 key；每次发请求前现解析成 URL，只改发出去的副本。
       std::vector<json> wire_storage;
-      const std::vector<json>* wire = &messages_;
       if (auto keys = CollectImageRefKeys(messages_); !keys.empty()) {
         absl::Status fail;
         std::vector<std::string> missing;
@@ -143,7 +155,6 @@ class OpenAiConversation : public IConversation {
             fail = urls.status();
           } else {
             wire_storage = SubstituteImageRefs(messages_, *urls, &missing);
-            wire = &wire_storage;
           }
         }
         if (fail.ok() && !missing.empty()) {
@@ -160,10 +171,19 @@ class OpenAiConversation : public IConversation {
         }
       }
 
-      req.body = BuildRequestBody(opts_.model, conv_opts_, *wire,
+      if (wire_storage.empty()) wire_storage = messages_;
+      const bool vision = !opts_.vision_model.empty() && ContainsImageUrl(wire_storage);
+      const ToolHistoryOrigin origin{
+          vision ? opts_.vision_model_family : opts_.model_family,
+          opts_.history_route.empty() ? opts_.base_url : opts_.history_route,
+          vision ? opts_.vision_model : opts_.model};
+      if (auto status = AdaptToolHistory(origin, wire_storage); !status.ok()) {
+        co_return status;
+      }
+      req.body = BuildRequestBody(origin.model, conv_opts_, wire_storage,
                                   /*stream=*/true, opts_.strict_tools);
 
-      StreamAccumulator acc(opts_.provider);
+      StreamAccumulator acc(opts_.provider, origin.family);
       bool emitted = false;
       auto status = co_await http_.PostSse(
           req,
@@ -183,7 +203,10 @@ class OpenAiConversation : public IConversation {
         // HTTP is stateless, unlike the on-device engine.
         auto assistant = ToOpenAiMessages(canonical);
         if (assistant.ok()) {
-          for (auto& m : *assistant) messages_.push_back(std::move(m));
+          for (auto& m : *assistant) {
+            acc.SaveToolHistory(origin, m);
+            messages_.push_back(std::move(m));
+          }
         }
         co_return canonical;
       }

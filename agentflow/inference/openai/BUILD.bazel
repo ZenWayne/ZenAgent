@@ -10,6 +10,16 @@ cc_library(
 )
 
 cc_library(
+    name = "tool_history",
+    srcs = ["tool_history.cc"],
+    hdrs = ["tool_history.h"],
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "message_map",
     srcs = ["message_map.cc"],
     hdrs = ["message_map.h"],
@@ -27,7 +37,7 @@ cc_library(
     name = "stream_accumulator",
     srcs = ["stream_accumulator.cc"],
     hdrs = ["stream_accumulator.h"],
-    deps = [":token_usage", "@nlohmann_json//:json"],
+    deps = [":token_usage", ":tool_history", "@nlohmann_json//:json"],
 )
 
 cc_library(
@@ -38,6 +48,7 @@ cc_library(
         ":message_map",
         ":stream_accumulator",
         ":token_usage",
+        ":tool_history",
         "//agentflow/inference:chat_backend",
         "//agentflow/net:http_client",
         "@abseil-cpp//absl/status",

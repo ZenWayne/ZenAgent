@@ -75,6 +75,9 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
       if (tc.contains("index") && !tc["index"].is_number_integer()) continue;
       const int index = tc.contains("index") ? tc["index"].get<int>() : 0;
       PartialCall& call = calls_[index];
+      if (auto metadata = ReadToolHistoryMetadata(family_, tc); !metadata.is_null()) {
+        call.history_metadata = std::move(metadata);
+      }
       // id and name appear only in this index's FIRST frame; never overwrite
       // them with a later frame's absent value.
       if (tc.contains("id") && tc["id"].is_string()) {
@@ -93,6 +96,20 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
     }
   }
   return text_delta;
+}
+
+void StreamAccumulator::SaveToolHistory(const ToolHistoryOrigin& origin,
+                                        json& assistant) const {
+  if (calls_.empty()) return;
+  assistant[kToolHistoryOrigin] = EncodeToolHistoryOrigin(origin);
+  auto& tool_calls = assistant.at("tool_calls");
+  size_t position = 0;
+  for (const auto& [index, call] : calls_) {
+    if (!call.history_metadata.is_null()) {
+      tool_calls.at(position)[kToolHistoryMetadata] = call.history_metadata;
+    }
+    ++position;
+  }
 }
 
 std::string StreamAccumulator::Canonical() const {

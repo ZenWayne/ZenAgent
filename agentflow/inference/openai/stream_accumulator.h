@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "agentflow/inference/openai/token_usage.h"
+#include "agentflow/inference/openai/tool_history.h"
 
 namespace agentflow::openai {
 
@@ -22,8 +23,9 @@ namespace agentflow::openai {
 // keep-alive must not abort a half-finished answer.
 class StreamAccumulator {
  public:
-  explicit StreamAccumulator(UsageProvider provider = UsageProvider::kOpenAi)
-      : provider_(provider) {}
+  explicit StreamAccumulator(UsageProvider provider = UsageProvider::kOpenAi,
+                             ModelFamily family = ModelFamily::kGeneric)
+      : provider_(provider), family_(family) {}
 
   // Feeds one SSE data payload (already stripped; never "[DONE]").
   // Returns the text delta this frame contained, or "" if it carried none.
@@ -32,13 +34,19 @@ class StreamAccumulator {
   // The canonical assistant JSON for everything fed so far.
   std::string Canonical() const;
 
+  // Adds private continuation metadata to the assistant message kept in history.
+  void SaveToolHistory(const ToolHistoryOrigin& origin,
+                       nlohmann::json& assistant) const;
+
  private:
   UsageProvider provider_;
+  ModelFamily family_;
 
   struct PartialCall {
     std::string id;
     std::string name;
     std::string arguments;
+    nlohmann::json history_metadata;
   };
 
   std::string text_;

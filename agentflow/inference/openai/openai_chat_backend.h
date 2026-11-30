@@ -10,10 +10,9 @@
 #include "agentflow/inference/chat_backend.h"
 #include "agentflow/net/http_client.h"
 #include "agentflow/inference/openai/token_usage.h"
+#include "agentflow/inference/openai/tool_history.h"
 
 namespace agentflow::openai {
-
-enum class ModelFamily { kGeneric, kGemini3, kGemini4 };
 
 struct OpenAiOptions {
   // Without a trailing slash; "/chat/completions" is appended.
@@ -28,6 +27,11 @@ struct OpenAiOptions {
   std::string model;
   UsageProvider provider = UsageProvider::kOpenAi;
   ModelFamily model_family = ModelFamily::kGeneric;
+  std::string vision_model;
+  ModelFamily vision_model_family = ModelFamily::kGeneric;
+  // Logical route identity, so signatures stay within a compatible endpoint/model.
+  // When omitted, the base URL identifies the route.
+  std::string history_route;
 
   // Total attempts, not retries-after-the-first. 1 disables retrying.
   int max_retries = 3;

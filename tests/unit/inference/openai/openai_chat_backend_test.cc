@@ -95,6 +95,124 @@ TEST(OpenAiChatBackendTest, Gemini4ContinuesWithTheOriginalToolSignature) {
   EXPECT_EQ(messages[3].at("content"), "two");
 }
 
+std::string ToolHistoryFrame(const std::string& id,
+                             const std::string& signature = "") {
+  json tool{{"index", 0}, {"id", id}, {"type", "function"},
+            {"function", {{"name", "lookup"}, {"arguments", "{}"}}}};
+  if (!signature.empty()) {
+    tool["extra_content"] = {{"google", {{"thought_signature", signature}}}};
+  }
+  return json{{"choices", json::array({{{"delta", {
+      {"tool_calls", json::array({tool})}}}, {"finish_reason", "tool_calls"}}})}}.dump();
+}
+
+std::string ToolHistoryResult(const std::string& id) {
+  return json{{"role", "tool"}, {"content", json::array({
+      {{"id", id}, {"response", {{"value", "found"}}}}})}}.dump();
+}
+
+TEST(OpenAiChatBackendTest, GeminiAdaptsForeignCallsAndKeepsOriginalSignaturesAcrossSwitches) {
+  asio::io_context io;
+  testing::FakeHttpClient generic_http({
+      {.frames = {ToolHistoryFrame("foreign")}}, {.frames = {TextFrame("ok")}}});
+  testing::FakeHttpClient gemini_http({
+      {.frames = {ToolHistoryFrame("native", "gemini-signature")}},
+      {.frames = {TextFrame("finished")}}});
+  auto generic = OpenAiChatBackend::Create(TestOptions(), generic_http);
+  auto opts = TestOptions();
+  opts.model = "gemini-alias";
+  opts.model_family = ModelFamily::kGemini4;
+  auto gemini = OpenAiChatBackend::Create(opts, gemini_http);
+  auto source = generic->CreateConversation({});
+  auto target = gemini->CreateConversation({});
+  CancelSource cancel;
+  const auto token = cancel.Token();
+  const std::string continue_tools = R"({"role":"tool","content":[]})";
+  ASSERT_TRUE(Send(*source, R"({"role":"user","content":"look up"})", io, token).response.ok());
+  ASSERT_TRUE(source->AppendToolResults(ToolHistoryResult("foreign")).ok());
+  auto history = source->ExportHistory();
+  ASSERT_TRUE(history.ok()) << history.status();
+  ASSERT_TRUE(target->ImportHistory(*history).ok());
+  ASSERT_TRUE(Send(*target, continue_tools, io, token).response.ok());
+  ASSERT_TRUE(target->AppendToolResults(ToolHistoryResult("native")).ok());
+
+  history = target->ExportHistory();
+  ASSERT_TRUE(history.ok()) << history.status();
+  auto back_to_generic = generic->CreateConversation({});
+  ASSERT_TRUE(back_to_generic->ImportHistory(*history).ok());
+  ASSERT_TRUE(Send(*back_to_generic, continue_tools, io, token).response.ok());
+  const auto generic_wire = generic_http.requests().at(1).body;
+  EXPECT_EQ(generic_wire.find("gemini-signature"), std::string::npos);
+  EXPECT_EQ(generic_wire.find("_agentflow_tool"), std::string::npos);
+
+  history = back_to_generic->ExportHistory();
+  ASSERT_TRUE(history.ok()) << history.status();
+  auto back_to_gemini = gemini->CreateConversation({});
+  ASSERT_TRUE(back_to_gemini->ImportHistory(*history).ok());
+  ASSERT_TRUE(Send(*back_to_gemini, continue_tools, io, token).response.ok());
+
+  const auto wire = json::parse(gemini_http.requests().at(1).body).at("messages");
+  auto signature = [](const json& message) {
+    return message.at("tool_calls").at(0).at("extra_content").at("google").at("thought_signature");
+  };
+  EXPECT_EQ(signature(wire.at(1)), "skip_thought_signature_validator");
+  EXPECT_EQ(wire.at(2).at("tool_call_id"), "foreign");
+  EXPECT_EQ(signature(wire.at(3)), "gemini-signature");
+  EXPECT_EQ(wire.at(4).at("tool_call_id"), "native");
+}
+
+TEST(OpenAiChatBackendTest, GeminiRejectsMissingNativeSignatureWithoutDiscardingTheResult) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {ToolHistoryFrame("native")}}, {.frames = {TextFrame("next turn")}}});
+  auto opts = TestOptions();
+  opts.model_family = ModelFamily::kGemini3;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  auto conv = backend->CreateConversation({});
+  CancelSource cancel;
+  const auto token = cancel.Token();
+  ASSERT_TRUE(Send(*conv, R"({"role":"user","content":"look up"})", io, token).response.ok());
+  const auto rejected = Send(*conv, ToolHistoryResult("native"), io, token);
+  EXPECT_EQ(rejected.response.status().code(), absl::StatusCode::kFailedPrecondition);
+  EXPECT_EQ(http.attempts(), 1);
+  ASSERT_TRUE(Send(*conv, R"({"role":"user","content":"try a new turn"})", io, token).response.ok());
+  const auto wire = json::parse(http.requests().at(1).body).at("messages");
+  EXPECT_FALSE(wire.at(1).at("tool_calls").at(0).contains("extra_content"));
+  EXPECT_EQ(wire.at(2).at("tool_call_id"), "native");
+  EXPECT_EQ(wire.at(2).at("content"), "found");
+}
+
+TEST(OpenAiChatBackendTest, VisionOverrideChoosesTheFamilyBeforeEncodingHistory) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame("plain")}},
+      {.frames = {ToolHistoryFrame("visual", "vision-signature")}},
+      {.frames = {TextFrame("vision done")}}});
+  auto opts = TestOptions();
+  opts.vision_model = "gemini-vision";
+  opts.vision_model_family = ModelFamily::kGemini4;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conversation_opts;
+  conversation_opts.image_ref_resolver = [](std::vector<std::string>)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    co_return std::map<std::string, std::string>{{"photo", "https://example.com/photo.png"}};
+  };
+  auto conv = backend->CreateConversation(conversation_opts);
+  CancelSource cancel;
+  const auto token = cancel.Token();
+  ASSERT_TRUE(Send(*conv, R"({"role":"user","content":"hello"})", io, token).response.ok());
+  ASSERT_TRUE(Send(*conv,
+      R"({"role":"user","content":[{"type":"text","text":"check photo"},{"type":"image_ref","key":"photo"}]})",
+      io, token).response.ok());
+  ASSERT_TRUE(Send(*conv, ToolHistoryResult("visual"), io, token).response.ok());
+  EXPECT_EQ(json::parse(http.requests().at(0).body).at("model"), "test-model");
+  EXPECT_EQ(json::parse(http.requests().at(1).body).at("model"), "gemini-vision");
+  const auto wire = json::parse(http.requests().at(2).body);
+  EXPECT_EQ(wire.at("model"), "gemini-vision");
+  EXPECT_EQ(wire.at("messages").at(3).at("tool_calls").at(0).at("extra_content")
+                .at("google").at("thought_signature"), "vision-signature");
+}
+
 TEST(OpenAiChatBackendTest, SetModelPreservesHistoryAndToolsAndIsolatesConversations) {
   asio::io_context io;
   testing::FakeHttpClient http({{.frames = {TextFrame("first")}},
