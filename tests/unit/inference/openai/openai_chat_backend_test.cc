@@ -60,6 +60,41 @@ SendResult Send(IConversation& conv, const std::string& message_json,
   return r;
 }
 
+TEST(OpenAiChatBackendTest, Gemini4ContinuesWithTheOriginalToolSignature) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {
+          R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","type":"function","function":{"name":"lookup","arguments":"{"},"extra_content":{"google":{"thought_signature":"original-signature"}}},{"index":1,"id":"second","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]})",
+          R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]})"}},
+      {.frames = {TextFrame("done")}},
+  });
+  auto opts = TestOptions();
+  opts.model_family = ModelFamily::kGemini4;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+  CancelSource cancel;
+  const auto first = Send(*conv, R"({"role":"user","content":"find both"})", io, cancel.Token());
+  ASSERT_TRUE(first.response.ok()) << first.response.status();
+  EXPECT_EQ(first.response->find("original-signature"), std::string::npos);
+  const auto second = Send(
+      *conv, R"({"role":"tool","content":[{"id":"first","response":{"value":"one"}},{"id":"second","response":{"value":"two"}}]})",
+      io, cancel.Token());
+  ASSERT_TRUE(second.response.ok()) << second.response.status();
+  ASSERT_EQ(http.requests().size(), 2u);
+  const auto messages = json::parse(http.requests()[1].body).at("messages");
+  const auto calls = messages.at(1).at("tool_calls");
+  ASSERT_EQ(calls.size(), 2u);
+  EXPECT_EQ(calls[0].at("function").at("arguments"), "{}");
+  ASSERT_TRUE(calls[0].contains("extra_content"));
+  EXPECT_EQ(calls[0].at("extra_content").at("google").at("thought_signature"),
+            "original-signature");
+  EXPECT_FALSE(calls[1].contains("extra_content"));
+  EXPECT_EQ(messages[2].at("tool_call_id"), "first");
+  EXPECT_EQ(messages[2].at("content"), "one");
+  EXPECT_EQ(messages[3].at("tool_call_id"), "second");
+  EXPECT_EQ(messages[3].at("content"), "two");
+}
+
 TEST(OpenAiChatBackendTest, SetModelPreservesHistoryAndToolsAndIsolatesConversations) {
   asio::io_context io;
   testing::FakeHttpClient http({{.frames = {TextFrame("first")}},

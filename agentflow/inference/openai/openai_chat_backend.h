@@ -13,6 +13,8 @@
 
 namespace agentflow::openai {
 
+enum class ModelFamily { kGeneric, kGemini3, kGemini4 };
+
 struct OpenAiOptions {
   // Without a trailing slash; "/chat/completions" is appended.
   // e.g. "https://api.deepseek.com/v1", "http://127.0.0.1:11434/v1".
@@ -25,6 +27,7 @@ struct OpenAiOptions {
   std::string api_key;
   std::string model;
   UsageProvider provider = UsageProvider::kOpenAi;
+  ModelFamily model_family = ModelFamily::kGeneric;
 
   // Total attempts, not retries-after-the-first. 1 disables retrying.
   int max_retries = 3;
