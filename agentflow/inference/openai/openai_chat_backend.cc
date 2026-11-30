@@ -180,8 +180,10 @@ class OpenAiConversation : public IConversation {
       if (auto status = AdaptToolHistory(origin, wire_storage); !status.ok()) {
         co_return status;
       }
-      req.body = BuildRequestBody(origin.model, conv_opts_, wire_storage,
-                                  /*stream=*/true, opts_.strict_tools);
+      // Vision routing historically changed the model on the wire after
+      // tool schema encoding. Keep that schema behavior for vision aliases.
+      req.body = BuildRequestBody(opts_.model, conv_opts_, wire_storage,
+                                  /*stream=*/true, opts_.strict_tools, origin.model);
 
       StreamAccumulator acc(opts_.provider, origin.family);
       bool emitted = false;

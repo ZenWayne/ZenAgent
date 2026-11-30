@@ -64,7 +64,8 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages);
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
-                              bool stream, bool strict_tools = false);
+                              bool stream, bool strict_tools = false,
+                              std::string_view model_override = {});
 
 // Converts a NON-streaming /v1/chat/completions response body into canonical
 // assistant JSON. (The streaming path uses StreamAccumulator instead.)

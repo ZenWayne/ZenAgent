@@ -364,9 +364,10 @@ bool IsDeepSeekFamily(std::string_view model) {
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
-                              bool stream, bool strict_tools) {
+                              bool stream, bool strict_tools,
+                              std::string_view model_override) {
   json body;
-  body["model"] = std::string(model);
+  body["model"] = model_override.empty() ? model : model_override;
   body["messages"] = messages;
   body["stream"] = stream;
   // Billing needs each call's token usage. A non-streaming response always

@@ -213,6 +213,32 @@ TEST(OpenAiChatBackendTest, VisionOverrideChoosesTheFamilyBeforeEncodingHistory)
                 .at("google").at("thought_signature"), "vision-signature");
 }
 
+TEST(OpenAiChatBackendTest, VisionAliasKeepsDeepSeekStrictToolSchemas) {
+  asio::io_context io;
+  testing::FakeHttpClient http({{.frames = {TextFrame("vision done")}}});
+  auto opts = TestOptions();
+  opts.model = "deepseek-v4-pro";
+  opts.vision_model = "custom-vision-deployment";
+  opts.strict_tools = true;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conversation_opts;
+  conversation_opts.tools_json = R"([{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}])";
+  conversation_opts.image_ref_resolver = [](std::vector<std::string>)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    co_return std::map<std::string, std::string>{{"photo", "https://example.com/photo.png"}};
+  };
+  auto conv = backend->CreateConversation(conversation_opts);
+  CancelSource cancel;
+  ASSERT_TRUE(Send(*conv,
+      R"({"role":"user","content":[{"type":"text","text":"check photo"},{"type":"image_ref","key":"photo"}]})",
+      io, cancel.Token()).response.ok());
+  const auto wire = json::parse(http.requests().at(0).body);
+  EXPECT_EQ(wire.at("model"), "custom-vision-deployment");
+  const auto& tool = wire.at("tools").at(0).at("function");
+  EXPECT_EQ(tool.value("strict", false), true);
+  EXPECT_EQ(tool.at("parameters").at("required"), json::array({"query"}));
+}
+
 TEST(OpenAiChatBackendTest, SetModelPreservesHistoryAndToolsAndIsolatesConversations) {
   asio::io_context io;
   testing::FakeHttpClient http({{.frames = {TextFrame("first")}},
