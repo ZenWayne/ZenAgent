@@ -10,7 +10,7 @@
 
 namespace agentflow::openai {
 
-enum class ModelFamily { kGeneric, kGemini3, kGemini4 };
+enum class ModelFamily { kGeneric, kGemini3, kGemini4, kDeepSeek };
 
 std::optional<ModelFamily> ParseModelFamily(std::string_view name);
 

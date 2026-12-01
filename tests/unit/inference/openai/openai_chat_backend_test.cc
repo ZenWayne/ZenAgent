@@ -161,6 +161,49 @@ TEST(OpenAiChatBackendTest, GeminiAdaptsForeignCallsAndKeepsOriginalSignaturesAc
   EXPECT_EQ(wire.at(4).at("tool_call_id"), "native");
 }
 
+TEST(OpenAiChatBackendTest, DeepSeekContinuesForeignToolsWithEmptyReasoning) {
+  asio::io_context io;
+  testing::FakeHttpClient gemini_http({
+      {.frames = {ToolHistoryFrame("foreign", "vertex-signature")}}});
+  testing::FakeHttpClient deepseek_http({
+      {.frames = {
+          ToolHistoryFrame("native"),
+          R"({"choices":[{"delta":{"reasoning_content":"native reasoning"}}]})"}},
+      {.frames = {TextFrame("done")}},
+      {.frames = {TextFrame("next turn")}}});
+  auto gemini_opts = TestOptions();
+  gemini_opts.model_family = ModelFamily::kGemini4;
+  auto deepseek_opts = TestOptions();
+  deepseek_opts.model_family = ModelFamily::kDeepSeek;
+  auto gemini = OpenAiChatBackend::Create(gemini_opts, gemini_http);
+  auto deepseek = OpenAiChatBackend::Create(deepseek_opts, deepseek_http);
+  auto source = gemini->CreateConversation({});
+  ChatConversationOptions options;
+  options.tools_json = R"([{"type":"function","function":{"name":"lookup"}}])";
+  auto target = deepseek->CreateConversation(options);
+  CancelSource cancel;
+  const auto token = cancel.Token();
+  ASSERT_TRUE(Send(*source, R"({"role":"user","content":"look up"})", io, token).response.ok());
+  ASSERT_TRUE(source->AppendToolResults(ToolHistoryResult("foreign")).ok());
+  const auto history = source->ExportHistory();
+  ASSERT_TRUE(history.ok());
+  ASSERT_TRUE(target->ImportHistory(*history).ok());
+  ASSERT_TRUE(Send(*target, R"({"role":"tool","content":[]})", io, token).response.ok());
+  ASSERT_TRUE(Send(*target, ToolHistoryResult("native"), io, token).response.ok());
+  ASSERT_TRUE(Send(*target, R"({"role":"user","content":"new turn"})", io, token).response.ok());
+
+  const auto wire = json::parse(deepseek_http.requests().at(1).body).at("messages");
+  const auto& foreign = wire.at(1);
+  ASSERT_TRUE(foreign.contains("reasoning_content"));
+  EXPECT_EQ(foreign.at("reasoning_content"), "");
+  EXPECT_FALSE(foreign.at("tool_calls").at(0).contains("extra_content"));
+  EXPECT_EQ(wire.at(2).at("tool_call_id"), "foreign");
+  EXPECT_EQ(wire.at(3).at("reasoning_content"), "native reasoning");
+  EXPECT_EQ(wire.at(4).at("tool_call_id"), "native");
+  const auto later = json::parse(deepseek_http.requests().at(2).body).at("messages");
+  EXPECT_FALSE(later.at(1).contains("reasoning_content"));
+}
+
 TEST(OpenAiChatBackendTest, GeminiRejectsMissingNativeSignatureWithoutDiscardingTheResult) {
   asio::io_context io;
   testing::FakeHttpClient http({

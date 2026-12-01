@@ -35,7 +35,8 @@ struct FamilyAdapter {
 const FamilyAdapter* AdapterFor(ModelFamily family);
 
 absl::Status WriteGeminiStep(const json& source, const ToolHistoryOrigin& target,
-                             bool current_turn, json& calls) {
+                             bool current_turn, json& assistant) {
+  auto& calls = assistant.at("tool_calls");
   const auto family = ParseModelFamily(String(Member(source, "family")));
   const bool native = family && AdapterFor(*family) == AdapterFor(target.family);
   const bool same_model = native && String(Member(source, "route")) == target.route &&
@@ -60,7 +61,20 @@ absl::Status WriteGeminiStep(const json& source, const ToolHistoryOrigin& target
   return absl::OkStatus();
 }
 
+absl::Status WriteDeepSeekStep(const json& source, const ToolHistoryOrigin&,
+                               bool current_turn, json& assistant) {
+  const auto family = ParseModelFamily(String(Member(source, "family")));
+  if (current_turn && family && *family != ModelFamily::kDeepSeek &&
+      !assistant.contains("reasoning_content")) {
+    // DeepSeek requires the field on current-turn tool calls when thinking is
+    // enabled. A foreign tool call has no DeepSeek reasoning to send.
+    assistant["reasoning_content"] = "";
+  }
+  return absl::OkStatus();
+}
+
 constexpr FamilyAdapter kGemini{ReadGeminiMetadata, WriteGeminiStep};
+constexpr FamilyAdapter kDeepSeek{nullptr, WriteDeepSeekStep};
 struct FamilyEntry {
   std::string_view name;
   ModelFamily family;
@@ -71,6 +85,7 @@ constexpr std::array kFamilies{
     FamilyEntry{"generic", ModelFamily::kGeneric, nullptr},
     FamilyEntry{"gemini-3", ModelFamily::kGemini3, &kGemini},
     FamilyEntry{"gemini-4", ModelFamily::kGemini4, &kGemini},
+    FamilyEntry{"deepseek", ModelFamily::kDeepSeek, &kDeepSeek},
 };
 
 const FamilyAdapter* AdapterFor(ModelFamily family) {
@@ -112,7 +127,7 @@ json EncodeToolHistoryOrigin(const ToolHistoryOrigin& origin) {
 
 json ReadToolHistoryMetadata(ModelFamily family, const json& call) {
   const auto* adapter = AdapterFor(family);
-  return adapter ? adapter->read(call) : json();
+  return adapter && adapter->read ? adapter->read(call) : json();
 }
 
 absl::Status AdaptToolHistory(const ToolHistoryOrigin& target,
@@ -129,7 +144,7 @@ absl::Status AdaptToolHistory(const ToolHistoryOrigin& target,
       if (adapter) {
         const json empty;
         auto status = adapter->write(origin == it->end() ? empty : *origin,
-                                     target, it >= current_start, *calls);
+                                     target, it >= current_start, *it);
         if (!status.ok()) return status;
       }
       for (auto& call : *calls) {
