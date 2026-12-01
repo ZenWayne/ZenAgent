@@ -288,7 +288,6 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
 //   (12 strict + 5 non-strict verified ACCEPTED).
 //
 // Family gate: OTHER model families must never be normalized like this —
-// `strict_tools` only takes effect for the deepseek family (BuildRequestBody).
 json NormalizeStrictSchema(json func) {
   // Scope: full-recursive check whether ANY object node (at any depth, in any
   // dict/array value) has type==object but no properties dict. Strict-mode
@@ -356,11 +355,6 @@ json NormalizeStrictSchema(json func) {
   return func;
 }
 
-bool IsDeepSeekFamily(std::string_view model) {
-  // Family gate: deepseek-v4-*, deepseek-chat, deepseek-reasoner...
-  return model.rfind("deepseek", 0) == 0;
-}
-
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
@@ -377,10 +371,7 @@ std::string BuildRequestBody(std::string_view model,
 
   json tools = json::parse(opts.tools_json, nullptr, false);
   if (!tools.is_discarded() && tools.is_array() && !tools.empty()) {
-    // Family-specialized: only DeepSeek models get strict-mode tool passing.
-    // Other OpenAI-compatible endpoints pass tools through verbatim — strict
-    // kwargs/additionalProperties constraints are DeepSeek-specific (Beta).
-    if (strict_tools && IsDeepSeekFamily(model)) {
+    if (strict_tools) {
       for (auto& t : tools) {
         if (t.is_object() && t.contains("function") &&
             t["function"].is_object()) {

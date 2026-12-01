@@ -206,34 +206,20 @@ TEST(ResponseToCanonicalTest, ChoiceWithoutAMessageObjectIsAnError) {
   EXPECT_FALSE(ResponseToCanonical(R"({"choices":[{"message":7}]})").ok());
 }
 
-TEST(BuildRequestBodyTest, StrictToolsOnlyForDeepSeekFamily) {
+TEST(BuildRequestBodyTest, StrictToolsUsesExplicitSettingForDeploymentAlias) {
   ChatConversationOptions opts;
   opts.tools_json =
       R"([{"type":"function","function":{"name":"update_dialogue","description":"d","parameters":{"type":"object","properties":{"project_id":{"type":"string"},"updates":{"type":"array","items":{"type":"object","properties":{"shot_id":{"type":"integer"}}}}},"required":["project_id","updates"]}}}])";
 
-  auto run = [&](std::string_view model, bool strict) {
-    std::string body =
-        BuildRequestBody(model, opts, {}, true, strict);
-    return body;
-  };
+  const auto strict = json::parse(BuildRequestBody("prod-reasoner", opts, {}, true, true));
+  EXPECT_EQ(strict.at("model"), "prod-reasoner");
+  const auto& function = strict.at("tools").at(0).at("function");
+  EXPECT_EQ(function.at("strict"), true);
+  EXPECT_EQ(function.at("parameters").at("additionalProperties"), false);
+  EXPECT_EQ(function.at("parameters").at("required"), json::array({"project_id", "updates"}));
 
-  // DeepSeek family + strict: normalized (strict:true, all props required,
-  // additionalProperties:false, nested empty-object untouched).
-  std::string ds = run("deepseek-v4-flash", true);
-  EXPECT_NE(ds.find(R"("strict":true)"), std::string::npos);
-  EXPECT_NE(ds.find(R"("additionalProperties":false)"), std::string::npos);
-  EXPECT_NE(ds.find(R"("required":["project_id","updates"])"), std::string::npos);
-
-  // Non-strict: untouched (no strict:true anywhere).
-  std::string ns = run("deepseek-v4-flash", false);
-  EXPECT_EQ(ns.find(R"("strict":true)"), std::string::npos);
-
-  // OTHER family + strict flag on: must NOT be normalized — strict is a
-  // DeepSeek-only (Beta) feature, other OpenAI-compatible endpoints must get
-  // tools verbatim.
-  std::string other = run("gpt-4o", true);
-  EXPECT_EQ(other.find(R"("strict":true)"), std::string::npos);
-  EXPECT_EQ(other.find(R"("additionalProperties":false)"), std::string::npos);
+  const auto plain = json::parse(BuildRequestBody("prod-reasoner", opts, {}, true, false));
+  EXPECT_EQ(plain.at("tools"), json::parse(opts.tools_json));
 }
 
 TEST(BuildRequestBodyTest, EmptyObjectFallsBackNonStrict) {
