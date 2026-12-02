@@ -870,6 +870,29 @@ ChatConversationOptions WithSystem(std::string_view text) {
 constexpr char kUserMessage[] =
     R"({"role":"user","content":[{"type":"text","text":"hi"}]})";
 
+TEST(OpenAiToolExchangeTest, AppendsOnePairedExchangeToTheNextRequest) {
+  asio::io_context io;
+  testing::FakeHttpClient http({{.frames = {TextFrame("next")}}});
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(WithSystem("be brief"));
+  ASSERT_TRUE(conv->SupportsToolExchange());
+  const char* args = R"({"source":3})";
+  const char* result = R"({"queued":true})";
+  ASSERT_TRUE(conv->AppendToolExchange("card_1", "run_action", args, result).ok());
+  ASSERT_TRUE(conv->AppendToolExchange("card_1", "run_action", args, result).ok());
+  EXPECT_TRUE(absl::IsAlreadyExists(
+      conv->AppendToolExchange("card_1", "run_action", args, "{}")));
+  EXPECT_TRUE(http.requests().empty());
+  CancelSource cancel;
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+  auto messages = json::parse(http.requests().front().body)["messages"];
+  ASSERT_EQ(messages.size(), 4u);
+  EXPECT_EQ(messages[1]["tool_calls"][0]["function"]["arguments"], args);
+  EXPECT_EQ(messages[1]["tool_calls"][0]["function"]["name"], "run_action");
+  EXPECT_EQ(messages[2]["content"], result);
+  EXPECT_EQ(messages[2]["tool_call_id"], messages[1]["tool_calls"][0]["id"]);
+}
+
 TEST(OpenAiForkHistoryTest, SupportsHistoryFork) {
   asio::io_context io;
   testing::FakeHttpClient http({});

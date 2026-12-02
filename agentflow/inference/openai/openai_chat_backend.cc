@@ -257,6 +257,41 @@ class OpenAiConversation : public IConversation {
 
   bool SupportsHistoryFork() const override { return true; }
 
+  bool SupportsToolExchange() const override { return true; }
+
+  absl::Status AppendToolExchange(std::string_view call_id, std::string_view name,
+                                  std::string_view arguments_json,
+                                  std::string_view result) override {
+    if (call_id.empty() || name.empty() ||
+        !json::parse(arguments_json, nullptr, false).is_object()) {
+      return absl::InvalidArgumentError("invalid external tool call");
+    }
+    json call = {{"id", std::string(call_id)}, {"type", "function"},
+                 {"function", {{"name", std::string(name)},
+                               {"arguments", std::string(arguments_json)}}}};
+    json reply = {{"role", "tool"}, {"tool_call_id", std::string(call_id)},
+                  {"content", std::string(result)}};
+    for (size_t i = 0; i < messages_.size(); ++i) {
+      const auto& message = messages_[i];
+      if (!message.contains("tool_calls") || !message["tool_calls"].is_array()) continue;
+      for (const auto& existing : message["tool_calls"]) {
+        if (!existing.is_object() || existing.value("id", "") != call_id) continue;
+        if (existing == call && i + 1 < messages_.size() && messages_[i + 1] == reply)
+          return absl::OkStatus();
+        return absl::AlreadyExistsError("tool call id has a different result");
+      }
+    }
+    auto history = messages_;
+    DropDanglingToolCalls(&history);
+    history.push_back({{"role", "assistant"}, {"content", nullptr},
+                       {"tool_calls", json::array({std::move(call)})}});
+    history.push_back(std::move(reply));
+    if (auto status = ValidateForkableHistory(history); !status.ok()) return status;
+    messages_ = std::move(history);
+    sent_ = true;
+    return absl::OkStatus();
+  }
+
   absl::StatusOr<std::string> ExportHistory() const override {
     std::vector<json> out = messages_;
     // The child keeps its own system prompt; only the settled turns travel.

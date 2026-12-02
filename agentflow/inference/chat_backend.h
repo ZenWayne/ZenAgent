@@ -110,6 +110,16 @@ class IConversation {
     return absl::UnimplementedError("tool-result append unsupported");
   }
 
+  // Append one externally executed tool call and its result together, without
+  // inference. Call on the conversation's executor between sends.
+  virtual bool SupportsToolExchange() const { return false; }
+  virtual absl::Status AppendToolExchange(std::string_view /*call_id*/,
+                                          std::string_view /*name*/,
+                                          std::string_view /*arguments_json*/,
+                                          std::string_view /*result*/) {
+    return absl::UnimplementedError("tool exchange append unsupported");
+  }
+
   // Breaks the in-flight request. Safe to call from any thread.
   //
   // This method itself is NOT the only legal way to satisfy that contract:
