@@ -1112,9 +1112,9 @@ TEST(OpenAiChatBackendTest, InvokesToolCallStartSinkOncePerToolCall) {
   auto conv = backend->CreateConversation(ChatConversationOptions{});
   std::vector<std::pair<std::string, std::string>> started;
   conv->SetToolCallStartSink(
-      [&](std::string_view id, std::string_view name) -> asio::awaitable<void> {
+      [&](std::string_view id, std::string_view name) -> asio::awaitable<bool> {
         started.emplace_back(std::string(id), std::string(name));
-        co_return;
+        co_return true;
       });
 
   CancelSource cancel;

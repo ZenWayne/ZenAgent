@@ -196,9 +196,10 @@ class OpenAiConversation : public IConversation {
             }
             auto started = acc.TakeStartedToolCalls();
             if (!started.empty() && on_tool_call_start_) {
-              emitted = true;
               for (const auto& call : started) {
-                co_await on_tool_call_start_(call.id, call.name);
+                if (co_await on_tool_call_start_(call.id, call.name)) {
+                  emitted = true;
+                }
               }
             }
             co_return;

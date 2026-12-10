@@ -41,9 +41,10 @@ using TokenSink =
 
 // Fired once per tool call index as soon as the model's streaming response
 // yields its function name (and call id when present), before arguments finish
-// streaming. Always co_awaited like TokenSink.
+// streaming. Returns true when user-visible output was emitted (suppressing
+// transparent mid-stream retries), false when ignored.
 using ToolCallStartSink =
-    std::function<asio::awaitable<void>(std::string_view call_id,
+    std::function<asio::awaitable<bool>(std::string_view call_id,
                                         std::string_view name)>;
 
 // 把历史里的 image_ref key 解析成可取回的 URL。每次真正发请求前调用一次
