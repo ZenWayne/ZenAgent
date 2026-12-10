@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "agentflow/inference/openai/token_usage.h"
 #include "agentflow/inference/openai/tool_history.h"
@@ -27,9 +28,18 @@ class StreamAccumulator {
                              ModelFamily family = ModelFamily::kGeneric)
       : provider_(provider), family_(family) {}
 
+  struct StartedToolCall {
+    std::string id;
+    std::string name;
+  };
+
   // Feeds one SSE data payload (already stripped; never "[DONE]").
   // Returns the text delta this frame contained, or "" if it carried none.
   std::string Feed(std::string_view frame_json);
+
+  // Drains tool calls whose function name first became available during
+  // previous Feed() calls, in arrival order (at most once per tool call index).
+  std::vector<StartedToolCall> TakeStartedToolCalls();
 
   // The canonical assistant JSON for everything fed so far.
   std::string Canonical() const;
@@ -47,6 +57,7 @@ class StreamAccumulator {
     std::string name;
     std::string arguments;
     nlohmann::json history_metadata;
+    bool start_reported = false;
   };
 
   std::string text_;
@@ -63,6 +74,7 @@ class StreamAccumulator {
   std::string reasoning_;
   // Keyed by the stream's `index` so parallel calls stay separate and ordered.
   std::map<int, PartialCall> calls_;
+  std::vector<StartedToolCall> started_calls_;
   // Token usage for billing. With stream_options.include_usage the provider
   // sends it on the last frame (whose choices array is empty). 0/0 means none
   // was received, and Canonical() then omits the usage key.

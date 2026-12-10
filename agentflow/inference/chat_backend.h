@@ -39,6 +39,13 @@ inline absl::Status ValidateModelName(std::string_view name) {
 using TokenSink =
     std::function<asio::awaitable<void>(std::string_view delta)>;
 
+// Fired once per tool call index as soon as the model's streaming response
+// yields its function name (and call id when present), before arguments finish
+// streaming. Always co_awaited like TokenSink.
+using ToolCallStartSink =
+    std::function<asio::awaitable<void>(std::string_view call_id,
+                                        std::string_view name)>;
+
 // 把历史里的 image_ref key 解析成可取回的 URL。每次真正发请求前调用一次
 // （含工具循环的每一轮），返回 key→url；解析不到的 key 不放进结果即可。
 using ImageRefResolver = std::function<asio::awaitable<
@@ -102,6 +109,11 @@ class IConversation {
   virtual asio::awaitable<absl::StatusOr<std::string>> SendAsync(
       std::string message_json, const TokenSink& on_token,
       const CancelToken& cancel) = 0;
+
+  // Registers an optional per-conversation streaming hook fired when a tool
+  // call's function name first arrives. Backends without streaming tool-call
+  // notifications ignore it.
+  virtual void SetToolCallStartSink(ToolCallStartSink /*sink*/) {}
 
   // Records a completed canonical tool-result message without inference. Call
   // between SendAsync requests when the tool loop ends before another send.

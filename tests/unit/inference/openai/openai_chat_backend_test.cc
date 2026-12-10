@@ -1102,5 +1102,28 @@ TEST(OpenAiChatBackendTest, UpdateToolsRejectsInvalidJsonAndKeepsTheOldTools) {
   EXPECT_TRUE(conv->UpdateTools("[]").ok());
 }
 
+TEST(OpenAiChatBackendTest, InvokesToolCallStartSinkOncePerToolCall) {
+  asio::io_context io;
+  testing::FakeHttpClient http({{.frames = {
+      R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_ui_1","function":{"name":"render_video_form","arguments":"{\"shotId\":"}}]}}]})",
+      R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]})",
+  }}});
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+  std::vector<std::pair<std::string, std::string>> started;
+  conv->SetToolCallStartSink(
+      [&](std::string_view id, std::string_view name) -> asio::awaitable<void> {
+        started.emplace_back(std::string(id), std::string(name));
+        co_return;
+      });
+
+  CancelSource cancel;
+  auto res = Send(*conv, R"({"role":"user","content":"open form"})", io, cancel.Token());
+  ASSERT_TRUE(res.response.ok()) << res.response.status();
+  ASSERT_EQ(started.size(), 1u);
+  EXPECT_EQ(started[0].first, "call_ui_1");
+  EXPECT_EQ(started[0].second, "render_video_form");
+}
+
 }  // namespace
 }  // namespace agentflow::openai

@@ -296,5 +296,30 @@ TEST(StreamAccumulatorTest, MalformedUsageIsIgnoredNotACrash) {
   EXPECT_EQ(out["content"][0]["text"], "x");
 }
 
+TEST(StreamAccumulatorTest, ReportsStartedToolCallsOncePerIndex) {
+  StreamAccumulator acc;
+  acc.Feed(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_v1",)"
+           R"("function":{"name":"render_video_form","arguments":"{\"a\":"}}]}}]})");
+  auto first = acc.TakeStartedToolCalls();
+  ASSERT_EQ(first.size(), 1u);
+  EXPECT_EQ(first[0].id, "call_v1");
+  EXPECT_EQ(first[0].name, "render_video_form");
+
+  // Subsequent argument chunks must not fire again.
+  acc.Feed(R"({"choices":[{"delta":{"tool_calls":[{"index":0,)"
+           R"("function":{"arguments":"1}"}}]}}]})");
+  EXPECT_TRUE(acc.TakeStartedToolCalls().empty());
+
+  // Parallel index where id arrives first and name arrives in a later frame.
+  acc.Feed(R"({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_v2"}]}}]})");
+  EXPECT_TRUE(acc.TakeStartedToolCalls().empty());
+  acc.Feed(R"({"choices":[{"delta":{"tool_calls":[{"index":1,)"
+           R"("function":{"name":"render_image_form","arguments":"{}"}}]}}]})");
+  auto second = acc.TakeStartedToolCalls();
+  ASSERT_EQ(second.size(), 1u);
+  EXPECT_EQ(second[0].id, "call_v2");
+  EXPECT_EQ(second[0].name, "render_image_form");
+}
+
 }  // namespace
 }  // namespace agentflow::openai

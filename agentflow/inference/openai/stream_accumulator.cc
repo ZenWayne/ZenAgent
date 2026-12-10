@@ -93,9 +93,20 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
           call.arguments.append(fn["arguments"].get<std::string>());
         }
       }
+      if (!call.start_reported && !call.name.empty()) {
+        call.start_reported = true;
+        started_calls_.push_back(StartedToolCall{call.id, call.name});
+      }
     }
   }
   return text_delta;
+}
+
+std::vector<StreamAccumulator::StartedToolCall>
+StreamAccumulator::TakeStartedToolCalls() {
+  std::vector<StartedToolCall> out;
+  out.swap(started_calls_);
+  return out;
 }
 
 void StreamAccumulator::SaveToolHistory(const ToolHistoryOrigin& origin,

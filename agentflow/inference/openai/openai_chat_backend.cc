@@ -189,10 +189,18 @@ class OpenAiConversation : public IConversation {
           req,
           [&](std::string_view frame) -> asio::awaitable<void> {
             std::string delta = acc.Feed(frame);
-            if (delta.empty()) co_return;
-            emitted = true;
-            // co_await, so a slow consumer back-pressures the socket read.
-            if (on_token) co_await on_token(delta);
+            if (!delta.empty()) {
+              emitted = true;
+              // co_await, so a slow consumer back-pressures the socket read.
+              if (on_token) co_await on_token(delta);
+            }
+            auto started = acc.TakeStartedToolCalls();
+            if (!started.empty() && on_tool_call_start_) {
+              emitted = true;
+              for (const auto& call : started) {
+                co_await on_tool_call_start_(call.id, call.name);
+              }
+            }
             co_return;
           },
           cancel);
@@ -344,6 +352,10 @@ class OpenAiConversation : public IConversation {
     return absl::OkStatus();
   }
 
+  void SetToolCallStartSink(ToolCallStartSink sink) override {
+    on_tool_call_start_ = std::move(sink);
+  }
+
   void Cancel() override {
     // Deliberate no-op, NOT an unimplemented stub: this class owns no
     // transport handle to close. Every SendAsync call threads its
@@ -364,6 +376,7 @@ class OpenAiConversation : public IConversation {
   std::vector<json> messages_;
   bool has_system_ = false;
   bool sent_ = false;
+  ToolCallStartSink on_tool_call_start_;
 };
 
 }  // namespace
