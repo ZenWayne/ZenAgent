@@ -292,7 +292,19 @@ json NormalizeStrictSchema(json func) {
   // Scope: full-recursive check whether ANY object node (at any depth, in any
   // dict/array value) has type==object but no properties dict. Strict-mode
   // beta rejects such nodes; tools carrying them fall back to non-strict.
-  auto HasEmptyObject = [](const json& p) -> bool {
+  auto IsObjectType = [](const json& node) -> bool {
+    const auto it = node.find("type");
+    if (it == node.end()) return false;
+    if (it->is_string()) return *it == "object";
+    if (it->is_array()) {
+      for (const auto& entry : *it) {
+        if (entry.is_string() && entry == "object") return true;
+      }
+    }
+    return false;
+  };
+
+  auto HasEmptyObject = [&](const json& p) -> bool {
     std::function<bool(const json&)> scan = [&](const json& node) -> bool {
       if (node.is_array()) {
         for (const auto& v : node)
@@ -300,7 +312,7 @@ json NormalizeStrictSchema(json func) {
         return false;
       }
       if (!node.is_object()) return false;
-      if (node.value("type", "") == "object") {
+      if (IsObjectType(node)) {
         const auto& props = node.find("properties");
         if (props == node.end() || !props->is_object() ||
             props->empty()) {
@@ -340,9 +352,14 @@ json NormalizeStrictSchema(json func) {
                                   "maxItems"}) {
               val.erase(k);
             }
-            if (val.value("type", "") == "object") recurse(val);
+            if (IsObjectType(val)) recurse(val);
             if (val.contains("items") && val["items"].is_object()) {
               recurse(val["items"]);
+            }
+            if (val.contains("anyOf") && val["anyOf"].is_array()) {
+              for (auto& branch : val["anyOf"]) {
+                if (branch.is_object() && IsObjectType(branch)) recurse(branch);
+              }
             }
           }
         }
