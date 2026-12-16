@@ -41,6 +41,7 @@ constexpr const char* kEntryPoints[] = {
     "Java_agentflow_jni_NativeBridge_runAgent",
     "Java_agentflow_jni_NativeBridge_runJsonWorkflow",
     "Java_agentflow_jni_NativeBridge_runJsonWorkflowStreaming",
+    "Java_agentflow_jni_NativeBridge_runJsonWorkflowConstrained",
     "Java_agentflow_jni_NativeBridge_nativeNewCancel",
     "Java_agentflow_jni_NativeBridge_nativeCancel",
     "Java_agentflow_jni_NativeBridge_nativeFreeCancel",

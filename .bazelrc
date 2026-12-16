@@ -78,3 +78,20 @@ build:android_arm64_test --linkopt=-lc++_static --linkopt=-lc++abi
 #   CANNOT LINK EXECUTABLE: library "libagentflow_Snet_Slibhttp_Uparse.so" not found
 # One self-contained binary is what `adb push && run` actually wants.
 build:android_arm64_test --dynamic_mode=off
+
+# ── Release / size-optimized & cloud-only builds ─────────────────────
+#
+# Release mode: -c opt, symbol stripping (--strip=always), and linker section GC.
+# Preserves dynamic symbols (.dynsym) so JNIEXPORT entry points remain resolvable.
+build:release --compilation_mode=opt
+build:release --strip=always
+build:release --copt=-ffunction-sections
+build:release --copt=-fdata-sections
+build:release --linkopt=-Wl,--gc-sections
+
+# Android arm64-v8a release build (-c opt + strip + GC sections).
+build:android_arm64_release --config=android_arm64
+build:android_arm64_release --config=release
+
+# Cloud-only JNI build (omits LiteRT-LM on-device inference archives).
+build:no_litert --define=with_litert=false

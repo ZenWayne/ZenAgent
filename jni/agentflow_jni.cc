@@ -30,6 +30,8 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
 
+#include "absl/status/status.h"
+
 #include "agentflow/core/cancel.h"
 #include "agentflow/core/errors.h"
 #include "agentflow/core/event.h"
@@ -38,14 +40,13 @@
 #include "agentflow/core/state.h"
 #include "agentflow/core/stub_node.h"
 #include "agentflow/core/token_channel.h"
-#include "agentflow/inference/litert_lm_chat_backend.h"
-#include "agentflow/inference/litert_lm_engine.h"
 #include "agentflow/nodes/agent_node.h"
 #include "agentflow/tools/native_fn_tool.h"
 #include "agentflow/tools/tool_registry.h"
 #include "agentflow/workflow/workflow.h"
 #include "agentflow/workflow/workflow_loader.h"
 #include "agentflow/workflow/workflow_runner.h"
+#include "jni/local_backend_factory.h"
 #include "test_messages.pb.h"
 
 namespace af = agentflow;
@@ -77,9 +78,27 @@ class JString {
   const char* data_;
 };
 
-void ThrowJava(JNIEnv* env, const char* msg) {
-  jclass cls = env->FindClass("java/lang/RuntimeException");
+void ThrowJavaException(JNIEnv* env, const char* class_name, const char* msg) {
+  jclass cls = env->FindClass(class_name);
+  if (cls == nullptr) {
+    env->ExceptionClear();
+    cls = env->FindClass("java/lang/RuntimeException");
+  }
   if (cls != nullptr) env->ThrowNew(cls, msg);
+}
+
+void ThrowJava(JNIEnv* env, const char* msg) {
+  ThrowJavaException(env, "java/lang/RuntimeException", msg);
+}
+
+void ThrowJavaStatus(JNIEnv* env, const absl::Status& status) {
+  const std::string msg(status.message());
+  if (status.code() == absl::StatusCode::kUnimplemented) {
+    ThrowJavaException(env, "java/lang/UnsupportedOperationException",
+                       msg.c_str());
+    return;
+  }
+  ThrowJava(env, msg.c_str());
 }
 
 // Cancellation registry. A streaming run is a blocking JNI call that owns its
@@ -303,15 +322,13 @@ Java_agentflow_jni_NativeBridge_runAgent(
     const std::string user_query = JString(env, user_query_j).str();
     const bool constrained = constrained_tool_calls_j == JNI_TRUE;
 
-    auto engine = af::LiteRtLmEngine::Create(
-        af::LiteRtLmEngineOptions{.model_path = model_path});
-    if (!engine) {
-      ThrowJava(env, "LiteRtLmEngine::Create failed");
+    asio::io_context io;
+    auto backend_or = af::jni::CreateLocalChatBackend(model_path, io);
+    if (!backend_or.ok()) {
+      ThrowJavaStatus(env, backend_or.status());
       return nullptr;
     }
-
-    asio::io_context io;
-    auto backend = af::LiteRtLmChatBackend::Create(engine, io);
+    auto backend = std::move(*backend_or);
     af::AgentNodeConfig agent_cfg;
     agent_cfg.backend = backend;
     agent_cfg.io_ctx = &io;
@@ -371,15 +388,13 @@ Java_agentflow_jni_NativeBridge_runJsonWorkflow(
     const std::string workflow_json = JString(env, workflow_json_j).str();
     const std::string user_query    = JString(env, user_query_j).str();
 
-    auto engine = af::LiteRtLmEngine::Create(
-        af::LiteRtLmEngineOptions{.model_path = model_path});
-    if (!engine) {
-      ThrowJava(env, "LiteRtLmEngine::Create failed");
+    asio::io_context io;
+    auto backend_or = af::jni::CreateLocalChatBackend(model_path, io);
+    if (!backend_or.ok()) {
+      ThrowJavaStatus(env, backend_or.status());
       return nullptr;
     }
-
-    asio::io_context io;
-    auto backend = af::LiteRtLmChatBackend::Create(engine, io);
+    auto backend = std::move(*backend_or);
     // ToolRegistry must be a shared_ptr for the workflow runner.
     auto host_tools = std::make_shared<af::ToolRegistry>(io);
 
@@ -486,15 +501,13 @@ Java_agentflow_jni_NativeBridge_runJsonWorkflowStreaming(
       }
     }
 
-    auto engine = af::LiteRtLmEngine::Create(
-        af::LiteRtLmEngineOptions{.model_path = model_path});
-    if (!engine) {
-      ThrowJava(env, "LiteRtLmEngine::Create failed");
+    asio::io_context io;
+    auto backend_or = af::jni::CreateLocalChatBackend(model_path, io);
+    if (!backend_or.ok()) {
+      ThrowJavaStatus(env, backend_or.status());
       return nullptr;
     }
-
-    asio::io_context io;
-    auto backend = af::LiteRtLmChatBackend::Create(engine, io);
+    auto backend = std::move(*backend_or);
     auto host_tools = std::make_shared<af::ToolRegistry>(io);
 
     auto wf_or =
@@ -663,16 +676,14 @@ Java_agentflow_jni_NativeBridge_runJsonWorkflowConstrained(
       }
     }
 
-    auto engine = af::LiteRtLmEngine::Create(
-        af::LiteRtLmEngineOptions{.model_path = model_path});
-    if (!engine) {
+    asio::io_context io;
+    auto backend_or = af::jni::CreateLocalChatBackend(model_path, io);
+    if (!backend_or.ok()) {
       if (signal_global != nullptr) env->DeleteGlobalRef(signal_global);
-      ThrowJava(env, "LiteRtLmEngine::Create failed");
+      ThrowJavaStatus(env, backend_or.status());
       return nullptr;
     }
-
-    asio::io_context io;
-    auto backend = af::LiteRtLmChatBackend::Create(engine, io);
+    auto backend = std::move(*backend_or);
     g_workers.EnsureStarted();
 
     // Register Kotlin tools into the run's host registry. Global refs are
