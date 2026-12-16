@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "baton_version": "2fa1c7b93cc5",
+  "synced_at": "2026-12-16T18:25:10Z",
+  "managed_files": {
+    "AGENTS.md#baton:workflow": {
+      "sha256": "4141490e2d37db6d8e9ba26444fd97606c234b34c99c33112de0c4b1c99d17b3"
+    },
+    "scripts/wf": {
+      "symlink_target": "workflow"
+    },
+    "scripts/workflow": {
+      "sha256": "5d7aa02792991e6c170a4d508c04b7746d79a29657ceb67e8f5713ade4cb04d2",
+      "mode": "0755"
+    }
+  }
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Managed by Baton (`baton init` / `baton workflow sync`).
+# Thin POSIX entrypoint delegating one-shot workflow loading to `baton wf`.
+set -euo pipefail
+
+SRC="${BASH_SOURCE[0]}"
+while [[ -L "$SRC" ]]; do
+  DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+  TARGET="$(readlink "$SRC")"
+  if [[ "$TARGET" == /* ]]; then
+    SRC="$TARGET"
+  else
+    SRC="$DIR/$TARGET"
+  fi
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+
+if [[ -n "${BATON_BIN:-}" && -x "${BATON_BIN}" ]]; then
+  exec "${BATON_BIN}" wf "$@"
+elif [[ -x "$REPO_ROOT/build/bin/baton" ]]; then
+  exec "$REPO_ROOT/build/bin/baton" wf "$@"
+elif [[ -x "$HOME/.local/bin/baton" ]]; then
+  exec "$HOME/.local/bin/baton" wf "$@"
+elif command -v baton >/dev/null 2>&1; then
+  exec baton wf "$@"
+else
+  echo "Error: 'baton' binary not found (checked BATON_BIN, $REPO_ROOT/build/bin/baton, ~/.local/bin/baton, PATH)." >&2
+  exit 1
+fi

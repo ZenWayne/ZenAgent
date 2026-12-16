@@ -30,3 +30,19 @@
   policy and the user's existing authorized goal. It must preserve tool
   confirmation, event deduplication, caller/session isolation and cancellation;
   late notifications must not restart work after the user stops it.
+
+<!-- baton:workflow:start -->
+## 研发工作流与 Baton 看板联动（由 Baton 统一托管）
+
+> 本区块由 `baton init` / `baton workflow sync` 自动维护，请勿手动编辑标记内内容；项目专属约束请写在标记外或 `.baton/workflow.yaml`、`docs/workflow/` 叠加层中。
+
+- **单一工作流入口（`baton wf` / `scripts/wf`）**：
+  - 收到 `workflow ...` / `wf ...` 或进入自动化阶段时，运行 `scripts/wf <args...>`（或 `baton wf <args...>`）一次性组装「内嵌标准规范 + `.baton/workflow.yaml` 项目配置 + 可选 `docs/workflow/` 叠加层」上下文；首错即停等待确认，组装成功则按绑定参数直接执行。
+  - `04-Dev`（`scripts/wf del`）默认启用 **3 轮全新 Subagent 独立代码审查与修复闭环**（可由 `.baton/workflow.yaml` `defaults.dev_review_rounds` 调整；0 新增成立 finding 提前收敛）。
+- **全局授权红线**：
+  - 开发任务在 `.worktree/<name>` 独立功能分支进行；禁止擅自推送默认主干（`main`/`master`）、强推或开启未经授权的自动合并。
+  - 生产部署、数据库迁移、配置/密钥与数据操作须针对明确目标和动作单独授权。
+- **Plane + Baton 看板联动**：
+  - 需求与待办通过 `baton tracker` 登记至 `01-Backlog` 并由看板驱动流转；前置依赖通过 `blocked_by` 关联，上游进入 `07-Release` 及之后阶段自动解锁下游。
+  - Agent 环境中禁止通过 `baton tracker move` 将卡片移入高危列 `07-Release`、`08-Verify-Live`、`09-Done`。
+<!-- baton:workflow:end -->
