@@ -31,17 +31,16 @@
 - 任务容器上限（Runner 配置，不由工作流放宽）：内存 3 GiB、`--memory-swap` 3 GiB、4 CPU、512 进程；任务超时 45 分钟。
 - Runner 注入代理 `host.containers.internal:10809`（宿主代理的容器侧地址），并设置 `NO_PROXY`。
 - Runner 把 `GITHUB_WORKSPACE`（`/workspace/<owner>/<repo>`）本身挂进任务容器，这是 act 的固定行为，也是工作流 clone 源码的位置；工作流没有其它挂载，也不使用共享协调卷。因此 `container-guard.sh` 允许工作区位于**这个**挂载之下，但拒绝两种情形：工作区自己就是挂载点，或工作区位于其它挂载之下。`GITHUB_WORKSPACE` 缺失时一律拒绝（fail closed）。
-- 同一 `source_ref` 通过 concurrency group 串行，不同源码可并行。
+- 并发组按事件隔离：`zenagent-ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || 'push' }}`，且保持 `cancel-in-progress: false`。`master`/`main` push 在 `zenagent-ci-push` 串行排队不取消（防止增量 diff 漏检及 Baton 将 `cancelled` 判红）；`workflow_dispatch` 按 `source_ref` 隔离，与主干队列和其他 PR 解耦。
+- 跨仓 `compile.lock` 资源准入：`checks.sh` 支持可选 `CI_COORDINATION_DIR`（需由 Runner 显式挂载到 `CI_WORKSPACE` 之外的可写目录，如 `/run/ci-coord`），配置后自动对 `$CI_COORDINATION_DIR/compile.lock` 加独占 `flock` 与 `video_maker` 串行化 C++ 编译；未挂载时（如默认 `linux-small` 或 `reproduce.sh`）平滑降级为单仓并发组 + 容器内存/磁盘预检，不破坏 `container-guard.sh` 的工作区隔离边界。
 
-Bazel 的运行预算必须装进 3 GiB：`--jobs=2`、`--local_ram_resources=2048`、`--local_test_jobs=1`、JVM `-Xmx1g`。调大任何一个之前先按 [排障](#排障) 复现一次峰值，不要把"能跑完一次"当作余量证明。
+Bazel 的运行预算必须装进 3 GiB：`--jobs=2`、`--local_resources=memory=2048`、`--local_test_jobs=1`、JVM `-Xmx1g`。调大任何一个之前先按 [排障](#排障) 复现一次峰值，不要把"能跑完一次"当作余量证明。
 
-### 磁盘门槛
+### 磁盘、内存门槛与阶段耗时指标
 
-门槛是 `deploy/ci/bazel-ci-config.json` 的 `min_disk_gib`，`checks.sh` 从那一处读取；工作流不再自己设 `CI_MIN_DISK_GIB`（设了会被 `contract-check.sh` 拒绝），避免了两个数字各说各话。
+磁盘与内存门槛统一位于 `deploy/ci/bazel-ci-config.json`（`min_disk_gib: 6`、`min_memory_mib: 2048`），`checks.sh` 从该单一来源读取；工作流禁止覆盖 `CI_MIN_DISK_GIB` / `CI_MIN_MEMORY_MIB`（`contract-check.sh` 会直接拒绝）。
 
-当前值 6 GiB。此前共享宿主的磁盘问题已解决，恢复原有启动门槛。这个值用于启动前检查，不代表构建的峰值空间需求。
-
-`checks.sh` 在每个 scope 前后都记录一次可用空间（`build:` / `build finished;` / `test:` / `test finished;` 行）。前后差值反映净变化，不能单独证明峰值，且会受到共享宿主其它任务的影响。调整门槛时应结合构建期间的空间观测和余量；门槛不改变构建本身的资源消耗。
+`checks.sh` 预检同时校验 `/proc/meminfo` 的 `MemAvailable` 与 cgroup v2 `memory.max - memory.current` 余量，并在每个阶段（`preflight`、可选 `compile_lock`、`build`、`verify_build`、`test`、`verify_test`、`total`）前后采集可用磁盘与内存，写入 `$CI_RESULTS/phase-metrics.jsonl` 随 `ci-bazel-evidence` 上传。
 
 ## 任务镜像
 
@@ -70,7 +69,7 @@ podman build --network host -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 \
 
 改动 Bazel 版本时三处必须同步：`.bazelversion`、`Containerfile` 的 `ARG BAZEL_VERSION`（含新的 `BAZEL_SHA256`）、以及镜像 tag；`contract-check.sh` 会拒绝不一致。
 
-已知缺口：`identity.json` 只记镜像 tag，不记镜像 ID/digest。镜像被本地重建后（例如被别人的 `podman image prune` 清掉再重建），artifacts 看不出内容已经变了。需要严格复现时，派发前自行核对 `podman images --format '{{.ID}}' localhost/zen-ci:ubuntu24.04-bazel8.4.2`，或在后续把 digest 写进 identity。
+镜像身份可观测性：`deploy/ci/write_identity.py` 会自动解析 Podman 注入容器的 `/run/.containerenv`（提取 `imageid`）并回退读取 `CI_IMAGE_DIGEST`，将 `image`、`image_id` 与 `image_digest`（`sha256:<image_id>`）写入 `identity.json`，即使本地镜像被重建也能从 `ci-source-identity` 唯一识别。
 
 ## Bazel 参数来源
 
@@ -104,11 +103,20 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 - test：对 BEP 中每个 `testSummary`，`bazel-testlogs/<label>/test.xml` 必须存在、非空，`tests > 0`，`failures/errors == 0`，Bazel 状态 `PASSED`；出现 `testResult{cachedLocally:true}` 直接失败。
 - 结果写入 `results/identity.json`、`results/*.bep.jsonl`、`results/test-report.json`、`results/testlogs/<package>/<target>/test.xml`（原始 GTest XML，从 Bazel 输出树复制，因为 `bazel-testlogs` 是指向 output base 的符号链接，会随一次性容器消失），工作流始终上传为 `ci-source-identity`、`ci-bazel-evidence`、`ci-log`（保留 7 天）。
 
-`identity.json` 记录 `source_sha`、`configuration_sha`、镜像 tag、Bazel 版本、run/job/attempt。派发时传入的 `source_ref` 只是声明；结论必须同时核对 checkout 出来的 SHA 与 artifacts。
+`identity.json` 记录 `source_sha`、`configuration_sha`、镜像 tag、`image_id`、`image_digest`、Bazel 版本、run/job/attempt（短路运行附带 `short_circuited` 与原因）。派发时传入的 `source_ref` 只是声明；结论必须同时核对 checkout 出来的 SHA 与 artifacts。
+
+### 变更分类、短路与主干同树去重
+
+- **同树去重（`deploy/ci/check_premerge_verified.py`）**：PR 在 `pre_merge_gate.py` 通过 `ci.yml` 后推送 `refs/ci-verified/ci/<tree_sha>`；合入 `master` 后若 `HEAD^{tree}` 命中即秒级短路并留存审计日志与 `identity.json`。`workflow_dispatch` 及人工绕过 Merge Queue 直合不短路。
+- **变更分类（`deploy/ci/change_classifier.py`）**：将 `comparison_base..HEAD` 分类为 `cpp`、`ci_contract`、`non_business`。纯文档/设计/编排白名单改动秒级短路；仅非构建输入 CI 编排脚本改动只跑 `quality`（静态契约 + Python `unittest`）；构建输入级 CI 文件、C++/Bazel 源码、未知路径、force-push、缺失/全零/不可达 `comparison_base` 或默认 `workflow_dispatch`（非 `scoped`）一律 Fail-Safe 保守执行全量 `quality` + `verify`。
 
 ## 缓存策略
 
-不共享 Bazel 编译缓存、不复用 `bazel-out`：每次运行使用容器内私有 `--output_user_root`，测试强制 `--nocache_test_results`。共享缓存要么让"通过"来自别人的产物，要么需要可信 writer 隔离与容量治理，两者当前都不具备。Repository 下载（模块、预编译 LiteRT 归档）每次重新拉取；实测稳定后若成为瓶颈，再加只读的 `--repository_cache`，且必须固定目录所有权。
+默认不共享 Bazel 编译缓存、不复用 `bazel-out`：每次运行使用容器内私有 `--output_user_root`，测试强制 `--nocache_test_results`。
+
+**Phase 2 可选加速演进（默认关闭，显式开关控制，不破坏测试门槛）**：
+- 只读 `--repository_cache`：配置只读挂载目录并注入 `CI_BAZEL_REPO_CACHE_DIR` 时，`checks.sh` 自动附加 `--repository_cache`，仅加速外部依赖下载；
+- 复用 `video_maker` 的 `zen-bazel-cache`（Envoy OIDC + `bazel-remote`）：开启 OIDC 与远端缓存变量后，普通任务仅允许只读命中构建缓存，仅受保护 `master` push 允许写入，测试阶段仍强制 `--nocache_test_results` 与真实 GTest XML 核验。
 
 ## 不做的检查
 
@@ -132,6 +140,6 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 | `fj run logs` 报 `querying Loki for workflow logs` | 本机未部署 Loki 日志后端 | 读 Forgejo 存储里的原始任务日志（只读）：`podman cp forgejo-server:/data/gitea/actions_log/wayne/zenagent/<bucket>/<task>.log.zst /tmp/x.log.zst && zstd -dc /tmp/x.log.zst`；不要为此改造 Forgejo 或另写日志客户端 |
 | `Job 'CI contracts' failed` 但日志无错 | 先看任务日志里的第一次错误；`docker exec ... node` 报 `executable file 'node' not found` 是镜像缺 node | 重建镜像并核对 `node --version`；不要在工作流里临时装 node |
 | 任务在 `docker pull image=localhost/zen-ci:...` 处报 `Error response from daemon: connection refused` | 宿主 `podman.service` 正在重启（其他栈的 compose 活动也会触发），与 CI 配置无关 | 确认 `podman info` 与 socket `_ping` 恢复后重新派发；不要因此改工作流或镜像 |
-| 镜像突然「不存在」/ `image not known`，本机也没人删过 | 其他任务执行了 `podman image prune`（本机曾把 `zen-ci` 和 `ubuntu:24.04` 一起清掉） | 按 [任务镜像](#任务镜像) 重建后再派发；镜像 tag 不进 `identity.json`，所以镜像被静默重建无法从 artifacts 看出，重要结论要同时核对镜像 ID |
+| 镜像突然「不存在」/ `image not known`，本机也没人删过 | 其他任务执行了 `podman image prune`（本机曾把 `zen-ci` 和 `ubuntu:24.04` 一起清掉） | 按 [任务镜像](#任务镜像) 重建后再派发；重建后 `identity.json` 会记录新的 `image_id`/`image_digest`，重要结论可通过 `ci-source-identity` 核对实际镜像身份 |
 
 宿主磁盘清理只针对可再生成的内容（镜像缓存、旧容器、悬空卷），清理前确认没有正在运行的 CI 或业务栈；不要删别人的卷来腾空间。

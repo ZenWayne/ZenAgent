@@ -37,17 +37,25 @@ for required in ('--nocache_test_results', '--test_output=errors'):
 min_disk = config.get('min_disk_gib')
 if not isinstance(min_disk, int) or min_disk < 6:
     raise SystemExit('ci contract: bazel-ci-config min_disk_gib must be an integer >= 6')
-print(f'ci contract: min_disk_gib {min_disk}')
+min_mem = config.get('min_memory_mib')
+if not isinstance(min_mem, int) or min_mem < 1536:
+    raise SystemExit('ci contract: bazel-ci-config min_memory_mib must be an integer >= 1536')
+print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}')
 PY
 
 # The workflow used to pin its own CI_MIN_DISK_GIB, which silently overrode the
 # config. One threshold, one place.
-if grep -q 'CI_MIN_DISK_GIB' "$root"/.forgejo/workflows/*.yml; then
-  die 'the workflow must not set CI_MIN_DISK_GIB; use bazel-ci-config min_disk_gib'
+if grep -qE 'CI_MIN_DISK_GIB|CI_MIN_MEMORY_MIB' "$root"/.forgejo/workflows/*.yml; then
+  die 'the workflow must not set CI_MIN_DISK_GIB/CI_MIN_MEMORY_MIB; use bazel-ci-config.json'
 fi
 
 for script in "$control"/*.sh; do
   bash -n "$script" || die "syntax error in ${script#"$root"/}"
+done
+
+for py_script in "$control"/*.py; do
+  [[ -f $py_script ]] || continue
+  python3 -m py_compile "$py_script" || die "python syntax error in ${py_script#"$root"/}"
 done
 
 # The workspace mount guard is the only thing keeping a bind-mounted host

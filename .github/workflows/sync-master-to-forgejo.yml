@@ -1,0 +1,47 @@
+name: Sync master to Forgejo
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-master-to-forgejo
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          submodules: false
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:gh-sync
+
+      - name: Push master to Forgejo
+        env:
+          FORGEJO_USER: wayne
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          FORGEJO_HOST: http://100.121.231.24:3001
+          FORGEJO_REPO: wayne/zenagent.git
+        run: |
+          set -euo pipefail
+          [[ -n "$FORGEJO_TOKEN" ]] || { echo "FORGEJO_TOKEN secret is not set" >&2; exit 1; }
+          AUTH_HEADER=$(printf '%s:%s' "$FORGEJO_USER" "$FORGEJO_TOKEN" | base64 -w0)
+          echo "::add-mask::${AUTH_HEADER}"
+          git -c "http.${FORGEJO_HOST}/.extraHeader=Authorization: Basic ${AUTH_HEADER}" \
+            push "${FORGEJO_HOST}/${FORGEJO_REPO}" \
+            "HEAD:refs/heads/master"
