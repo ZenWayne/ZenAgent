@@ -28,7 +28,25 @@ class WriteIdentityTest(unittest.TestCase):
             )
         self.assertEqual(identity["image_id"], IMAGE_HEX)
         self.assertEqual(identity["image_digest"], f"sha256:{IMAGE_HEX}")
+        self.assertEqual(identity["image_digest_source"], "containerenv")
         self.assertEqual(identity["image"], "zen-ci:ubuntu24.04-bazel8.4.2")
+
+    def test_falls_back_to_toolchain_fingerprint_when_containerenv_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cenv = Path(tmp) / ".containerenv"
+            cenv.write_text("", encoding="utf-8")
+            fake_bin = Path(tmp) / "bazel"
+            fake_bin.write_bytes(b"bazel-8.4.2-binary")
+            identity = wi.build_identity(
+                source_sha="a" * 40,
+                configuration_sha="a" * 40,
+                env={"CI_IMAGE": "zen-ci:ubuntu24.04-bazel8.4.2"},
+                containerenv_path=cenv,
+                fingerprint_paths=(fake_bin,),
+            )
+        self.assertEqual(identity["image_digest_source"], "toolchain_fingerprint")
+        self.assertTrue(str(identity["image_digest"]).startswith("sha256:"))
+        self.assertEqual(len(str(identity["image_id"])), 64)
 
     def test_cli_writes_short_circuit_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,8 +73,7 @@ class WriteIdentityTest(unittest.TestCase):
             data = json.loads(out.read_text(encoding="utf-8"))
             self.assertTrue(data["short_circuited"])
             self.assertEqual(data["domains"], "none")
-            self.assertEqual(data["image_id"], "unknown")
-            self.assertEqual(data["image_digest"], "unknown")
+            self.assertTrue(str(data["image_digest"]).startswith("sha256:") or data["image_digest"] == "unknown")
 
 
 if __name__ == "__main__":
