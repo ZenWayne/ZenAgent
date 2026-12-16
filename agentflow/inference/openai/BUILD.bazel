@@ -15,6 +15,7 @@ cc_library(
     hdrs = ["message_map.h"],
     deps = [
         ":token_usage",
+        "//agentflow/core",
         "//agentflow/inference:chat_backend",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -38,7 +39,9 @@ cc_library(
         ":message_map",
         ":stream_accumulator",
         ":token_usage",
+        "//agentflow/core",
         "//agentflow/inference:chat_backend",
+        "//agentflow/inference:model_name",
         "//agentflow/net:http_client",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",

@@ -158,6 +158,24 @@ TEST(BuildRequestBodyTest, OmitsToolsWhenThereAreNone) {
   EXPECT_EQ(body["stream"], false);
 }
 
+TEST(BuildRequestBodyTest, AllowToolsFalseSuppressesConfiguredTools) {
+  ChatConversationOptions opts;
+  opts.tools_json =
+      R"([{"type":"function","function":{"name":"lookup","description":"d",)"
+      R"("parameters":{"type":"object"}}}])";
+  std::vector<json> msgs = {{{"role", "user"}, {"content", "hi"}}};
+  json suppressed = json::parse(
+      BuildRequestBody("m", opts, msgs, /*stream=*/true,
+                       /*strict_tools=*/false, /*allow_tools=*/false));
+  EXPECT_FALSE(suppressed.contains("tools"));
+
+  json allowed = json::parse(
+      BuildRequestBody("m", opts, msgs, /*stream=*/true,
+                       /*strict_tools=*/false, /*allow_tools=*/true));
+  ASSERT_TRUE(allowed.contains("tools"));
+  EXPECT_EQ(allowed["tools"][0]["function"]["name"], "lookup");
+}
+
 TEST(ResponseToCanonicalTest, PlainTextAnswer) {
   auto c = ResponseToCanonical(
       R"({"choices":[{"message":{"role":"assistant","content":"42"}}]})");

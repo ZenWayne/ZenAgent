@@ -60,6 +60,28 @@ SendResult Send(IConversation& conv, const std::string& message_json,
   return r;
 }
 
+SendResult SendWithOptions(IConversation& conv, const std::string& message_json,
+                           SendOptions send_opts, asio::io_context& io,
+                           const CancelToken& cancel) {
+  SendResult r;
+  auto fut = asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<absl::StatusOr<std::string>> {
+        co_return co_await conv.SendAsync(
+            message_json,
+            [&](std::string_view d) -> asio::awaitable<void> {
+              r.deltas.emplace_back(d);
+              co_return;
+            },
+            cancel, std::move(send_opts));
+      },
+      asio::use_future);
+  io.run();
+  io.restart();
+  r.response = fut.get();
+  return r;
+}
+
 TEST(OpenAiChatBackendTest, SetModelPreservesHistoryAndToolsAndIsolatesConversations) {
   asio::io_context io;
   testing::FakeHttpClient http({{.frames = {TextFrame("first")}},
@@ -776,6 +798,8 @@ namespace {
 
 class StubConversation : public IConversation {
  public:
+  using IConversation::SendAsync;
+
   asio::awaitable<absl::StatusOr<std::string>> SendAsync(
       std::string, const TokenSink&, const CancelToken&) override {
     co_return absl::StatusOr<std::string>(std::string("{}"));
@@ -789,6 +813,41 @@ TEST(IConversationTest, UpdateToolsDefaultsToUnimplemented) {
   EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented);
   EXPECT_NE(std::string(status.message()).find("tool update unsupported"),
             std::string::npos);
+}
+
+TEST(IConversationTest,
+     DefaultSendOptionsDelegatesAndNonDefaultOverridesOrSyntheticInjectFailCleanly) {
+  asio::io_context io;
+  StubConversation conv;
+  CancelSource cancel;
+
+  // Default SendOptions delegates transparently to 3-arg SendAsync.
+  EXPECT_TRUE(
+      SendWithOptions(conv, kUserMessage, SendOptions{}, io, cancel.Token())
+          .response.ok());
+
+  // Invalid model_override fails validation with InvalidArgument.
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      SendWithOptions(conv, kUserMessage,
+                      SendOptions{.model_override = "bad model"}, io,
+                      cancel.Token())
+          .response.status()));
+
+  // Valid non-empty model_override or allow_tools=false is rejected with
+  // Unimplemented rather than silently ignored.
+  EXPECT_TRUE(absl::IsUnimplemented(
+      SendWithOptions(conv, kUserMessage,
+                      SendOptions{.model_override = "other-model"}, io,
+                      cancel.Token())
+          .response.status()));
+  EXPECT_TRUE(absl::IsUnimplemented(
+      SendWithOptions(conv, kUserMessage, SendOptions{.allow_tools = false}, io,
+                      cancel.Token())
+          .response.status()));
+
+  EXPECT_FALSE(conv.SupportsSyntheticToolExchange());
+  EXPECT_TRUE(absl::IsUnimplemented(
+      conv.InjectSyntheticToolExchange("c1", "fn", "{}", "{}")));
 }
 
 TEST(OpenAiChatBackendTest, UpdateToolsAppliesToTheNextRequest) {
@@ -855,6 +914,260 @@ TEST(OpenAiChatBackendTest, UpdateToolsRejectsInvalidJsonAndKeepsTheOldTools) {
 
   // An empty array is a valid update: it advertises no tools.
   EXPECT_TRUE(conv->UpdateTools("[]").ok());
+}
+
+TEST(OpenAiChatBackendTest,
+     SendOptionsSingleTurnModelAndToolOverridesDoNotMutateStickyState) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame("turn1")}},
+      {.frames = {TextFrame("turn2")}},
+      {.frames = {TextFrame("turn3")}},
+  });
+  auto opts = TestOptions();
+  opts.model = "deepseek-chat";
+  opts.strict_tools = true;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+
+  ChatConversationOptions conv_opts = WithSystem("Static Prefix Prompt v1");
+  conv_opts.tools_json =
+      R"([{"type":"function","function":{"name":"lookup","description":"Lookup",)"
+      R"("parameters":{"type":"object","properties":{"id":{"type":"string"}}}}}])";
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+  CancelSource cancel;
+
+  // Invalid per-turn model_override is rejected before touching HTTP or history.
+  auto bad = SendWithOptions(
+      *conv, kUserMessage, SendOptions{.model_override = "bad\nmodel"}, io,
+      cancel.Token());
+  EXPECT_TRUE(absl::IsInvalidArgument(bad.response.status()));
+  EXPECT_EQ(http.attempts(), 0);
+  // ImportHistory still works because the rejected call did not start the session.
+  EXPECT_TRUE(conv->ImportHistory("[]").ok());
+
+  // Turn 1: single-turn model_override to non-DeepSeek model WITH tools allowed.
+  ASSERT_TRUE(SendWithOptions(*conv, kUserMessage,
+                              SendOptions{.model_override = "gemini-2.5-pro",
+                                          .allow_tools = true},
+                              io, cancel.Token())
+                  .response.ok());
+
+  // Turn 2: single-turn allow_tools=false (text-only triage turn).
+  ASSERT_TRUE(SendWithOptions(
+                  *conv,
+                  R"({"role":"user","content":[{"type":"text","text":"quiet"}]})",
+                  SendOptions{.allow_tools = false}, io, cancel.Token())
+                  .response.ok());
+
+  // Turn 3: default SendOptions reverts to sticky model ("deepseek-chat") and
+  // sticky tools_json.
+  ASSERT_TRUE(
+      Send(*conv,
+           R"({"role":"user","content":[{"type":"text","text":"normal"}]})", io,
+           cancel.Token())
+          .response.ok());
+
+  ASSERT_EQ(http.requests().size(), 3u);
+  const json req1 = json::parse(http.requests()[0].body);
+  const json req2 = json::parse(http.requests()[1].body);
+  const json req3 = json::parse(http.requests()[2].body);
+
+  EXPECT_EQ(req1["model"], "gemini-2.5-pro");
+  ASSERT_TRUE(req1.contains("tools"));
+  // Non-DeepSeek override must not normalize DeepSeek strict schema.
+  EXPECT_FALSE(req1["tools"][0]["function"].contains("strict"));
+
+  EXPECT_EQ(req2["model"], "deepseek-chat");
+  EXPECT_FALSE(req2.contains("tools"));
+
+  EXPECT_EQ(req3["model"], "deepseek-chat");
+  ASSERT_TRUE(req3.contains("tools"));
+  EXPECT_EQ(req3["tools"][0]["function"]["strict"], true);
+
+  // System prompt stays byte-for-byte identical across all 3 turns.
+  EXPECT_EQ(req1["messages"][0].dump(), req2["messages"][0].dump());
+  EXPECT_EQ(req2["messages"][0].dump(), req3["messages"][0].dump());
+}
+
+TEST(OpenAiChatBackendTest,
+     InjectSyntheticToolExchangePreservesStaticSystemPromptAndPairsCleanly) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame("baseline")}},
+      {.frames = {TextFrame("after_warmup")}},
+  });
+
+  const std::string kStaticPrompt =
+      "You are ZenAgent System 2. Static prefix cache anchor: [0xCAFEBABE].";
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto baseline_conv =
+      backend->CreateConversation(WithSystem(kStaticPrompt));
+  auto warmup_conv =
+      backend->CreateConversation(WithSystem(kStaticPrompt));
+
+  ASSERT_TRUE(warmup_conv->SupportsSyntheticToolExchange());
+
+  // Input validation rejects malformed identifiers or non-object args_json.
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      warmup_conv->InjectSyntheticToolExchange("", "load_skill", "{}", "ok")));
+  EXPECT_TRUE(absl::IsInvalidArgument(warmup_conv->InjectSyntheticToolExchange(
+      "bad id", "load_skill", "{}", "ok")));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      warmup_conv->InjectSyntheticToolExchange("c1", "", "{}", "ok")));
+  EXPECT_TRUE(absl::IsInvalidArgument(warmup_conv->InjectSyntheticToolExchange(
+      "c1", "load_skill", "not-json", "ok")));
+  EXPECT_TRUE(absl::IsInvalidArgument(warmup_conv->InjectSyntheticToolExchange(
+      "c1", "load_skill", "[1,2]", "ok")));
+
+  // Pre-Turn warmup: inject both a plain-text skill body and a JSON data lookup.
+  const char* skill_args = R"({"name":"git-workflow"})";
+  const char* skill_body = "Skill directory: git-workflow/\n\n# Git Rules";
+  ASSERT_TRUE(warmup_conv
+                  ->InjectSyntheticToolExchange("warmup_skill_1", "load_skill",
+                                                skill_args, skill_body)
+                  .ok());
+  // Exact replay with identical call_id + payload is idempotent.
+  ASSERT_TRUE(warmup_conv
+                  ->InjectSyntheticToolExchange("warmup_skill_1", "load_skill",
+                                                skill_args, skill_body)
+                  .ok());
+  // Conflicting payload on the same call_id fails with AlreadyExists.
+  EXPECT_TRUE(absl::IsAlreadyExists(warmup_conv->InjectSyntheticToolExchange(
+      "warmup_skill_1", "load_skill", skill_args, "different result")));
+
+  const char* data_args = R"({"user_id":"u42"})";
+  const char* data_result = R"({"tier":"pro","quota":100})";
+  ASSERT_TRUE(warmup_conv
+                  ->InjectSyntheticToolExchange("warmup_data_2", "fetch_profile",
+                                                data_args, data_result)
+                  .ok());
+  EXPECT_EQ(http.attempts(), 0);
+
+  CancelSource cancel;
+  ASSERT_TRUE(
+      Send(*baseline_conv, kUserMessage, io, cancel.Token()).response.ok());
+  ASSERT_TRUE(
+      Send(*warmup_conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  ASSERT_EQ(http.requests().size(), 2u);
+  const json baseline_msgs = json::parse(http.requests()[0].body)["messages"];
+  const json warmup_msgs = json::parse(http.requests()[1].body)["messages"];
+
+  // Byte-level Prefix KV Cache check: messages[0] is identical to a non-warmed
+  // conversation.
+  // Wire request for warmup_conv Turn 1 carries:
+  //   [0] system, [1] assistant(warmup_skill_1), [2] tool(warmup_skill_1),
+  //   [3] assistant(warmup_data_2), [4] tool(warmup_data_2), [5] user("hi").
+  ASSERT_GE(baseline_msgs.size(), 1u);
+  ASSERT_EQ(warmup_msgs.size(), 6u);
+  EXPECT_EQ(baseline_msgs[0].dump(), warmup_msgs[0].dump());
+  EXPECT_EQ(warmup_msgs[0]["role"], "system");
+  EXPECT_EQ(warmup_msgs[0]["content"], kStaticPrompt);
+
+  EXPECT_EQ(warmup_msgs[1]["role"], "assistant");
+  EXPECT_TRUE(warmup_msgs[1]["content"].is_null());
+  EXPECT_EQ(warmup_msgs[1]["tool_calls"][0]["id"], "warmup_skill_1");
+  EXPECT_EQ(warmup_msgs[1]["tool_calls"][0]["type"], "function");
+  EXPECT_EQ(warmup_msgs[1]["tool_calls"][0]["function"]["name"], "load_skill");
+  EXPECT_EQ(warmup_msgs[1]["tool_calls"][0]["function"]["arguments"],
+            skill_args);
+  EXPECT_EQ(warmup_msgs[2]["role"], "tool");
+  EXPECT_EQ(warmup_msgs[2]["tool_call_id"], "warmup_skill_1");
+  EXPECT_EQ(warmup_msgs[2]["content"], skill_body);
+
+  EXPECT_EQ(warmup_msgs[3]["role"], "assistant");
+  EXPECT_EQ(warmup_msgs[3]["tool_calls"][0]["id"], "warmup_data_2");
+  EXPECT_EQ(warmup_msgs[3]["tool_calls"][0]["function"]["name"],
+            "fetch_profile");
+  EXPECT_EQ(warmup_msgs[4]["role"], "tool");
+  EXPECT_EQ(warmup_msgs[4]["tool_call_id"], "warmup_data_2");
+  EXPECT_EQ(warmup_msgs[4]["content"], data_result);
+
+  EXPECT_EQ(warmup_msgs[5]["role"], "user");
+  EXPECT_EQ(warmup_msgs[5]["content"], "hi");
+
+  // Forking history with synthetic exchanges exports a valid conversation prefix.
+  auto exported = warmup_conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+  const json forked = json::parse(*exported);
+  // 2*(assistant+tool) + user + assistant("after_warmup") = 6 settled messages.
+  EXPECT_EQ(forked.size(), 6u);
+}
+
+TEST(OpenAiChatBackendTest,
+     InjectSyntheticToolExchangeBetweenTurnsRepairsDanglingCalls) {
+  asio::io_context io;
+  // Turn 1 assistant emits an unanswered tool_call (e.g. turn aborted at max_iter).
+  const std::string tool_call_frame =
+      R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dangling_1",)"
+      R"("type":"function","function":{"name":"search","arguments":"{}"}}]}}]})";
+  testing::FakeHttpClient http({
+      {.frames = {tool_call_frame}},
+      {.frames = {TextFrame("turn2_answer")}},
+  });
+
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(WithSystem("System Anchor"));
+  CancelSource cancel;
+
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  // Before Turn 2, Pre-Turn accelerator injects a synthetic warmup exchange.
+  ASSERT_TRUE(conv->InjectSyntheticToolExchange(
+                      "warmup_turn2", "read_context", R"({"k":"v"})",
+                      R"({"found":true})")
+                  .ok());
+
+  ASSERT_TRUE(
+      Send(*conv,
+           R"({"role":"user","content":[{"type":"text","text":"turn 2"}]})", io,
+           cancel.Token())
+          .response.ok());
+
+  ASSERT_EQ(http.requests().size(), 2u);
+  const json msgs = json::parse(http.requests()[1].body)["messages"];
+  // [0] system, [1] user("hi"), [2] assistant(dangling_1),
+  // [3] tool(dangling_1 placeholder), [4] assistant(warmup_turn2),
+  // [5] tool(warmup_turn2), [6] user("turn 2")
+  ASSERT_EQ(msgs.size(), 7u);
+  EXPECT_EQ(msgs[0]["role"], "system");
+  EXPECT_EQ(msgs[0]["content"], "System Anchor");
+  EXPECT_EQ(msgs[3]["role"], "tool");
+  EXPECT_EQ(msgs[3]["tool_call_id"], "dangling_1");
+  EXPECT_EQ(msgs[4]["tool_calls"][0]["id"], "warmup_turn2");
+  EXPECT_EQ(msgs[5]["tool_call_id"], "warmup_turn2");
+  EXPECT_EQ(msgs[6]["content"], "turn 2");
+}
+
+TEST(OpenAiChatBackendTest,
+     InjectSyntheticToolExchangeSanitizesInvalidUtf8ResultWithoutPoisoningSession) {
+  asio::io_context io;
+  testing::FakeHttpClient http({{.frames = {TextFrame("recovered")}}});
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(WithSystem("Static Prompt"));
+
+  // Truncated UTF-8 multi-byte sequence + stray 0xFF byte.
+  const std::string bad_utf8 = std::string("prefix \xE4\xBD\xFF suffix");
+  ASSERT_TRUE(conv->InjectSyntheticToolExchange("warmup_utf8", "read_file",
+                                                R"({"path":"a.txt"})", bad_utf8)
+                  .ok());
+
+  CancelSource cancel;
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  ASSERT_EQ(http.requests().size(), 1u);
+  const json body = json::parse(http.requests()[0].body, nullptr, false);
+  ASSERT_FALSE(body.is_discarded());
+  ASSERT_EQ(body["messages"].size(), 4u);
+  EXPECT_EQ(body["messages"][2]["role"], "tool");
+  EXPECT_NE(body["messages"][2]["content"].get<std::string>().find("prefix "),
+            std::string::npos);
+  EXPECT_NE(body["messages"][2]["content"].get<std::string>().find(" suffix"),
+            std::string::npos);
+
+  auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+  EXPECT_FALSE(json::parse(*exported, nullptr, false).is_discarded());
 }
 
 }  // namespace

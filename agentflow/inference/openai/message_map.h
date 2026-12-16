@@ -60,11 +60,12 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages);
 
 // Builds the request body. `opts.tools_json` is already the OpenAI tools shape
 // (AgentNode::BuildToolsJson emits it), so it is passed through verbatim; an
-// empty array is omitted entirely.
+// empty array (or `allow_tools == false`) omits `tools` entirely.
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
-                              bool stream, bool strict_tools = false);
+                              bool stream, bool strict_tools = false,
+                              bool allow_tools = true);
 
 // Converts a NON-streaming /v1/chat/completions response body into canonical
 // assistant JSON. (The streaming path uses StreamAccumulator instead.)

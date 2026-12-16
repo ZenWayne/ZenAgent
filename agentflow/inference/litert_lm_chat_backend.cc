@@ -18,6 +18,8 @@ namespace {
 
 class LiteRtLmChatConversation : public IConversation {
  public:
+  using IConversation::SendAsync;
+
   LiteRtLmChatConversation(
       std::shared_ptr<LiteRtLmConversation> conv, bool constrained,
       std::shared_ptr<LiteRtLmChatBackend::EngineSlot> engine_slot,
