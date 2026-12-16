@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "min_disk_gib": 6,
+  "min_memory_mib": 2048,
   "startup_options": [
     "--batch",
     "--nosystem_rc",

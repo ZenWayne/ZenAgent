@@ -21,18 +21,38 @@ on:
         type: choice
         default: all
         options: [build, test, all]
+      comparison_base:
+        description: 'Exact comparison commit SHA; empty means conservatively unknown history'
+        type: string
+        required: false
+      classification_mode:
+        description: 'Change classification mode for workflow_dispatch (conservative runs full CI; scoped classifies comparison_base..HEAD)'
+        type: choice
+        default: conservative
+        options: [conservative, scoped]
 concurrency:
-  group: zenagent-ci-${{ inputs.source_ref || github.sha }}
+  # Isolate master/main pushes from workflow_dispatch runs.
+  # Keep cancel-in-progress: false so consecutive master pushes serialize without
+  # cancelling earlier commits (Baton treats cancelled runs as red, and
+  # change_classifier.py diffs against github.event.before).
+  group: zenagent-ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || 'push' }}
   cancel-in-progress: false
 jobs:
   quality:
-    name: CI contracts
+    name: CI contracts & classification
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
       image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
     timeout-minutes: 10
+    outputs:
+      premerge_verified: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
+      skip_all: ${{ steps.classify.outputs.skip_all || 'false' }}
+      run_verify: ${{ steps.classify.outputs.run_verify || 'true' }}
+      domains: ${{ steps.classify.outputs.domains || 'all' }}
+      reason: ${{ steps.premerge.outputs.premerge_verified == 'true' && steps.premerge.outputs.reason || steps.classify.outputs.reason || '' }}
     env:
       CI: 'true'
+      CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.before || '' }}
     steps:
       # Plain git clone instead of actions/checkout: this repository carries
       # gitlinks (edge-agent-workspace, rig) without .gitmodules entries, and the
@@ -47,21 +67,122 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory '*'
-          git -c http.extraHeader="Authorization: Basic $(printf 'oauth2:%s' "$GH_TOKEN" | base64)" \
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
               clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
-          git -C source fetch --quiet origin "$SOURCE_REF"
+          git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              fetch --quiet --no-tags origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
-      - name: Static CI contract, no compiler
+
+      - name: Fetch comparison base commit
+        if: env.CI_COMPARISON_BASE != '' && env.CI_COMPARISON_BASE != '0000000000000000000000000000000000000000'
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          timeout 60 git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+            fetch --quiet --no-tags --depth=1 -- origin "$CI_COMPARISON_BASE" || true
+
+      - name: Check pre-merge tree verification
+        id: premerge
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          FORGEJO_FETCH_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p /workspace/results
+          python3 source/deploy/ci/check_premerge_verified.py \
+            --suite ci \
+            --source source \
+            --event-name "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
+            --github-output "$GITHUB_OUTPUT" \
+            --skip-log /workspace/results/ci.log
+
+      - name: Classify changes for CI gate
+        id: classify
+        if: steps.premerge.outputs.premerge_verified != 'true'
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_FORCED: ${{ github.event.forced || 'false' }}
+          CI_ALLOW_DISPATCH_CLASSIFICATION: ${{ inputs.classification_mode == 'scoped' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /workspace/results
+          python3 source/deploy/ci/change_classifier.py \
+            --source source \
+            --base-sha "$CI_COMPARISON_BASE" \
+            --event-name "$CI_EVENT_NAME" \
+            --forced "$CI_EVENT_FORCED" \
+            --allow-dispatch-classification "$CI_ALLOW_DISPATCH_CLASSIFICATION" \
+            --github-output "$GITHUB_OUTPUT" \
+            --skip-log /workspace/results/ci.log
+
+      - name: Static CI contract and Python unit tests, no compiler
+        if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /workspace/results
           cd source
           export CI_WORKSPACE="$PWD" CI_SCRATCH=/workspace/.ci
-          bash deploy/ci/contract-check.sh
+          {
+            bash deploy/ci/contract-check.sh
+            python3 -m unittest discover -s deploy/ci/tests -p 'test_*.py' -v
+          } 2>&1 | tee /workspace/results/ci.log
+
+      - name: Write identity for short-circuited or quality-only run
+        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
+        env:
+          PREMERGE_VERIFIED: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
+          SKIP_ALL: ${{ steps.classify.outputs.skip_all || 'false' }}
+          DOMAINS: ${{ steps.classify.outputs.domains || '' }}
+          REASON: ${{ steps.premerge.outputs.premerge_verified == 'true' && steps.premerge.outputs.reason || steps.classify.outputs.reason || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /workspace/results
+          source_sha=$(git -C source rev-parse HEAD 2>/dev/null || echo unknown)
+          args=(
+            --output /workspace/results/identity.json
+            --source-sha "$source_sha"
+            --configuration-sha "$source_sha"
+          )
+          if [[ $PREMERGE_VERIFIED == 'true' || $SKIP_ALL == 'true' ]]; then
+            args+=(--short-circuited --short-circuit-reason "$REASON")
+          fi
+          if [[ -n $DOMAINS ]]; then
+            args+=(--domains "$DOMAINS")
+          fi
+          python3 source/deploy/ci/write_identity.py "${args[@]}"
+
+      - name: Retain quality or short-circuit log
+        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
+        uses: actions/upload-artifact@v3
+        with:
+          name: ci-log
+          path: /workspace/results/ci.log
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Retain quality or short-circuit identity
+        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
+        uses: actions/upload-artifact@v3
+        with:
+          name: ci-source-identity
+          path: /workspace/results/identity.json
+          retention-days: 7
+          if-no-files-found: warn
 
   verify:
     name: Build and test
     needs: quality
+    if: needs.quality.outputs.premerge_verified != 'true' && needs.quality.outputs.skip_all != 'true' && needs.quality.outputs.run_verify == 'true'
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
       image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
@@ -70,8 +191,8 @@ jobs:
       CI: 'true'
       SCOPE: ${{ inputs.scope || 'all' }}
       # Compilation happens only here: inside the throwaway job container. The
-      # disk floor lives in deploy/ci/bazel-ci-config.json so there is one place
-      # to change it; nothing here overrides it.
+      # disk and memory floors live in deploy/ci/bazel-ci-config.json so there
+      # is one place to change them; nothing here overrides them.
     steps:
       - name: Clone source at the requested revision
         env:
@@ -82,9 +203,12 @@ jobs:
         run: |
           set -euo pipefail
           git config --global --add safe.directory '*'
-          git -c http.extraHeader="Authorization: Basic $(printf 'oauth2:%s' "$GH_TOKEN" | base64)" \
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
               clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
-          git -C source fetch --quiet origin "$SOURCE_REF"
+          git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              fetch --quiet --no-tags origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
       - name: Locked Bazel build and unit tests
@@ -121,6 +245,73 @@ jobs:
             /workspace/results/build.bep.jsonl
             /workspace/results/test.bep.jsonl
             /workspace/results/test-report.json
+            /workspace/results/phase-metrics.jsonl
             /workspace/results/testlogs/
           retention-days: 7
           if-no-files-found: warn
+
+  report:
+    name: Report master CI status
+    needs: [quality, verify]
+    if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    runs-on: ${{ inputs.runner || 'linux-small' }}
+    container:
+      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+    timeout-minutes: 5
+    continue-on-error: true
+    env:
+      CI: 'true'
+    steps:
+      - name: Clone source for reporter and commit metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              clone --quiet --no-tags --depth=1 "$SERVER_URL/$REPOSITORY.git" source
+          git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
+          git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
+      - name: Download check log on failure
+        if: needs.quality.result == 'failure' || needs.verify.result == 'failure'
+        continue-on-error: true
+        uses: actions/download-artifact@v3
+        with:
+          name: ci-log
+          path: /workspace/downloaded-log
+      - name: Report master CI status to GitHub Issue
+        env:
+          GH_ISSUE_TOKEN: ${{ secrets.GH_ISSUE_TOKEN }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          PREMERGE_VERIFIED: ${{ needs.quality.outputs.premerge_verified || 'false' }}
+        run: |
+          set -euo pipefail
+          if [[ "$QUALITY_RESULT" == "failure" || "$VERIFY_RESULT" == "failure" ]]; then
+            overall="failure"
+          elif [[ "$QUALITY_RESULT" == "cancelled" || "$VERIFY_RESULT" == "cancelled" ]]; then
+            overall="cancelled"
+          elif [[ "$VERIFY_RESULT" == "success" || "$PREMERGE_VERIFIED" == "true" ]]; then
+            overall="success"
+          else
+            # Short-circuited non-business or quality-only push: do not auto-close
+            # an existing master verify failure issue when verify did not run.
+            overall="skipped"
+          fi
+          log_args=()
+          if [[ -f /workspace/downloaded-log/ci.log ]]; then
+            log_args=(--log-path /workspace/downloaded-log/ci.log)
+          fi
+          python3 source/deploy/ci/report_ci_issue.py \
+            --workflow ci \
+            --status "$overall" \
+            --sha "${{ github.sha }}" \
+            --source-dir source \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}" \
+            "${log_args[@]}"
