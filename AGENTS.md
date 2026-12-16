@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## DevOps 工作流（Baton 三层规范）
+
+- 本仓库的 AI 工程与 CI/CD 协作规范位于 [`docs/workflow/`](docs/workflow/README.md)（`plan` / `dev` / `ci` / `cd` / `ops` + `pipelines/`，遵循 Baton `wf-spec v2`）。
+- 查看或组装阶段工作流：`baton wf --list`、`baton wf --list --json`、`baton wf del review 3 -- "<task>"`。
+
 ## 构建与验证：只在 Forgejo CI，禁止宿主编译
 
 - **绝对禁止在宿主机编译项目。** 任何 checkout（含本 worktree）里都不允许执行 `bazel`（`build`/`test`/`run`）、`cmake`、`make`、`g++`、`gradle`；宿主残留的 `bazel-*`、`bazel-out/`、`~/.cache/bazel/` 不能当作验证证据。宿主上唯一允许的构建动作是 CI 镜像本身：`podman build --network host -f deploy/ci/Containerfile -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 .`（只装工具链，不编项目源码）。
