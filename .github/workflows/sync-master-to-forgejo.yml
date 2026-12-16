@@ -20,6 +20,7 @@ jobs:
       - name: Checkout master
         uses: actions/checkout@v4
         with:
+          ref: master
           fetch-depth: 0
           submodules: false
 
@@ -38,6 +39,7 @@ jobs:
           FORGEJO_REPO: wayne/zenagent.git
         run: |
           set -euo pipefail
+          [[ -n "$FORGEJO_TOKEN" ]] || { echo "FORGEJO_TOKEN secret is not set" >&2; exit 1; }
           AUTH_HEADER=$(printf '%s:%s' "$FORGEJO_USER" "$FORGEJO_TOKEN" | base64 -w0)
           echo "::add-mask::${AUTH_HEADER}"
           git -c "http.${FORGEJO_HOST}/.extraHeader=Authorization: Basic ${AUTH_HEADER}" \

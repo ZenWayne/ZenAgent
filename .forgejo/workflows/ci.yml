@@ -290,14 +290,19 @@ jobs:
           GH_ISSUE_TOKEN: ${{ secrets.GH_ISSUE_TOKEN }}
           QUALITY_RESULT: ${{ needs.quality.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
+          PREMERGE_VERIFIED: ${{ needs.quality.outputs.premerge_verified || 'false' }}
         run: |
           set -euo pipefail
           if [[ "$QUALITY_RESULT" == "failure" || "$VERIFY_RESULT" == "failure" ]]; then
             overall="failure"
           elif [[ "$QUALITY_RESULT" == "cancelled" || "$VERIFY_RESULT" == "cancelled" ]]; then
             overall="cancelled"
-          else
+          elif [[ "$VERIFY_RESULT" == "success" || "$PREMERGE_VERIFIED" == "true" ]]; then
             overall="success"
+          else
+            # Short-circuited non-business or quality-only push: do not auto-close
+            # an existing master verify failure issue when verify did not run.
+            overall="skipped"
           fi
           log_args=()
           if [[ -f /workspace/downloaded-log/ci.log ]]; then

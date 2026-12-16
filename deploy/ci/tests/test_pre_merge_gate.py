@@ -116,7 +116,12 @@ class PreMergeGateTest(unittest.TestCase):
                 )
             if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/101"):
                 poll_count += 1
-                status = "success" if poll_count >= 1 else "running"
+                if poll_count == 1:
+                    status = "blocked"
+                elif poll_count == 2:
+                    status = "running"
+                else:
+                    status = "success"
                 return _proc(0, json.dumps({"id": 101, "index_in_repo": 12, "status": status}))
             raise AssertionError(f"unexpected cmd: {args}")
 

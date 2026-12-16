@@ -45,7 +45,7 @@ DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
 DEFAULT_SUITE = "ci"
 
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
-    {"waiting", "running", "queued", "in_progress", "pending"}
+    {"waiting", "running", "queued", "in_progress", "pending", "blocked"}
 )
 _SUCCESS_RUN_STATUSES: frozenset[str] = frozenset({"success", "succeeded", "passed"})
 _FAILURE_STATUS_STATES: frozenset[str] = frozenset(
