@@ -716,8 +716,10 @@ def execute_gate(
 
             sleep_fn(cfg.poll_interval_sec)
 
-        # 7. Passed: publish verified tree marker & optional GitHub Commit Status
-        push_verified_tree_marker(cfg, tree_sha=tree_sha, suite=DEFAULT_SUITE, run_cmd=run_cmd)
+        # 7. Passed: publish verified tree marker only when full verify ran,
+        # so refs/ci-verified/ci/<tree_sha> strictly certifies full build+test.
+        if classification.run_verify:
+            push_verified_tree_marker(cfg, tree_sha=tree_sha, suite=DEFAULT_SUITE, run_cmd=run_cmd)
         report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
 
         summary = {

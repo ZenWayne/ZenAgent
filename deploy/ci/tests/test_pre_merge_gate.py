@@ -242,6 +242,49 @@ class PreMergeGateTest(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertTrue(any(c[:4] == ["fj", "run", "cancel", "30"] for c in calls))
 
+    def test_ci_contract_only_pr_dispatches_but_skips_verified_tree_marker(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "deploy/ci/report_ci_issue.py\n")
+            if args[:2] == ["git", "push"]:
+                return _proc(0)
+            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
+                return _proc(
+                    0,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 404,
+                                    "index_in_repo": 40,
+                                    "workflow_id": "ci.yml",
+                                    "trigger_event": "workflow_dispatch",
+                                    "title": f"ci · {HEAD_SHA} · all",
+                                    "status": "success",
+                                }
+                            ]
+                        }
+                    ),
+                )
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(self._cfg(check_master_health=False), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        self.assertEqual(rc, 0)
+        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
+        self.assertFalse(any("refs/ci-verified/" in " ".join(c) for c in push_cmds))
+        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()
