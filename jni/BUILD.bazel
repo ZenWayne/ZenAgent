@@ -3,48 +3,105 @@
 # Builds libagentflow_jni.so — the JNI shared library that the Kotlin/JVM
 # layer loads via System.loadLibrary("agentflow_jni"). Pulls in all the
 # C++ agentflow surface needed for the MVP runAgent + runJsonWorkflow paths.
+#
+# Build variants:
+#   - Default (with_litert=true):  //jni:libagentflow_jni.so (includes LiteRT-LM)
+#   - Flag-switched cloud-only:    --define=with_litert=false //jni:libagentflow_jni.so
+#   - Explicit cloud-only target:  //jni:libagentflow_jni_cloud.so
 
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
+
+config_setting(
+    name = "without_litert",
+    values = {"define": "with_litert=false"},
+)
+
+cc_library(
+    name = "local_backend_factory",
+    srcs = ["local_backend_factory.cc"],
+    hdrs = ["local_backend_factory.h"],
+    local_defines = select({
+        ":without_litert": ["AGENTFLOW_WITH_LITERT=0"],
+        "//conditions:default": ["AGENTFLOW_WITH_LITERT=1"],
+    }),
+    deps = [
+        "//agentflow/inference:chat_backend",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ] + select({
+        ":without_litert": [],
+        "//conditions:default": ["//agentflow/inference"],
+    }),
+)
+
+# Always-cloud variant of local_backend_factory (no LiteRT-LM dependency).
+cc_library(
+    name = "local_backend_factory_cloud",
+    srcs = ["local_backend_factory.cc"],
+    hdrs = ["local_backend_factory.h"],
+    local_defines = ["AGENTFLOW_WITH_LITERT=0"],
+    deps = [
+        "//agentflow/inference:chat_backend",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)
+
+# `-z,notext` PERMITS text relocations. On the host (GNU ld) the combined
+# archive carries no real .text relocs, so the flag is a harmless belt.
+# On the NDK/arm64 cross-build it is actively harmful: it silently lets
+# real runtime text relocations through, producing a .so with DT_TEXTREL
+# that Android's loader REJECTS ("dlopen failed: ... has text relocations").
+# So we DROP it for android and let lld ENFORCE no-textrel (it will error
+# and name any offending object instead of shipping an unloadable .so).
+# Kept ONLY for the host config where it is benign.
+_JNI_LINKOPTS = select({
+    "//bazel/platforms:is_android": [],
+    "//conditions:default": ["-Wl,-z,notext"],
+})
+
+_JNI_COMMON_DEPS = [
+    # Official JNI headers. Bazel auto-detects the system JDK (via JAVA_HOME
+    # or `java` on PATH) and materializes @local_jdk locally — no network,
+    # no rules_java entry in MODULE.bazel needed on Bazel 7+.
+    "@bazel_tools//tools/jdk:jni",
+    "//agentflow/core",
+    "//agentflow/nodes",
+    "//agentflow/tools",
+    "//agentflow/workflow:workflow",
+    "//agentflow/workflow:workflow_loader",
+    "//agentflow/workflow:workflow_runner",
+    "//proto:agentflow_proto",
+    "@abseil-cpp//absl/status",
+    "@abseil-cpp//absl/status:statusor",
+    "@asio",
+] + select({
+    # @bazel_tools//tools/jdk:jni only exposes jni_md.h for os:linux target
+    # platforms; cross-compiling for os:android needs this shim so jni.h's
+    # `#include "jni_md.h"` resolves. See bazel/toolchains:android_jni_md.
+    "//bazel/platforms:is_android": ["//bazel/toolchains:android_jni_md"],
+    "//conditions:default": [],
+})
 
 cc_binary(
     name = "libagentflow_jni.so",
     srcs = ["agentflow_jni.cc"],
     linkshared = True,
-    # `-z,notext` PERMITS text relocations. On the host (GNU ld) the combined
-    # archive carries no real .text relocs, so the flag is a harmless belt.
-    # On the NDK/arm64 cross-build it is actively harmful: it silently lets
-    # real runtime text relocations through, producing a .so with DT_TEXTREL
-    # that Android's loader REJECTS ("dlopen failed: ... has text relocations").
-    # So we DROP it for android and let lld ENFORCE no-textrel (it will error
-    # and name any offending object instead of shipping an unloadable .so).
-    # Kept ONLY for the host config where it is benign.
-    linkopts = select({
-        "//bazel/platforms:is_android": [],
-        "//conditions:default": ["-Wl,-z,notext"],
-    }),
-    deps = [
-        # Official JNI headers. Bazel auto-detects the system JDK (via JAVA_HOME
-        # or `java` on PATH) and materializes @local_jdk locally — no network,
-        # no rules_java entry in MODULE.bazel needed on Bazel 7.
-        "@bazel_tools//tools/jdk:jni",
-        "//agentflow/core",
-        "//agentflow/inference",
-        "//agentflow/nodes",
-        "//agentflow/tools",
-        "//agentflow/workflow:workflow",
-        "//agentflow/workflow:workflow_loader",
-        "//agentflow/workflow:workflow_runner",
-        "//proto:agentflow_proto",
-        "@asio",
-    ] + select({
-        # @bazel_tools//tools/jdk:jni only exposes jni_md.h for os:linux target
-        # platforms; cross-compiling for os:android needs this shim so jni.h's
-        # `#include "jni_md.h"` resolves. See bazel/toolchains:android_jni_md.
-        "//bazel/platforms:is_android": ["//bazel/toolchains:android_jni_md"],
-        "//conditions:default": [],
-    }),
+    linkopts = _JNI_LINKOPTS,
+    deps = _JNI_COMMON_DEPS + [":local_backend_factory"],
+)
+
+# Explicit cloud-only JNI shared library without LiteRT-LM static archives.
+cc_binary(
+    name = "libagentflow_jni_cloud.so",
+    srcs = ["agentflow_jni.cc"],
+    linkshared = True,
+    linkopts = _JNI_LINKOPTS,
+    deps = _JNI_COMMON_DEPS + [":local_backend_factory_cloud"],
 )
 
 # Device smoke check: dlopens libagentflow_jni.so on a real arm64 device and
