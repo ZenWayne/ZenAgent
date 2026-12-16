@@ -14,21 +14,9 @@
 #include <asio/awaitable.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/inference/model_name.h"
 
 namespace agentflow {
-
-// Provider model identifiers are bounded printable tokens, never credentials.
-inline absl::Status ValidateModelName(std::string_view name) {
-  if (name.empty() || name.size() > 128) {
-    return absl::InvalidArgumentError("model_name must contain 1 to 128 bytes");
-  }
-  for (unsigned char c : name) {
-    if (c <= 32 || c >= 127) {
-      return absl::InvalidArgumentError("model_name must be a printable token without whitespace");
-    }
-  }
-  return absl::OkStatus();
-}
 
 // One text delta from the model.
 //
@@ -79,6 +67,17 @@ struct ChatConversationOptions {
   std::string initial_history_json;
 };
 
+// Single-turn request overrides applied ONLY to one SendAsync invocation.
+// Conversation-level defaults (sticky model, tools_json, system_message_json)
+// stay untouched for subsequent turns so cloud Prefix KV Cache remains stable.
+struct SendOptions {
+  // When non-empty, overrides the model for this single SendAsync request.
+  std::string model_override;
+  // When false, omits tool schemas for this single SendAsync request without
+  // mutating the conversation's configured tools_json.
+  bool allow_tools = true;
+};
+
 // One multi-turn conversation. The implementation OWNS history: locally the
 // engine does (so KV cache is reused across turns), remotely an internal
 // messages array does. Callers never thread history between turns.
@@ -103,11 +102,48 @@ class IConversation {
       std::string message_json, const TokenSink& on_token,
       const CancelToken& cancel) = 0;
 
+  // Sends one message JSON with per-turn `SendOptions` overrides. Backends that
+  // do not support per-turn overrides still accept default options seamlessly
+  // and reject unsupported non-default overrides explicitly instead of dropping
+  // them silently.
+  virtual asio::awaitable<absl::StatusOr<std::string>> SendAsync(
+      std::string message_json, const TokenSink& on_token,
+      const CancelToken& cancel, SendOptions send_opts) {
+    if (!send_opts.model_override.empty()) {
+      if (auto s = ValidateModelName(send_opts.model_override); !s.ok()) {
+        co_return s;
+      }
+      co_return absl::UnimplementedError(
+          "single-turn model override unsupported");
+    }
+    if (!send_opts.allow_tools) {
+      co_return absl::UnimplementedError(
+          "single-turn tool suppression unsupported");
+    }
+    co_return co_await SendAsync(std::move(message_json), on_token, cancel);
+  }
+
   // Records a completed canonical tool-result message without inference. Call
   // between SendAsync requests when the tool loop ends before another send.
   // Backends without mutable message history retain their existing behavior.
   virtual absl::Status AppendToolResults(std::string_view /*message_json*/) {
     return absl::UnimplementedError("tool-result append unsupported");
+  }
+
+  // Appends a synthetic paired assistant tool_call + tool result exchange
+  // without running inference:
+  //   {"role":"assistant", "content":null,
+  //    "tool_calls":[{"id":call_id, "type":"function",
+  //                   "function":{"name":tool_name, "arguments":args_json}}]}
+  //   {"role":"tool", "tool_call_id":call_id, "content":result_json}
+  // Keeps the static `system_prompt` byte-for-byte unchanged so cloud Prefix KV
+  // Cache hits 100%. Call on the conversation's executor between sends.
+  virtual bool SupportsSyntheticToolExchange() const { return false; }
+  virtual absl::Status InjectSyntheticToolExchange(
+      std::string_view /*call_id*/, std::string_view /*tool_name*/,
+      std::string_view /*args_json*/, std::string_view /*result_json*/) {
+    return absl::UnimplementedError(
+        "synthetic tool exchange injection unsupported");
   }
 
   // Breaks the in-flight request. Safe to call from any thread.

@@ -3,15 +3,53 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+# Zero-heavy-dep identifier validation shared across inference components.
+cc_library(
+    name = "model_name",
+    hdrs = ["model_name.h"],
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
 # The engine-agnostic seam. Deliberately does NOT depend on LiteRT-LM.
 cc_library(
     name = "chat_backend",
     hdrs = ["chat_backend.h"],
     deps = [
+        ":model_name",
         "//agentflow/core",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@asio",
+    ],
+)
+
+cc_library(
+    name = "decision_backend",
+    srcs = ["decision_backend.cc"],
+    hdrs = ["decision_backend.h"],
+    deps = [
+        ":model_name",
+        "//agentflow/core",
+        "//agentflow/net:http_client",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "model_catalog",
+    srcs = ["model_catalog.cc"],
+    hdrs = ["model_catalog.h"],
+    deps = [
+        ":model_name",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
     ],
 )
 

@@ -16,6 +16,8 @@
 #include <asio/use_awaitable.hpp>
 #include <nlohmann/json.hpp>
 
+#include "agentflow/core/json_text.h"
+#include "agentflow/inference/model_name.h"
 #include "agentflow/inference/openai/message_map.h"
 #include "agentflow/inference/openai/stream_accumulator.h"
 
@@ -29,6 +31,12 @@ using json = nlohmann::json;
 bool IsRetryable(const absl::Status& s) {
   return s.code() == absl::StatusCode::kUnavailable ||
          s.code() == absl::StatusCode::kResourceExhausted;
+}
+
+std::string SanitizeUtf8(std::string_view text) {
+  const std::string dumped = DumpJsonLenient(json(std::string(text)));
+  const json parsed = json::parse(dumped, nullptr, false);
+  return parsed.is_string() ? parsed.get<std::string>() : std::string{};
 }
 
 // A forkable history must be a valid OpenAI conversation prefix: every tool
@@ -93,6 +101,22 @@ class OpenAiConversation : public IConversation {
   asio::awaitable<absl::StatusOr<std::string>> SendAsync(
       std::string message_json, const TokenSink& on_token,
       const CancelToken& cancel) override {
+    co_return co_await SendAsync(std::move(message_json), on_token, cancel,
+                                 SendOptions{});
+  }
+
+  asio::awaitable<absl::StatusOr<std::string>> SendAsync(
+      std::string message_json, const TokenSink& on_token,
+      const CancelToken& cancel, SendOptions send_opts) override {
+    if (!send_opts.model_override.empty()) {
+      if (auto s = ValidateModelName(send_opts.model_override); !s.ok()) {
+        co_return s;
+      }
+    }
+    const std::string effective_model = send_opts.model_override.empty()
+                                            ? opts_.model
+                                            : send_opts.model_override;
+
     // ImportHistory is only legal before the conversation has anything of its
     // own; once a turn starts, the messages array is this conversation's
     // history and seeding it would corrupt the exchange.
@@ -160,8 +184,9 @@ class OpenAiConversation : public IConversation {
         }
       }
 
-      req.body = BuildRequestBody(opts_.model, conv_opts_, *wire,
-                                  /*stream=*/true, opts_.strict_tools);
+      req.body = BuildRequestBody(effective_model, conv_opts_, *wire,
+                                  /*stream=*/true, opts_.strict_tools,
+                                  send_opts.allow_tools);
 
       StreamAccumulator acc(opts_.provider);
       bool emitted = false;
@@ -232,6 +257,76 @@ class OpenAiConversation : public IConversation {
     return absl::OkStatus();
   }
 
+  bool SupportsSyntheticToolExchange() const override { return true; }
+
+  absl::Status InjectSyntheticToolExchange(
+      std::string_view call_id, std::string_view tool_name,
+      std::string_view args_json, std::string_view result_json) override {
+    if (auto s = ValidatePrintableToken(call_id, "call_id"); !s.ok()) return s;
+    if (auto s = ValidatePrintableToken(tool_name, "tool_name"); !s.ok()) {
+      return s;
+    }
+    const json parsed_args = json::parse(args_json, nullptr, false);
+    if (parsed_args.is_discarded() || !parsed_args.is_object()) {
+      return absl::InvalidArgumentError(
+          "args_json must be a valid JSON object string");
+    }
+
+    json call = {{"id", std::string(call_id)},
+                 {"type", "function"},
+                 {"function",
+                  {{"name", std::string(tool_name)},
+                   {"arguments", std::string(args_json)}}}};
+    json reply = {{"role", "tool"},
+                  {"tool_call_id", std::string(call_id)},
+                  {"content", SanitizeUtf8(result_json)}};
+
+    for (size_t i = 0; i < messages_.size(); ++i) {
+      const auto& message = messages_[i];
+      if (!message.is_object() || !message.contains("tool_calls") ||
+          !message["tool_calls"].is_array()) {
+        continue;
+      }
+      for (const auto& existing : message["tool_calls"]) {
+        if (!existing.is_object() || !existing.contains("id") ||
+            !existing["id"].is_string() ||
+            existing["id"].get_ref<const std::string&>() != call_id) {
+          continue;
+        }
+        if (existing == call) {
+          for (size_t j = i + 1; j < messages_.size() &&
+                                 messages_[j].is_object() &&
+                                 messages_[j].contains("role") &&
+                                 messages_[j]["role"].is_string() &&
+                                 messages_[j]["role"].get_ref<const std::string&>() ==
+                                     "tool";
+               ++j) {
+            if (messages_[j] == reply) return absl::OkStatus();
+          }
+        }
+        return absl::AlreadyExistsError(
+            absl::StrCat("tool call_id '", call_id,
+                         "' already exists with a different call or result"));
+      }
+    }
+
+    // Repair any unanswered dangling tool calls before appending so the history
+    // remains a valid paired conversation prefix while preserving messages_[0]
+    // (the static system prompt) byte-for-byte for Prefix KV Cache hits.
+    auto history = messages_;
+    RepairToolCallPairing(&history);
+    history.push_back({{"role", "assistant"},
+                       {"content", nullptr},
+                       {"tool_calls", json::array({std::move(call)})}});
+    history.push_back(std::move(reply));
+    if (auto status = ValidateForkableHistory(history); !status.ok()) {
+      return status;
+    }
+    messages_ = std::move(history);
+    sent_ = true;
+    return absl::OkStatus();
+  }
+
   bool SupportsHistoryFork() const override { return true; }
 
   absl::StatusOr<std::string> ExportHistory() const override {
@@ -242,7 +337,7 @@ class OpenAiConversation : public IConversation {
     if (auto status = ValidateForkableHistory(out); !status.ok()) {
       return status;
     }
-    return json(out).dump();
+    return DumpJsonLenient(json(out));
   }
 
   absl::Status ImportHistory(std::string_view messages_json) override {

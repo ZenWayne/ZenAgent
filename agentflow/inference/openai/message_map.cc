@@ -7,6 +7,8 @@
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 
+#include "agentflow/core/json_text.h"
+
 namespace agentflow::openai {
 namespace {
 
@@ -364,7 +366,8 @@ bool IsDeepSeekFamily(std::string_view model) {
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
-                              bool stream, bool strict_tools) {
+                              bool stream, bool strict_tools,
+                              bool allow_tools) {
   json body;
   body["model"] = std::string(model);
   body["messages"] = messages;
@@ -374,22 +377,24 @@ std::string BuildRequestBody(std::string_view model,
   if (stream) body["stream_options"] = {{"include_usage", true}};
   if (opts.max_output_tokens > 0) body["max_tokens"] = opts.max_output_tokens;
 
-  json tools = json::parse(opts.tools_json, nullptr, false);
-  if (!tools.is_discarded() && tools.is_array() && !tools.empty()) {
-    // Family-specialized: only DeepSeek models get strict-mode tool passing.
-    // Other OpenAI-compatible endpoints pass tools through verbatim — strict
-    // kwargs/additionalProperties constraints are DeepSeek-specific (Beta).
-    if (strict_tools && IsDeepSeekFamily(model)) {
-      for (auto& t : tools) {
-        if (t.is_object() && t.contains("function") &&
-            t["function"].is_object()) {
-          t["function"] = NormalizeStrictSchema(t["function"]);
+  if (allow_tools) {
+    json tools = json::parse(opts.tools_json, nullptr, false);
+    if (!tools.is_discarded() && tools.is_array() && !tools.empty()) {
+      // Family-specialized: only DeepSeek models get strict-mode tool passing.
+      // Other OpenAI-compatible endpoints pass tools through verbatim — strict
+      // kwargs/additionalProperties constraints are DeepSeek-specific (Beta).
+      if (strict_tools && IsDeepSeekFamily(model)) {
+        for (auto& t : tools) {
+          if (t.is_object() && t.contains("function") &&
+              t["function"].is_object()) {
+            t["function"] = NormalizeStrictSchema(t["function"]);
+          }
         }
       }
+      body["tools"] = std::move(tools);
     }
-    body["tools"] = std::move(tools);
   }
-  return body.dump();
+  return DumpJsonLenient(body);
 }
 
 absl::StatusOr<std::string> ResponseToCanonical(

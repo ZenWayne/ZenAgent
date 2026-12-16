@@ -69,6 +69,8 @@ constexpr char kForkRosterJson[] = R"({
 // Reports a fixed history for a fork export.
 class HistoryConversation : public IConversation {
  public:
+  using IConversation::SendAsync;
+
   explicit HistoryConversation(std::string history)
       : history_(std::move(history)) {}
 
