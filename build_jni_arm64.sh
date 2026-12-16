@@ -163,11 +163,11 @@ fi
 # --- build -----------------------------------------------------------------
 cd "$ZEN_ROOT"
 echo "[build_jni_arm64] building $TARGET (--config=$BAZEL_CONFIG ${LITERT_FLAGS[*]:-})"
-"$BAZEL_BIN" "--bazelrc=${PROXY_RC}" build --config="$BAZEL_CONFIG" "${LITERT_FLAGS[@]}" "$TARGET"
+"$BAZEL_BIN" "--bazelrc=${PROXY_RC}" build --config="$BAZEL_CONFIG" ${LITERT_FLAGS[@]+"${LITERT_FLAGS[@]}"} "$TARGET"
 
 # --- locate the freshly built .so ------------------------------------------
 # Resolve via `bazel cquery` so we pick the arm64 output, not a stale host one.
-BIN_PATH="$("$BAZEL_BIN" "--bazelrc=${PROXY_RC}" cquery --config="$BAZEL_CONFIG" "${LITERT_FLAGS[@]}" --output=files "$TARGET" 2>/dev/null | tail -1)"
+BIN_PATH="$("$BAZEL_BIN" "--bazelrc=${PROXY_RC}" cquery --config="$BAZEL_CONFIG" ${LITERT_FLAGS[@]+"${LITERT_FLAGS[@]}"} --output=files "$TARGET" 2>/dev/null | tail -1)"
 if [[ -z "$BIN_PATH" || ! -f "$BIN_PATH" ]]; then
   BIN_PATH="${ZEN_ROOT}/bazel-bin/jni/${SO_NAME}"
 fi
@@ -204,14 +204,16 @@ case "$ARCH" in
 esac
 
 if [[ -n "$LLVM_READELF" ]]; then
-  if "$LLVM_READELF" -d "$WORK_SO" | grep -q 'TEXTREL'; then
+  READELF_OUT="$("$LLVM_READELF" -d "$WORK_SO")"
+  if grep -Fq 'TEXTREL' <<< "$READELF_OUT"; then
     echo "[build_jni_arm64] ERROR: built .so contains DT_TEXTREL (rejected by Android loader)" >&2
     exit 1
   fi
 fi
 
 if [[ -n "$LLVM_NM" ]]; then
-  if ! "$LLVM_NM" -D --defined-only "$WORK_SO" | grep -q 'Java_agentflow_jni_NativeBridge_runAgent'; then
+  NM_OUT="$("$LLVM_NM" -D --defined-only "$WORK_SO")"
+  if ! grep -Fq 'Java_agentflow_jni_NativeBridge_runAgent' <<< "$NM_OUT"; then
     echo "[build_jni_arm64] ERROR: expected JNI symbol Java_agentflow_jni_NativeBridge_runAgent not exported" >&2
     exit 1
   fi
@@ -231,7 +233,11 @@ if [[ "$STAGE_JNILIBS" == "1" ]]; then
   echo "[build_jni_arm64] STAGED -> $STAGED_SO"
   ls -la "$STAGED_SO"
 else
-  echo "[build_jni_arm64] --no-stage set; artifact remains at $BIN_PATH"
+  if [[ "$BUILD_MODE" == "release" && -n "$LLVM_STRIP" ]]; then
+    echo "[build_jni_arm64] --no-stage set; llvm-strip copy discarded (Bazel output remains at $BIN_PATH; pass --output-dir to keep the stripped .so)"
+  else
+    echo "[build_jni_arm64] --no-stage set; artifact remains at $BIN_PATH"
+  fi
 fi
 
 echo "[build_jni_arm64] done."

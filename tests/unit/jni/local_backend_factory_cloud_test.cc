@@ -1,6 +1,8 @@
 // tests/unit/jni/local_backend_factory_cloud_test.cc
 #include "jni/local_backend_factory.h"
 
+#include <string_view>
+
 #include "absl/status/status.h"
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
