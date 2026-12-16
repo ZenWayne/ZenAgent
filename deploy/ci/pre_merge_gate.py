@@ -1,0 +1,853 @@
+#!/usr/bin/env python3
+"""Baton `hooks.pre_merge` gate: run ZenAgent Forgejo CI before squash merge.
+
+Executed by `baton-runner` in the repository root right after Merge Queue
+updates the head PR branch (`behind_by == 0`) and before `gh pr merge`.
+
+Uses only the Python 3 standard library and delegates Forgejo/GitHub auth to
+existing `git`, `fj`, and `gh` CLIs.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from deploy.ci.change_classifier import ClassificationResult, classify_changes  # noqa: E402
+from deploy.ci.check_premerge_verified import verified_tree_ref  # noqa: E402
+
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SAFE_PR_RE = re.compile(r"^[0-9]+$")
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+DEFAULT_FORGEJO_HOST = "127.0.0.1:3001"
+DEFAULT_FORGEJO_REPO = "wayne/zenagent"
+DEFAULT_FORGEJO_REMOTE = "forgejo"
+DEFAULT_ORIGIN_REMOTE = "origin"
+DEFAULT_GITHUB_REPO = "ZenWayne/ZenAgent"
+DEFAULT_BASE_BRANCH = "master"
+DEFAULT_POLL_INTERVAL_SEC = 10.0
+DEFAULT_TIMEOUT_SEC = 1680.0
+DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC = 30.0
+DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
+DEFAULT_SUITE = "ci"
+
+_ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
+    {"waiting", "running", "queued", "in_progress", "pending"}
+)
+_SUCCESS_RUN_STATUSES: frozenset[str] = frozenset({"success", "succeeded", "passed"})
+_FAILURE_STATUS_STATES: frozenset[str] = frozenset(
+    {"failure", "failed", "error", "timed_out", "cancelled", "canceled"}
+)
+
+CmdRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    repo_root: Path
+    pr_number: str
+    head_sha: str
+    base_branch: str = DEFAULT_BASE_BRANCH
+    github_repo: str = DEFAULT_GITHUB_REPO
+    forgejo_host: str = DEFAULT_FORGEJO_HOST
+    forgejo_repo: str = DEFAULT_FORGEJO_REPO
+    forgejo_remote: str = DEFAULT_FORGEJO_REMOTE
+    origin_remote: str = DEFAULT_ORIGIN_REMOTE
+    poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC
+    dispatch_locate_timeout_sec: float = DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC
+    check_master_health: bool = True
+    allow_red_master: bool = False
+    allow_red_master_labels: tuple[str, ...] = DEFAULT_RED_MASTER_LABELS
+    report_github_status: bool = False
+
+
+@dataclass(frozen=True)
+class ForgejoRun:
+    suite: str
+    api_id: int
+    index_in_repo: int
+    status: str
+    html_url: str
+    title: str
+    reused: bool = False
+
+
+def _default_run_cmd(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _parse_bool_env(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _fj_api_json(
+    endpoint: str,
+    *,
+    host: str,
+    run_cmd: CmdRunner,
+    cwd: Path,
+    timeout: float = 30.0,
+) -> tuple[int, Any, str]:
+    res = run_cmd(
+        ["fj", "api", endpoint, "--host", host],
+        cwd=cwd,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        return res.returncode, None, (res.stderr or res.stdout or "").strip()
+    try:
+        return 0, json.loads(res.stdout or "{}"), ""
+    except json.JSONDecodeError as exc:
+        return 1, None, f"invalid JSON from fj api {endpoint}: {exc}"
+
+
+def _extract_latest_status_states(payload: Any) -> list[tuple[str, str]]:
+    if not isinstance(payload, dict):
+        return []
+    raw_statuses = payload.get("statuses")
+    if not isinstance(raw_statuses, list):
+        return []
+    latest: dict[str, str] = {}
+    for entry in raw_statuses:
+        if not isinstance(entry, dict):
+            continue
+        ctx = str(entry.get("context") or "").strip()
+        state = str(entry.get("status") or entry.get("state") or "").strip().lower()
+        if not ctx or not state:
+            continue
+        if ctx not in latest:
+            latest[ctx] = state
+    return list(latest.items())
+
+
+def _pr_has_bypass_label(
+    cfg: GateConfig,
+    *,
+    run_cmd: CmdRunner,
+) -> tuple[bool, str]:
+    if not cfg.pr_number or not cfg.github_repo or not cfg.allow_red_master_labels:
+        return False, ""
+    res = run_cmd(
+        [
+            "gh",
+            "pr",
+            "view",
+            cfg.pr_number,
+            "--repo",
+            cfg.github_repo,
+            "--json",
+            "labels",
+        ],
+        cwd=cfg.repo_root,
+        timeout=20.0,
+    )
+    if res.returncode != 0:
+        return False, ""
+    try:
+        data = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError:
+        return False, ""
+    allowed = {lbl.strip().lower() for lbl in cfg.allow_red_master_labels if lbl.strip()}
+    for item in data.get("labels") or []:
+        name = str(item.get("name") or "").strip().lower() if isinstance(item, dict) else ""
+        if name in allowed:
+            return True, name
+    return False, ""
+
+
+def check_master_health(
+    cfg: GateConfig,
+    *,
+    run_cmd: CmdRunner,
+) -> tuple[bool, str]:
+    """Return `(healthy_or_allowed, detail)` for Forgejo master red circuit-breaker."""
+    if not cfg.check_master_health:
+        return True, "master health check disabled"
+
+    rc, branch_data, err = _fj_api_json(
+        f"repos/{cfg.forgejo_repo}/branches/{cfg.base_branch}",
+        host=cfg.forgejo_host,
+        run_cmd=run_cmd,
+        cwd=cfg.repo_root,
+    )
+    if rc != 0 or not isinstance(branch_data, dict):
+        return True, f"skipping circuit-breaker: unable to query Forgejo branch {cfg.base_branch} ({err})"
+
+    commit_obj = branch_data.get("commit")
+    master_sha = str(commit_obj.get("id") or "").strip().lower() if isinstance(commit_obj, dict) else ""
+    if not _SHA40_RE.match(master_sha):
+        return True, "skipping circuit-breaker: Forgejo branch HEAD SHA unavailable"
+
+    rc, status_data, err = _fj_api_json(
+        f"repos/{cfg.forgejo_repo}/commits/{master_sha}/status",
+        host=cfg.forgejo_host,
+        run_cmd=run_cmd,
+        cwd=cfg.repo_root,
+    )
+    if rc != 0 or not isinstance(status_data, dict):
+        return True, f"skipping circuit-breaker: unable to query master status for {master_sha[:12]} ({err})"
+
+    overall = str(status_data.get("state") or "").strip().lower()
+    ctx_states = _extract_latest_status_states(status_data)
+    failed_contexts = [ctx for ctx, st in ctx_states if st in _FAILURE_STATUS_STATES]
+    is_red = overall in _FAILURE_STATUS_STATES or bool(failed_contexts)
+    if not is_red:
+        return True, f"master {master_sha[:12]} status={overall or 'unknown'}"
+
+    if cfg.allow_red_master:
+        return True, f"master {master_sha[:12]} is red but allowed by --allow-red-master"
+
+    bypassed, matched_label = _pr_has_bypass_label(cfg, run_cmd=run_cmd)
+    if bypassed:
+        return (
+            True,
+            f"master {master_sha[:12]} is red but PR #{cfg.pr_number} carries bypass label '{matched_label}'",
+        )
+
+    detail_ctx = f" (failed: {', '.join(failed_contexts)})" if failed_contexts else ""
+    return (
+        False,
+        f"Master CI is red on {cfg.base_branch} ({master_sha[:12]}, state={overall or 'failure'}){detail_ctx}; "
+        f"pausing auto-merge for non-fix PR #{cfg.pr_number}. "
+        f"Add label {'/'.join(cfg.allow_red_master_labels)} for CI-fix PRs.",
+    )
+
+
+def fetch_pr_and_compute_diff(
+    cfg: GateConfig,
+    *,
+    run_cmd: CmdRunner,
+) -> tuple[str, str, list[str]]:
+    """Fetch base branch & PR head commit from origin (working-tree read-only).
+
+    Returns `(base_sha, tree_sha, changed_files)`.
+    """
+    fetch_base = run_cmd(
+        ["git", "fetch", "--no-tags", cfg.origin_remote, cfg.base_branch],
+        cwd=cfg.repo_root,
+        timeout=120.0,
+    )
+    if fetch_base.returncode != 0:
+        raise RuntimeError(
+            f"git fetch {cfg.origin_remote} {cfg.base_branch} failed: {(fetch_base.stderr or fetch_base.stdout).strip()}"
+        )
+
+    fetch_head = run_cmd(
+        ["git", "fetch", "--no-tags", cfg.origin_remote, cfg.head_sha],
+        cwd=cfg.repo_root,
+        timeout=120.0,
+    )
+    if fetch_head.returncode != 0 and cfg.pr_number:
+        fetch_head = run_cmd(
+            ["git", "fetch", "--no-tags", cfg.origin_remote, f"pull/{cfg.pr_number}/head"],
+            cwd=cfg.repo_root,
+            timeout=120.0,
+        )
+
+    verify_head = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{cfg.head_sha}^{{commit}}"],
+        cwd=cfg.repo_root,
+        timeout=15.0,
+    )
+    if verify_head.returncode != 0:
+        detail = (fetch_head.stderr or fetch_head.stdout or "").strip()
+        raise RuntimeError(f"PR head commit {cfg.head_sha} not reachable after fetch: {detail}")
+
+    base_ref = f"refs/remotes/{cfg.origin_remote}/{cfg.base_branch}"
+    mb = run_cmd(
+        ["git", "merge-base", base_ref, cfg.head_sha],
+        cwd=cfg.repo_root,
+        timeout=30.0,
+    )
+    if mb.returncode != 0:
+        raise RuntimeError(f"git merge-base {base_ref} {cfg.head_sha} failed: {mb.stderr.strip()}")
+    base_sha = mb.stdout.strip().lower()
+    if not _SHA40_RE.match(base_sha):
+        raise RuntimeError(f"Unexpected merge-base SHA: {base_sha!r}")
+
+    tree_res = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{cfg.head_sha}^{{tree}}"],
+        cwd=cfg.repo_root,
+        timeout=15.0,
+    )
+    if tree_res.returncode != 0:
+        raise RuntimeError(f"git rev-parse {cfg.head_sha}^{{tree}} failed: {tree_res.stderr.strip()}")
+    tree_sha = tree_res.stdout.strip().lower()
+    if not _SHA40_RE.match(tree_sha):
+        raise RuntimeError(f"Unexpected tree SHA: {tree_sha!r}")
+
+    diff = run_cmd(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            f"{base_sha}..{cfg.head_sha}",
+        ],
+        cwd=cfg.repo_root,
+        timeout=30.0,
+    )
+    if diff.returncode != 0:
+        raise RuntimeError(f"git diff {base_sha}..{cfg.head_sha} failed: {diff.stderr.strip()}")
+    changed_files = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+    return base_sha, tree_sha, changed_files
+
+
+def sync_pr_to_forgejo(
+    cfg: GateConfig,
+    *,
+    base_sha: str,
+    run_cmd: CmdRunner,
+) -> tuple[str, str]:
+    """Push PR head and base commit to temporary refs on Forgejo so workflows can check them out."""
+    ref_tag = cfg.pr_number or cfg.head_sha[:12]
+    pr_ref = f"refs/pre-merge/pr-{ref_tag}"
+    base_ref = f"refs/pre-merge/base-{ref_tag}"
+    push = run_cmd(
+        [
+            "git",
+            "push",
+            "--force",
+            cfg.forgejo_remote,
+            f"{cfg.head_sha}:{pr_ref}",
+            f"{base_sha}:{base_ref}",
+        ],
+        cwd=cfg.repo_root,
+        timeout=120.0,
+    )
+    if push.returncode != 0:
+        raise RuntimeError(
+            f"git push to {cfg.forgejo_remote} failed: {(push.stderr or push.stdout).strip()}"
+        )
+    return pr_ref, base_ref
+
+
+def push_verified_tree_marker(
+    cfg: GateConfig,
+    *,
+    tree_sha: str,
+    suite: str = DEFAULT_SUITE,
+    run_cmd: CmdRunner,
+) -> None:
+    """Push `refs/ci-verified/<suite>/<tree_sha>` to Forgejo after pre-merge passes."""
+    marker_ref = verified_tree_ref(suite, tree_sha)
+    push = run_cmd(
+        ["git", "push", "--force", cfg.forgejo_remote, f"{cfg.head_sha}:{marker_ref}"],
+        cwd=cfg.repo_root,
+        timeout=60.0,
+    )
+    if push.returncode != 0:
+        print(
+            f"warning: failed to push verified tree marker {marker_ref} to {cfg.forgejo_remote}: "
+            f"{(push.stderr or push.stdout).strip()}",
+            file=sys.stderr,
+        )
+
+
+def cleanup_temp_forgejo_refs(
+    cfg: GateConfig,
+    *,
+    refs: tuple[str, ...],
+    run_cmd: CmdRunner,
+) -> None:
+    if not refs:
+        return
+    delete_specs = [f":{ref}" for ref in refs]
+    try:
+        res = run_cmd(
+            ["git", "push", cfg.forgejo_remote, *delete_specs],
+            cwd=cfg.repo_root,
+            timeout=60.0,
+        )
+        if res.returncode != 0:
+            print(
+                f"warning: failed to cleanup temp Forgejo refs on {cfg.forgejo_remote}: "
+                f"{(res.stderr or res.stdout).strip()}",
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(
+            f"warning: failed to cleanup temp Forgejo refs on {cfg.forgejo_remote}: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _list_recent_runs(
+    cfg: GateConfig,
+    *,
+    run_cmd: CmdRunner,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    rc, payload, err = _fj_api_json(
+        f"repos/{cfg.forgejo_repo}/actions/runs?limit={limit}",
+        host=cfg.forgejo_host,
+        run_cmd=run_cmd,
+        cwd=cfg.repo_root,
+    )
+    if rc != 0 or not isinstance(payload, dict):
+        raise RuntimeError(f"Failed to list Forgejo runs: {err}")
+    runs = payload.get("workflow_runs")
+    return [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+
+
+def find_matching_run(
+    runs: list[dict[str, Any]],
+    *,
+    head_sha: str,
+    suite: str = DEFAULT_SUITE,
+    min_id: int = 0,
+) -> ForgejoRun | None:
+    """Locate the newest `workflow_dispatch` `ci.yml` run for `head_sha` with `scope=all`."""
+    expected_wf = f"{suite}.yml"
+    matches: list[dict[str, Any]] = []
+    for run in runs:
+        run_id = int(run.get("id") or 0)
+        if run_id <= min_id:
+            continue
+        if str(run.get("workflow_id") or "").strip() != expected_wf:
+            continue
+        event_name = str(run.get("trigger_event") or run.get("event") or "").strip()
+        if event_name != "workflow_dispatch":
+            continue
+        title = str(run.get("title") or "")
+        if head_sha not in title:
+            continue
+        if "· all" not in title and "scope=all" not in title:
+            continue
+        matches.append(run)
+
+    if not matches:
+        return None
+    matches.sort(key=lambda r: int(r.get("id") or 0), reverse=True)
+    top = matches[0]
+    return ForgejoRun(
+        suite=suite,
+        api_id=int(top.get("id") or 0),
+        index_in_repo=int(top.get("index_in_repo") or 0),
+        status=str(top.get("status") or "").strip().lower(),
+        html_url=str(top.get("html_url") or ""),
+        title=str(top.get("title") or ""),
+    )
+
+
+def _dispatch_workflow(
+    cfg: GateConfig,
+    *,
+    base_sha: str,
+    max_seen_id: int,
+    run_cmd: CmdRunner,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+    suite: str = DEFAULT_SUITE,
+) -> ForgejoRun:
+    cmd = [
+        "fj",
+        "workflow",
+        "run",
+        f"{suite}.yml",
+        "--host",
+        cfg.forgejo_host,
+        "-R",
+        cfg.forgejo_repo,
+        "--ref",
+        cfg.base_branch,
+        "-f",
+        f"source_ref={cfg.head_sha}",
+        "-f",
+        f"comparison_base={base_sha}",
+        "-f",
+        "classification_mode=scoped",
+        "-f",
+        "scope=all",
+    ]
+    res = run_cmd(cmd, cwd=cfg.repo_root, timeout=60.0)
+    combined_out = f"{res.stdout}\n{res.stderr}".lower()
+    if res.returncode != 0 and "could not find the triggered run" not in combined_out:
+        raise RuntimeError(
+            f"Failed to dispatch Forgejo workflow {suite}.yml: {(res.stderr or res.stdout).strip()}"
+        )
+
+    deadline = monotonic_fn() + cfg.dispatch_locate_timeout_sec
+    while True:
+        runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=30)
+        found = find_matching_run(runs, head_sha=cfg.head_sha, suite=suite, min_id=max_seen_id)
+        if found is not None:
+            return found
+        if monotonic_fn() >= deadline:
+            raise RuntimeError(
+                f"Dispatched {suite}.yml for {cfg.head_sha[:12]} but could not locate run within "
+                f"{cfg.dispatch_locate_timeout_sec:g}s"
+            )
+        sleep_fn(min(3.0, max(0.1, cfg.poll_interval_sec)))
+
+
+def _get_run_status(
+    cfg: GateConfig,
+    run: ForgejoRun,
+    *,
+    run_cmd: CmdRunner,
+) -> ForgejoRun:
+    rc, data, err = _fj_api_json(
+        f"repos/{cfg.forgejo_repo}/actions/runs/{run.api_id}",
+        host=cfg.forgejo_host,
+        run_cmd=run_cmd,
+        cwd=cfg.repo_root,
+    )
+    if rc != 0 or not isinstance(data, dict):
+        raise RuntimeError(f"Failed to query Forgejo run {run.api_id} ({run.suite}): {err}")
+    return ForgejoRun(
+        suite=run.suite,
+        api_id=run.api_id,
+        index_in_repo=int(data.get("index_in_repo") or run.index_in_repo),
+        status=str(data.get("status") or "").strip().lower(),
+        html_url=str(data.get("html_url") or run.html_url),
+        title=str(data.get("title") or run.title),
+        reused=run.reused,
+    )
+
+
+def _cancel_run_best_effort(
+    cfg: GateConfig,
+    run: ForgejoRun | None,
+    *,
+    run_cmd: CmdRunner,
+) -> None:
+    if run is None or run.status not in _ACTIVE_RUN_STATUSES or run.index_in_repo <= 0:
+        return
+    try:
+        run_cmd(
+            [
+                "fj",
+                "run",
+                "cancel",
+                str(run.index_in_repo),
+                "--host",
+                cfg.forgejo_host,
+                "-R",
+                cfg.forgejo_repo,
+            ],
+            cwd=cfg.repo_root,
+            timeout=20.0,
+        )
+    except Exception:
+        pass
+
+
+def report_github_commit_status(
+    cfg: GateConfig,
+    run: ForgejoRun,
+    *,
+    run_cmd: CmdRunner,
+    state_override: tuple[str, str] | None = None,
+) -> None:
+    """Optional: post Forgejo pre-merge result as GitHub Commit Status."""
+    if not cfg.report_github_status or not cfg.github_repo:
+        return
+    if state_override is not None:
+        state, desc = state_override
+    else:
+        state = "success" if run.status in _SUCCESS_RUN_STATUSES else "failure"
+        desc = f"Forgejo pre_merge {run.suite}: {run.status}"
+    cmd = [
+        "gh",
+        "api",
+        f"repos/{cfg.github_repo}/statuses/{cfg.head_sha}",
+        "-f",
+        f"state={state}",
+        "-f",
+        f"context=forgejo/{run.suite}",
+        "-f",
+        f"description={desc}",
+    ]
+    if run.html_url:
+        cmd.extend(["-f", f"target_url={run.html_url}"])
+    res = run_cmd(cmd, cwd=cfg.repo_root, timeout=20.0)
+    if res.returncode != 0:
+        print(
+            f"warning: failed to report GitHub commit status forgejo/{run.suite}: "
+            f"{(res.stderr or res.stdout).strip()}",
+            file=sys.stderr,
+        )
+
+
+def execute_gate(
+    cfg: GateConfig,
+    *,
+    run_cmd: CmdRunner = _default_run_cmd,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> int:
+    """Run the complete pre-merge Forgejo CI gate. Returns process exit code."""
+    if not _SHA40_RE.match(cfg.head_sha):
+        print(f"error: invalid BATON_HEAD_SHA / --head-sha: {cfg.head_sha!r}", file=sys.stderr)
+        return 1
+    if cfg.pr_number and not _SAFE_PR_RE.match(cfg.pr_number):
+        print(f"error: invalid BATON_PR_NUMBER / --pr-number: {cfg.pr_number!r}", file=sys.stderr)
+        return 1
+    if not cfg.base_branch or not _SAFE_BRANCH_RE.match(cfg.base_branch):
+        print(f"error: invalid BATON_BASE_BRANCH / --base-branch: {cfg.base_branch!r}", file=sys.stderr)
+        return 1
+
+    # 1. Master red circuit-breaker
+    healthy, health_detail = check_master_health(cfg, run_cmd=run_cmd)
+    if not healthy:
+        print(health_detail, file=sys.stderr)
+        return 2
+
+    # 2. Fetch PR & compute diff vs base
+    base_sha, tree_sha, changed_files = fetch_pr_and_compute_diff(cfg, run_cmd=run_cmd)
+
+    # 3. Classify changes
+    classification: ClassificationResult = classify_changes(
+        changed_files,
+        event_name="push",
+        forced=False,
+    )
+    if classification.skip_all:
+        summary = {
+            "status": "passed",
+            "short_circuited": True,
+            "pr_number": cfg.pr_number,
+            "head_sha": cfg.head_sha,
+            "base_sha": base_sha,
+            "tree_sha": tree_sha,
+            "domains": [],
+            "reason": classification.reason,
+        }
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+
+    # 4. Sync PR head & base to Forgejo
+    temp_refs = sync_pr_to_forgejo(cfg, base_sha=base_sha, run_cmd=run_cmd)
+
+    tracked: ForgejoRun | None = None
+    try:
+        # 5. Reuse existing or dispatch ci.yml
+        recent_runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=50)
+        max_seen_id = max((int(r.get("id") or 0) for r in recent_runs), default=0)
+
+        existing = find_matching_run(recent_runs, head_sha=cfg.head_sha, suite=DEFAULT_SUITE)
+        if existing is not None and existing.status in (_SUCCESS_RUN_STATUSES | _ACTIVE_RUN_STATUSES):
+            tracked = ForgejoRun(
+                suite=existing.suite,
+                api_id=existing.api_id,
+                index_in_repo=existing.index_in_repo,
+                status=existing.status,
+                html_url=existing.html_url,
+                title=existing.title,
+                reused=True,
+            )
+        else:
+            tracked = _dispatch_workflow(
+                cfg,
+                base_sha=base_sha,
+                max_seen_id=max_seen_id,
+                run_cmd=run_cmd,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+                suite=DEFAULT_SUITE,
+            )
+
+        # 6. Poll until terminal state
+        deadline = monotonic_fn() + cfg.timeout_sec
+        while True:
+            if tracked.status in _ACTIVE_RUN_STATUSES:
+                tracked = _get_run_status(cfg, tracked, run_cmd=run_cmd)
+
+            if tracked.status in _SUCCESS_RUN_STATUSES:
+                break
+
+            if tracked.status not in _ACTIVE_RUN_STATUSES:
+                report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
+                url_part = f" {tracked.html_url}" if tracked.html_url else ""
+                print(
+                    f"Forgejo pre_merge CI failed for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                    f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
+                    f"status={tracked.status}{url_part}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            if monotonic_fn() >= deadline:
+                _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
+                report_github_commit_status(
+                    cfg,
+                    tracked,
+                    run_cmd=run_cmd,
+                    state_override=("error", f"Forgejo pre_merge {tracked.suite}: timed_out"),
+                )
+                url_part = f" {tracked.html_url}" if tracked.html_url else ""
+                print(
+                    f"Forgejo pre_merge CI timed out after {cfg.timeout_sec:g}s for PR #{cfg.pr_number} "
+                    f"({cfg.head_sha[:12]}):\n"
+                    f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
+                    f"status={tracked.status}{url_part}",
+                    file=sys.stderr,
+                )
+                return 124
+
+            sleep_fn(cfg.poll_interval_sec)
+
+        # 7. Passed: publish verified tree marker & optional GitHub Commit Status
+        push_verified_tree_marker(cfg, tree_sha=tree_sha, suite=DEFAULT_SUITE, run_cmd=run_cmd)
+        report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
+
+        summary = {
+            "status": "passed",
+            "short_circuited": False,
+            "pr_number": cfg.pr_number,
+            "head_sha": cfg.head_sha,
+            "base_sha": base_sha,
+            "tree_sha": tree_sha,
+            "domains": list(classification.domains),
+            "reason": classification.reason,
+            "workflow": {
+                "suite": tracked.suite,
+                "api_id": tracked.api_id,
+                "index_in_repo": tracked.index_in_repo,
+                "status": tracked.status,
+                "reused": tracked.reused,
+                "html_url": tracked.html_url,
+            },
+        }
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    except Exception:
+        _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
+        raise
+    finally:
+        cleanup_temp_forgejo_refs(cfg, refs=temp_refs, run_cmd=run_cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pre_merge_gate.py",
+        description="Run ZenAgent Forgejo CI before Baton Merge Queue squash merge.",
+    )
+    parser.add_argument(
+        "--pr-number",
+        default=os.environ.get("BATON_PR_NUMBER", ""),
+        help="GitHub PR number (default: $BATON_PR_NUMBER).",
+    )
+    parser.add_argument(
+        "--head-sha",
+        default=os.environ.get("BATON_HEAD_SHA", ""),
+        help="PR head commit SHA (default: $BATON_HEAD_SHA).",
+    )
+    parser.add_argument(
+        "--base-branch",
+        default=os.environ.get("BATON_BASE_BRANCH") or DEFAULT_BASE_BRANCH,
+        help="Target base branch (default: $BATON_BASE_BRANCH or master).",
+    )
+    parser.add_argument(
+        "--github-repo",
+        default=os.environ.get("BATON_GITHUB_REPO") or DEFAULT_GITHUB_REPO,
+        help="GitHub owner/repo (default: $BATON_GITHUB_REPO).",
+    )
+    parser.add_argument(
+        "--forgejo-host",
+        default=os.environ.get("FORGEJO_HOST") or os.environ.get("FJ_HOST") or DEFAULT_FORGEJO_HOST,
+        help="Forgejo host key configured in `fj auth`.",
+    )
+    parser.add_argument(
+        "--forgejo-repo",
+        default=os.environ.get("FORGEJO_REPO") or DEFAULT_FORGEJO_REPO,
+        help="Forgejo owner/repo.",
+    )
+    parser.add_argument(
+        "--forgejo-remote",
+        default=os.environ.get("FORGEJO_REMOTE") or DEFAULT_FORGEJO_REMOTE,
+        help="Git remote name for Forgejo.",
+    )
+    parser.add_argument(
+        "--origin-remote",
+        default=os.environ.get("ORIGIN_REMOTE") or DEFAULT_ORIGIN_REMOTE,
+        help="Git remote name for GitHub origin.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL_SEC,
+        help="Seconds between Forgejo run status polls.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SEC,
+        help="Overall pre-merge gate timeout in seconds.",
+    )
+    parser.add_argument(
+        "--skip-master-health-check",
+        action="store_true",
+        help="Disable Forgejo master red circuit-breaker.",
+    )
+    parser.add_argument(
+        "--allow-red-master",
+        action="store_true",
+        default=_parse_bool_env(os.environ.get("PRE_MERGE_ALLOW_RED_MASTER")),
+        help="Bypass red-master circuit-breaker (or set PRE_MERGE_ALLOW_RED_MASTER=1).",
+    )
+    parser.add_argument(
+        "--report-github-status",
+        action="store_true",
+        default=_parse_bool_env(os.environ.get("PRE_MERGE_REPORT_GITHUB_STATUS")),
+        help="Optional: report Forgejo pre-merge status as GitHub Commit Status.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = GateConfig(
+        repo_root=_REPO_ROOT,
+        pr_number=str(args.pr_number).strip(),
+        head_sha=str(args.head_sha).strip().lower(),
+        base_branch=str(args.base_branch).strip(),
+        github_repo=str(args.github_repo).strip(),
+        forgejo_host=str(args.forgejo_host).strip(),
+        forgejo_repo=str(args.forgejo_repo).strip(),
+        forgejo_remote=str(args.forgejo_remote).strip(),
+        origin_remote=str(args.origin_remote).strip(),
+        poll_interval_sec=max(0.5, float(args.poll_interval)),
+        timeout_sec=max(10.0, float(args.timeout)),
+        check_master_health=not bool(args.skip_master_health_check),
+        allow_red_master=bool(args.allow_red_master),
+        report_github_status=bool(args.report_github_status),
+    )
+    try:
+        return execute_gate(cfg)
+    except Exception as exc:
+        print(f"error: pre_merge_gate failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

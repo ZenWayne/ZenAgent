@@ -1,0 +1,242 @@
+"""Unit tests for deploy/ci/pre_merge_gate.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+from deploy.ci import pre_merge_gate as pmg
+
+HEAD_SHA = "a" * 40
+BASE_SHA = "b" * 40
+TREE_SHA = "c" * 40
+MASTER_SHA = "d" * 40
+
+
+def _proc(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+class PreMergeGateTest(unittest.TestCase):
+    def _cfg(self, **overrides: object) -> pmg.GateConfig:
+        base = dict(
+            repo_root=Path("/tmp/zen"),
+            pr_number="42",
+            head_sha=HEAD_SHA,
+            poll_interval_sec=0.1,
+            timeout_sec=30.0,
+            dispatch_locate_timeout_sec=5.0,
+        )
+        base.update(overrides)
+        return pmg.GateConfig(**base)  # type: ignore[arg-type]
+
+    def test_red_master_blocks_normal_pr(self) -> None:
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["fj", "api"] and "branches/master" in args[2]:
+                return _proc(0, json.dumps({"commit": {"id": MASTER_SHA}}))
+            if args[:2] == ["fj", "api"] and f"commits/{MASTER_SHA}/status" in args[2]:
+                return _proc(0, json.dumps({"state": "failure", "statuses": [{"context": "CI", "status": "failure"}]}))
+            if args[:3] == ["gh", "pr", "view"]:
+                return _proc(0, json.dumps({"labels": [{"name": "enhancement"}]}))
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(self._cfg(), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        self.assertEqual(rc, 2)
+
+    def test_red_master_allows_ci_fix_label_and_short_circuits_docs(self) -> None:
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["fj", "api"] and "branches/master" in args[2]:
+                return _proc(0, json.dumps({"commit": {"id": MASTER_SHA}}))
+            if args[:2] == ["fj", "api"] and f"commits/{MASTER_SHA}/status" in args[2]:
+                return _proc(0, json.dumps({"state": "failure", "statuses": []}))
+            if args[:3] == ["gh", "pr", "view"]:
+                return _proc(0, json.dumps({"labels": [{"name": "ci-fix"}]}))
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "docs/ci/README.md\n")
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(self._cfg(), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        self.assertEqual(rc, 0)
+
+    def test_dispatch_pass_pushes_verified_marker_and_cleans_temp_refs(self) -> None:
+        calls: list[list[str]] = []
+        poll_count = 0
+
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            nonlocal poll_count
+            calls.append(args)
+            if args[:2] == ["fj", "api"] and "branches/master" in args[2]:
+                return _proc(0, json.dumps({"commit": {"id": MASTER_SHA}}))
+            if args[:2] == ["fj", "api"] and f"commits/{MASTER_SHA}/status" in args[2]:
+                return _proc(0, json.dumps({"state": "success", "statuses": []}))
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "agentflow/core/runtime.cc\n")
+            if args[:2] == ["git", "push"]:
+                return _proc(0)
+            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
+                return _proc(0, json.dumps({"workflow_runs": []}))
+            if args[:3] == ["fj", "workflow", "run"]:
+                return _proc(0, "dispatched")
+            if args[:2] == ["fj", "api"] and "actions/runs?limit=30" in args[2]:
+                return _proc(
+                    0,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 101,
+                                    "index_in_repo": 12,
+                                    "workflow_id": "ci.yml",
+                                    "trigger_event": "workflow_dispatch",
+                                    "title": f"ci · {HEAD_SHA} · all",
+                                    "status": "running",
+                                    "html_url": "http://100.121.231.24:3001/wayne/zenagent/actions/runs/12",
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/101"):
+                poll_count += 1
+                status = "success" if poll_count >= 1 else "running"
+                return _proc(0, json.dumps({"id": 101, "index_in_repo": 12, "status": status}))
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(self._cfg(), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        self.assertEqual(rc, 0)
+
+        dispatch_cmds = [c for c in calls if c[:3] == ["fj", "workflow", "run"]]
+        self.assertEqual(len(dispatch_cmds), 1)
+        self.assertIn("classification_mode=scoped", dispatch_cmds[0])
+        self.assertIn(f"comparison_base={BASE_SHA}", dispatch_cmds[0])
+        self.assertIn("scope=all", dispatch_cmds[0])
+
+        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
+        self.assertTrue(any(f"{HEAD_SHA}:refs/ci-verified/ci/{TREE_SHA}" in c for c in push_cmds))
+        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
+
+    def test_failed_run_blocks_merge_and_cleans_temp_refs(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ["fj", "api"] and "branches/master" in args[2]:
+                return _proc(0, json.dumps({"commit": {"id": MASTER_SHA}}))
+            if args[:2] == ["fj", "api"] and f"commits/{MASTER_SHA}/status" in args[2]:
+                return _proc(0, json.dumps({"state": "success", "statuses": []}))
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "agentflow/core/runtime.cc\n")
+            if args[:2] == ["git", "push"]:
+                return _proc(0)
+            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
+                return _proc(
+                    0,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 202,
+                                    "index_in_repo": 20,
+                                    "workflow_id": "ci.yml",
+                                    "trigger_event": "workflow_dispatch",
+                                    "title": f"ci · {HEAD_SHA} · all",
+                                    "status": "running",
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/202"):
+                return _proc(0, json.dumps({"id": 202, "index_in_repo": 20, "status": "failure"}))
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(self._cfg(), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        self.assertEqual(rc, 1)
+        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
+        self.assertFalse(any("refs/ci-verified/" in " ".join(c) for c in push_cmds))
+        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
+
+    def test_timeout_cancels_active_run_and_returns_124(self) -> None:
+        calls: list[list[str]] = []
+        now = [0.0]
+
+        def monotonic() -> float:
+            now[0] += 20.0
+            return now[0]
+
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "agentflow/core/runtime.cc\n")
+            if args[:2] == ["git", "push"]:
+                return _proc(0)
+            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
+                return _proc(
+                    0,
+                    json.dumps(
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 303,
+                                    "index_in_repo": 30,
+                                    "workflow_id": "ci.yml",
+                                    "trigger_event": "workflow_dispatch",
+                                    "title": f"ci · {HEAD_SHA} · all",
+                                    "status": "running",
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/303"):
+                return _proc(0, json.dumps({"id": 303, "index_in_repo": 30, "status": "running"}))
+            if args[:3] == ["fj", "run", "cancel"]:
+                return _proc(0)
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(
+            self._cfg(check_master_health=False, timeout_sec=10.0),
+            run_cmd=fake_cmd,
+            sleep_fn=lambda _: None,
+            monotonic_fn=monotonic,
+        )
+        self.assertEqual(rc, 124)
+        self.assertTrue(any(c[:4] == ["fj", "run", "cancel", "30"] for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

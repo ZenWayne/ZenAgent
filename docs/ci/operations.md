@@ -46,16 +46,29 @@ git ls-remote forgejo "$(git rev-parse --abbrev-ref HEAD)"
 fj workflow list --host 127.0.0.1:3001 --repo wayne/zenagent
 fj workflow run ci.yml \
   --host 127.0.0.1:3001 --repo wayne/zenagent \
-  --ref <config-branch> \
+  --ref master \
   --field source_ref=<完整 40 位 SHA> \
   --field scope=all
 ```
 
 - `source_ref` 用完整 SHA，不用分支名：分支会在排队期间移动。
 - `scope`：`build`（只编译）、`test`（只跑单元测试）、`all`（默认）。
+- `classification_mode`：`conservative`（默认，手动派发跑全量）或 `scoped`（搭配 `comparison_base=<基线 SHA>` 按差异分类，供 `pre_merge_gate.py` 使用）。
 - 派发成功不等于通过；排队和客户端报错都不是结论。
 - `fj workflow run` 可能报 `dispatched ... but could not find the triggered run`：运行通常已经创建，先用 `fj run list` 按 workflow、`source_ref`、时间核对，**不要重复派发**。无法唯一关联时保留"派发未确认"。
-- 自动触发只在向 `main` 推送时生效；镜像仓库 `wayne/zenagent` 当前默认分支是 CI 配置分支 `ci/forgejo-ci`，所以实际运行以 `workflow_dispatch` 为主。`source_ref` 写的必须是已同步到 Forgejo 的真实 40 位 SHA，写错会在克隆步骤直接失败。
+- 主干 `master` 同步与触发已自动化：GitHub `master` push 由 `.github/workflows/sync-master-to-forgejo.yml` 自动同步至 Forgejo `wayne/zenagent` 的 `master` 分支并触发 `ci.yml`；合并前由 Baton Merge Queue 自动调用 `deploy/ci/pre_merge_gate.py` 派发 `workflow_dispatch`（`classification_mode=scoped`）。`source_ref` 必须是已同步到 Forgejo 的真实 40 位 SHA，写错会在克隆步骤直接失败。
+
+## 3.5 自动同步、Merge Queue 门禁与运维启用清单
+
+1. **GitHub → Forgejo 主干自动同步**：`.github/workflows/sync-master-to-forgejo.yml` 在 `master` push 时经 Tailscale 自动推送至 `wayne/zenagent`。需在 GitHub 仓库配置 Secrets：`TS_OAUTH_CLIENT_ID`、`TS_OAUTH_SECRET`、`FORGEJO_TOKEN`。
+2. **Baton Merge Queue 合并前门禁**：PR 合入前由宿主机 Baton 调用 `python3 deploy/ci/pre_merge_gate.py`：
+   - 主干红灯熔断：当 Forgejo `master` 最新提交状态为失败/取消时阻断非修复 PR（返回码 `2`），给 PR 添加 `ci-fix` 或 `hotfix` 标签（或传入 `--allow-red-master`）可放行；
+   - 纯非业务改动秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `ci.yml`，通过后推送 `refs/ci-verified/ci/<tree_sha>` 实现主干同树去重。
+3. **主干失败自动建单**：`master` push 失败后 `report` job 调用 `deploy/ci/report_ci_issue.py` 创建/更新带 `ci-failure` 标签的脱敏 GitHub Issue，后续转绿自动关闭（忽略 `cancelled`）。需在 Forgejo 仓库配置 Secret：`GH_ISSUE_TOKEN`。
+4. **宿主机 Baton 配置（`~/.config/baton/config.yaml` 与 `runner.yaml`）**：
+   - `config.yaml` 的 `projects[name=zen]` 配置 `timeouts.pre_merge_timeout_sec: 1800` 与 `hooks.pre_merge: [python3, deploy/ci/pre_merge_gate.py]`；
+   - `runner.yaml` 的 `projects.zen` 确认 `pre_merge_timeout_sec: 1800` 并配置 `pre_merge_hook: [python3, deploy/ci/pre_merge_gate.py]`；
+   - 确认 Forgejo `wayne/zenagent` 默认分支为 `master`。
 
 ## 4. 观察与取证据
 
@@ -73,9 +86,9 @@ fj run download <run_number> --host 127.0.0.1:3001 --repo wayne/zenagent
 
 | artifact | 用途 |
 | --- | --- |
-| `ci-source-identity` | `identity.json`：实际 checkout 的 `source_sha`、`configuration_sha`、镜像、Bazel 版本、run/job/attempt |
-| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`test-report.json`：目标数、用例数、每个目标状态；`testlogs/`：每个已执行目标的原始 GTest `test.xml`（按 label 路径，从 Bazel 输出树复制出来） |
-| `ci-log` | 完整执行日志（含预检、参数、失败原因） |
+| `ci-source-identity` | `identity.json`：实际 checkout 的 `source_sha`、`configuration_sha`、镜像 tag、`image_id`/`image_digest`、Bazel 版本、run/job/attempt（短路运行时附带 `short_circuited` 与原因） |
+| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`test-report.json`、`phase-metrics.jsonl`（阶段耗时与磁盘/内存观测）；`testlogs/`：每个已执行目标的原始 GTest `test.xml` |
+| `ci-log` | 完整执行日志（含预检、参数、失败原因或短路审计日志） |
 
 `status=success` 与 commit 显示都不算证据。结论要求：`identity.json` 的 `source_sha` 等于待验证 SHA；`test-report.json` 的 `targets` 覆盖本次应有目标且 `test_cases > 0`；`testlogs/` 里有对应目标的原始 XML；日志里没有 skip/缓存命中。
 
