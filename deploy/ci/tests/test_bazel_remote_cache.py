@@ -366,6 +366,131 @@ class BazelRemoteCacheTest(unittest.TestCase):
                 env={"CI_ZEN_CACHE_ORIGIN": "http://127.0.0.1:30843"},
             )
 
+    def test_oidc_fetch_passes_noproxy_for_request_host_and_helper_matches_implicit_443(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws, tc, sha, pkgs = _setup_toolchain_and_repo(root)
+            jwt = _make_jwt(
+                {
+                    "repository": "wayne/zenagent",
+                    "workflow_ref": "wayne/zenagent/.forgejo/workflows/quality.yml@refs/heads/master",
+                    "event_name": "push",
+                    "ref": "refs/heads/master",
+                    "ref_protected": "true",
+                    "sub": "repo:wayne/zenagent:ref:refs/heads/master",
+                    "exp": int(time.time()) + 600,
+                }
+            )
+            seen_oidc_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+                if any("audience=zen-bazel-ci-cache" in arg for arg in cmd):
+                    seen_oidc_cmds.append(cmd)
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"value": jwt}).encode("utf-8"), b""
+                    )
+                if "--head" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b"404", b"")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            scratch = root / "scratch"
+            rc_out = scratch / "remote.rc"
+            status = brc.configure_remote_cache(
+                workspace=ws,
+                scratch=scratch,
+                bazelrc_out=rc_out,
+                env={
+                    "CI_ZEN_CACHE_ORIGIN": "https://zen-bazel-cache",
+                    "CI_ZEN_CACHE_CA_B64": FAKE_CA_B64,
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": "http://100.121.231.24:3001/api/actions/_apis/pipelines/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "reqtok123",
+                    "GITHUB_REPOSITORY": "wayne/zenagent",
+                    "GITHUB_EVENT_NAME": "push",
+                    "GITHUB_REF": "refs/heads/master",
+                    "GITHUB_SHA": sha,
+                },
+                toolchain_dir=tc,
+                java_cacerts=root / "no-cacerts",
+                dpkg_query_fn=lambda: pkgs,
+                run_cmd=fake_run,
+            )
+            self.assertTrue(status["enabled"])
+            self.assertEqual(len(seen_oidc_cmds), 1)
+            self.assertIn("--noproxy", seen_oidc_cmds[0])
+            noproxy_idx = seen_oidc_cmds[0].index("--noproxy")
+            self.assertEqual(seen_oidc_cmds[0][noproxy_idx + 1], "100.121.231.24")
+
+            rc_text = rc_out.read_text(encoding="utf-8")
+            helper_line = next(line for line in rc_text.splitlines() if "--credential_helper=" in line)
+            helper_path = Path(helper_line.split("=", 2)[2])
+            self.assertIn('"--noproxy"', helper_path.read_text(encoding="utf-8"))
+
+            implicit_443 = subprocess.run(
+                [str(helper_path)],
+                input='{"uri":"https://zen-bazel-cache/zen-linux-amd64-00/cas/11"}',
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads(implicit_443.stdout),
+                {"headers": {"Authorization": [f"Bearer {jwt}"]}},
+            )
+
+            wrong_port = subprocess.run(
+                [str(helper_path)],
+                input='{"uri":"https://zen-bazel-cache:8443/zen-linux-amd64-00/cas/11"}',
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(wrong_port.stdout), {"headers": {}})
+
+    def test_iter_execution_records_handles_nested_braces_ndjson_and_malformed_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = {
+                "mnemonic": "CppCompile",
+                "runner": "remote cache hit",
+                "cacheHit": True,
+                "inputs": [
+                    {"path": f"hdr_{i}.h", "digest": {"hash": "a" * 64, "sizeBytes": "12"}}
+                    for i in range(50)
+                ],
+            }
+            pretty_path = Path(tmp) / "pretty.json"
+            pretty_path.write_text(json.dumps(nested, indent=2) * 3 + "\n", encoding="utf-8")
+            records = list(brc.iter_execution_records(pretty_path))
+            self.assertEqual(len(records), 3)
+
+            ndjson_path = Path(tmp) / "ndjson.json"
+            ndjson_path.write_text(
+                json.dumps({"mnemonic": "CppCompile", "runner": "remote cache hit", "cacheHit": True}) + "\n"
+                + json.dumps({"mnemonic": "CppLink", "runner": "local", "cacheHit": False}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(len(list(brc.iter_execution_records(ndjson_path))), 2)
+
+            bad_path = Path(tmp) / "bad.json"
+            bad_path.write_text("{\n  not valid json\n}\n", encoding="utf-8")
+            with self.assertRaises(brc.CacheConfigError):
+                list(brc.iter_execution_records(bad_path))
+
+    def test_verify_pre_merge_head_ref_ignores_untrusted_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+
+            def fake_ls_remote(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            self.assertFalse(
+                brc.verify_pre_merge_head_ref(
+                    ws,
+                    HEAD_SHA,
+                    env={"CI_PRE_MERGE_HEAD_VERIFIED": "1"},
+                    run_cmd=fake_ls_remote,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -72,7 +72,6 @@ _WORKFLOW_REF_RE = re.compile(
 _SUB_CLAIM_RE = re.compile(
     r"^repo:(?:wayne|wayne-[0-9]+)/(?:zenagent|zen)(?:-[0-9]+)?:ref:refs/heads/(?:master|main)$"
 )
-_DURATION_SEC_RE = re.compile(r"^[0-9]+(?:\.[0-9]{1,9})?s$")
 
 TRACKED_MNEMONICS: tuple[str, ...] = (
     "CppCompile",
@@ -275,6 +274,7 @@ def fetch_oidc_cache_token(
     req_header = temp_dir / "oidc-request.header"
     write_private_file(req_header, f"Authorization: Bearer {request_token}\n".encode("ascii"))
     runner = subprocess.run if run_cmd is None else run_cmd
+    noproxy_args = ["--noproxy", parsed.hostname] if parsed.hostname else []
     try:
         res = runner(
             [
@@ -286,6 +286,7 @@ def fetch_oidc_cache_token(
                 "5",
                 "--max-time",
                 "15",
+                *noproxy_args,
                 "--header",
                 f"@{req_header}",
                 full_url,
@@ -345,10 +346,6 @@ def verify_pre_merge_head_ref(
     normalized_sha = head_sha.strip().lower()
     if not _SHA40_RE.fullmatch(normalized_sha):
         return False
-
-    explicit = (env.get("CI_PRE_MERGE_HEAD_VERIFIED") or "").strip().lower()
-    if explicit in ("1", "true", "yes"):
-        return True
 
     cmd_env = dict(env)
     cmd_env["GIT_TERMINAL_PROMPT"] = "0"
@@ -494,7 +491,7 @@ def probe_cache_gateway(
     return True
 
 
-def _build_credential_helper_source(expected_netloc: str) -> bytes:
+def _build_credential_helper_source(expected_host: str, expected_port: int) -> bytes:
     script = f"""#!/usr/bin/env python3
 import base64
 import json
@@ -506,7 +503,8 @@ import sys
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-EXPECTED_NETLOC = "{expected_netloc}"
+EXPECTED_HOST = "{expected_host}"
+EXPECTED_PORT = {expected_port}
 AUDIENCE = "{CACHE_AUDIENCE}"
 JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")
 
@@ -536,6 +534,7 @@ def _refresh_oidc(auth_dir: Path) -> str:
     parsed = urlsplit(req_url)
     query = f"{{parsed.query}}&" if parsed.query else ""
     full_url = urlunsplit(parsed._replace(query=f"{{query}}audience={{AUDIENCE}}"))
+    noproxy_args = ["--noproxy", parsed.hostname] if parsed.hostname else []
     tmp_hdr = auth_dir / f"oidc-req-{{os.getpid()}}.header"
     fd = os.open(tmp_hdr, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as handle:
@@ -545,6 +544,7 @@ def _refresh_oidc(auth_dir: Path) -> str:
             [
                 "curl", "--fail", "--silent", "--show-error",
                 "--connect-timeout", "5", "--max-time", "15",
+                *noproxy_args,
                 "--header", f"@{{tmp_hdr}}", full_url,
             ],
             timeout=20,
@@ -570,7 +570,11 @@ def _refresh_oidc(auth_dir: Path) -> str:
 PREFIX = "Authorization: Bearer "
 uri = urlsplit(json.load(sys.stdin)["uri"])
 headers = {{}}
-if (uri.scheme, uri.netloc) == ("https", EXPECTED_NETLOC):
+try:
+    uri_port = 443 if uri.port is None else uri.port
+except ValueError:
+    uri_port = -1
+if (uri.scheme, (uri.hostname or "").lower(), uri_port) == ("https", EXPECTED_HOST, EXPECTED_PORT):
     here = Path(__file__).resolve().parent
     raw = (here / "cache-auth.header").read_text(encoding="ascii").strip()
     token = raw[len(PREFIX):].strip() if raw.startswith(PREFIX) else ""
@@ -778,7 +782,11 @@ def configure_remote_cache(
         )
 
         helper_path = auth_dir / "credential-helper.py"
-        write_private_file(helper_path, _build_credential_helper_source(endpoint.netloc), mode=0o700)
+        write_private_file(
+            helper_path,
+            _build_credential_helper_source(endpoint.host, endpoint.port),
+            mode=0o700,
+        )
 
         truststore_path = auth_dir / "cache-truststore.jks"
         has_truststore = _create_java_truststore(
@@ -844,19 +852,21 @@ def iter_execution_records(path: Path):
         for line in stream:
             if not lines and not line.strip():
                 continue
-            joined = line.rstrip("\r\n") == "}{"
+            stripped = line.rstrip("\r\n")
+            joined = stripped == "}{"
             lines.append("}\n" if joined else line)
             size += len(lines[-1])
             if size > 16 * 1024 * 1024:
                 raise CacheConfigError("oversized Bazel spawn record (> 16 MiB)")
-            if not joined and not line.rstrip().endswith("}"):
+            # Only attempt JSON decoding at top-level object boundaries (`}`, `}{`,
+            # or single-line NDJSON objects) so deeply nested `inputs[].digest` closing
+            # braces do not trigger O(K^2) parsing on large CppCompile execution logs.
+            if not joined and stripped != "}" and not (len(lines) == 1 and stripped.endswith("}")):
                 continue
             try:
                 record = json.loads("".join(lines))
-            except json.JSONDecodeError:
-                if joined or line.rstrip("\r\n") == "}":
-                    raise
-                continue
+            except json.JSONDecodeError as exc:
+                raise CacheConfigError(f"malformed Bazel execution log JSON record: {exc}") from exc
             if isinstance(record, dict):
                 yield record
             lines = ["{\n"] if joined else []
