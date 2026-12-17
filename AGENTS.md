@@ -3,6 +3,7 @@
 ## DevOps 工作流（Baton 三层规范）
 
 - 本仓库的 AI 工程与 CI/CD 协作规范位于 [`docs/workflow/`](docs/workflow/README.md)（`plan` / `dev` / `ci` / `cd` / `ops` + `pipelines/`，遵循 Baton `wf-spec v2`）。
+- 统一上游工作流规范子模块挂载于只读目录 `.baton/upstream`（初始化：`git submodule update --init .baton/upstream`），仓内可读入口见 [`.baton/upstream/templates/docs/workflow/README.md`](.baton/upstream/templates/docs/workflow/README.md) 与 [`.baton/upstream/templates/docs/workflow/dev/review.md`](.baton/upstream/templates/docs/workflow/dev/review.md)。
 - 查看或组装阶段工作流：`baton wf --list`、`baton wf --list --json`、`baton wf del review 3 -- "<task>"`。
 
 ## 构建与验证：只在 Forgejo CI，禁止宿主编译

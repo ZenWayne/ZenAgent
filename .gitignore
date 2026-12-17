@@ -28,3 +28,6 @@ env.local
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Local Baton binary distribution
+.baton/bin/
