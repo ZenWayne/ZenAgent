@@ -1,6 +1,8 @@
 // agentflow/runtime/session_mailbox.cc
 #include "agentflow/runtime/session_mailbox.h"
 
+#include <string>
+
 #include <asio/error.hpp>
 #include <asio/experimental/channel_error.hpp>
 

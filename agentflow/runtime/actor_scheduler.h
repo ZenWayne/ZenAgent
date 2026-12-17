@@ -229,10 +229,13 @@ class ActorScheduler {
       co_return detail::MakeBlockingError<ResultType>(std::move(submit_status));
     }
 
-    cancel.OnCancel([shared]() {
-      shared->Complete(detail::MakeBlockingError<ResultType>(
-          absl::CancelledError("blocking task cancelled")));
-    });
+    auto cancel_reg = cancel.OnCancelScoped(
+        [w = std::weak_ptr<SharedState>(shared)]() {
+          if (auto s = w.lock()) {
+            s->Complete(detail::MakeBlockingError<ResultType>(
+                absl::CancelledError("blocking task cancelled")));
+          }
+        });
 
     auto [ec, result] = co_await shared->ch.async_receive(
         asio::as_tuple(asio::use_awaitable));

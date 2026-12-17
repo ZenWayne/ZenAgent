@@ -15,6 +15,7 @@
 #include <asio/as_tuple.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/co_spawn.hpp>
+#include <asio/experimental/awaitable_operators.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
@@ -300,14 +301,20 @@ TEST(SessionMailboxTest, FanOutGatherRunsConcurrentlyPreservesOrderAndIsolatesEr
   auto fut = asio::co_spawn(
       strand,
       [&]() -> asio::awaitable<void> {
+        int active = 0;
+        int peak = 0;
         std::vector<FanOutTask<int>> tasks;
         for (int i = 0; i < 4; ++i) {
-          tasks.push_back([i, &strand](CancelToken) -> asio::awaitable<absl::StatusOr<int>> {
+          tasks.push_back([i, &strand, &active, &peak](CancelToken)
+                              -> asio::awaitable<absl::StatusOr<int>> {
             EXPECT_TRUE(strand.running_in_this_thread());
+            ++active;
+            if (active > peak) peak = active;
             asio::steady_timer timer(co_await asio::this_coro::executor);
             timer.expires_after(std::chrono::milliseconds(20 + (3 - i) * 5));
             co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
             EXPECT_TRUE(strand.running_in_this_thread());
+            --active;
             if (i == 1) {
               co_return absl::NotFoundError("missing");
             }
@@ -318,12 +325,10 @@ TEST(SessionMailboxTest, FanOutGatherRunsConcurrentlyPreservesOrderAndIsolatesEr
           });
         }
 
-        const auto start = std::chrono::steady_clock::now();
         auto results = co_await FanOutGather(std::move(tasks));
-        const auto elapsed = std::chrono::steady_clock::now() - start;
 
-        // 4 tasks with 20..35ms delays run concurrently; total must be well under serial sum (110ms).
-        EXPECT_LT(elapsed, 100ms);
+        // Deterministic concurrency proof (no fragile wall-clock threshold).
+        EXPECT_EQ(peak, 4);
         ASSERT_EQ(results.size(), 4u);
         ASSERT_TRUE(results[0].ok());
         EXPECT_EQ(*results[0], 0);
@@ -331,6 +336,18 @@ TEST(SessionMailboxTest, FanOutGatherRunsConcurrentlyPreservesOrderAndIsolatesEr
         EXPECT_TRUE(absl::IsInternal(results[2].status()));
         ASSERT_TRUE(results[3].ok());
         EXPECT_EQ(*results[3], 30);
+
+        // Verify move-only T compiles and works end-to-end.
+        std::vector<FanOutTask<std::unique_ptr<int>>> move_only_tasks;
+        move_only_tasks.push_back(
+            [](CancelToken) -> asio::awaitable<absl::StatusOr<std::unique_ptr<int>>> {
+              co_return std::make_unique<int>(77);
+            });
+        auto mo_results = co_await FanOutGather(std::move(move_only_tasks));
+        ASSERT_EQ(mo_results.size(), 1u);
+        ASSERT_TRUE(mo_results[0].ok());
+        ASSERT_NE(*mo_results[0], nullptr);
+        EXPECT_EQ(**mo_results[0], 77);
       },
       asio::use_future);
 
