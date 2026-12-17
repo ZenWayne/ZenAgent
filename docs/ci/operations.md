@@ -44,7 +44,7 @@ git ls-remote forgejo "$(git rev-parse --abbrev-ref HEAD)"
 
 ```bash
 fj workflow list --host 127.0.0.1:3001 --repo wayne/zenagent
-fj workflow run ci.yml \
+fj workflow run quality.yml \
   --host 127.0.0.1:3001 --repo wayne/zenagent \
   --ref master \
   --field source_ref=<完整 40 位 SHA> \
@@ -56,18 +56,18 @@ fj workflow run ci.yml \
 - `classification_mode`：`conservative`（默认，手动派发跑全量）或 `scoped`（搭配 `comparison_base=<基线 SHA>` 按差异分类，供 `pre_merge_gate.py` 使用）。
 - 派发成功不等于通过；排队和客户端报错都不是结论。
 - `fj workflow run` 可能报 `dispatched ... but could not find the triggered run`：运行通常已经创建，先用 `fj run list` 按 workflow、`source_ref`、时间核对，**不要重复派发**。无法唯一关联时保留"派发未确认"。
-- 主干 `master` 同步与触发已自动化：GitHub `master` push 由 `.github/workflows/sync-master-to-forgejo.yml` 自动同步至 Forgejo `wayne/zenagent` 的 `master` 分支并触发 `ci.yml`；合并前由 Baton Merge Queue 自动调用 `deploy/ci/pre_merge_gate.py` 派发 `workflow_dispatch`（`classification_mode=scoped`）。`source_ref` 必须是已同步到 Forgejo 的真实 40 位 SHA，写错会在克隆步骤直接失败。
+- 主干 `master` 同步与触发已自动化：GitHub `master` push 由 `.github/workflows/sync-master-to-forgejo.yml` 自动同步至 Forgejo `wayne/zenagent` 的 `master` 分支并触发 `quality.yml`；合并前由 Baton Merge Queue 自动调用 `scripts/ops/pre-merge-gate.sh`（委派 `deploy/ci/pre_merge_gate.py`）派发 `workflow_dispatch`（`classification_mode=scoped`）。`source_ref` 必须是已同步到 Forgejo 的真实 40 位 SHA，写错会在克隆步骤直接失败。
 
 ## 3.5 自动同步、Merge Queue 门禁与运维启用清单
 
 1. **GitHub → Forgejo 主干自动同步**：`.github/workflows/sync-master-to-forgejo.yml` 在 `master` push 时经 Tailscale 自动推送至 `wayne/zenagent`。需在 GitHub 仓库配置 Secrets：`TS_OAUTH_CLIENT_ID`、`TS_OAUTH_SECRET`、`FORGEJO_TOKEN`。
-2. **Baton Merge Queue 合并前门禁**：PR 合入前由宿主机 Baton 调用 `python3 deploy/ci/pre_merge_gate.py`：
+2. **Baton Merge Queue 合并前门禁**：PR 合入前由宿主机 Baton 调用 `./scripts/ops/pre-merge-gate.sh`（底层委托 `python3 deploy/ci/pre_merge_gate.py`）：
    - 主干红灯熔断：当 Forgejo `master` 最新提交状态为失败/取消时阻断非修复 PR（返回码 `2`），给 PR 添加 `ci-fix` 或 `hotfix` 标签（或传入 `--allow-red-master`）可放行；
-   - 纯非业务改动秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `ci.yml`，通过后推送 `refs/ci-verified/ci/<tree_sha>` 实现主干同树去重。
+   - 纯非业务改动在干净 worktree 或临时 detached worktree 中校验精确 `BATON_HEAD_SHA`（`git diff --check` + Markdown 相对链接检查）通过后秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `quality.yml`，全量 `verify` 通过后推送 `refs/ci-verified/quality/<tree_sha>` 实现主干同树去重。
 3. **主干失败自动建单**：`master` push 失败后 `report` job 调用 `deploy/ci/report_ci_issue.py` 创建/更新带 `ci-failure` 标签的脱敏 GitHub Issue，后续转绿自动关闭（忽略 `cancelled`）。需在 Forgejo 仓库配置 Secret：`GH_ISSUE_TOKEN`。
 4. **宿主机 Baton 配置（`~/.config/baton/config.yaml` 与 `runner.yaml`）**：
-   - `config.yaml` 的 `projects[name=zen]` 配置 `timeouts.pre_merge_timeout_sec: 1800` 与 `hooks.pre_merge: [python3, deploy/ci/pre_merge_gate.py]`；
-   - `runner.yaml` 的 `projects.zen` 确认 `pre_merge_timeout_sec: 1800` 并配置 `pre_merge_hook: [python3, deploy/ci/pre_merge_gate.py]`；
+   - `config.yaml` 的 `projects[name=zen]` 配置 `ci.required_jobs: ["quality"]`、`timeouts.pre_merge_timeout_sec: 1800` 与 `hooks.pre_merge: ./scripts/ops/pre-merge-gate.sh`（或 `[python3, deploy/ci/pre_merge_gate.py]`）；
+   - `runner.yaml` 的 `projects.zen` 确认 `pre_merge_timeout_sec: 1800` 并配置 `pre_merge_hook`；
    - 确认 Forgejo `wayne/zenagent` 默认分支为 `master`。
 
 ## 4. 观察与取证据

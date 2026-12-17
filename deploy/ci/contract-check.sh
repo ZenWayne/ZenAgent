@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Static contracts for the ZenAgent CI entry points. Runs no compiler.
 #
-# Used by the `quality` job of .forgejo/workflows/ci.yml and at the start of
+# Used by the `classify` job of .forgejo/workflows/quality.yml and at the start of
 # deploy/ci/checks.sh, so a broken CI contract fails before the expensive build.
 set -euo pipefail
-control=$(cd "$(dirname "$0")" && pwd)
+control=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$control/../.." && pwd)
+
+lite_mode=0
+if [[ ${1:-} == --lite ]]; then
+  lite_mode=1
+  export CI_ALLOW_LITE_CONTAINER=1
+fi
 
 source "$control/container-guard.sh"
 
@@ -13,13 +19,19 @@ die() { echo "ci contract: $*" >&2; exit 1; }
 
 [[ -f $root/.bazelversion ]] || die '.bazelversion is missing'
 pinned=$(tr -d '[:space:]' <"$root/.bazelversion")
-[[ $pinned == "$CI_BAZEL_VERSION" ]] || die ".bazelversion ($pinned) differs from the job image ($CI_BAZEL_VERSION)"
-
 image_bazel=$(sed -n 's/^ARG BAZEL_VERSION=\(.*\)$/\1/p' "$control/Containerfile")
-[[ $image_bazel == "$CI_BAZEL_VERSION" ]] || die "deploy/ci/Containerfile ARG BAZEL_VERSION ($image_bazel) differs from the job image ($CI_BAZEL_VERSION)"
+[[ $image_bazel == "$pinned" ]] || die "deploy/ci/Containerfile ARG BAZEL_VERSION ($image_bazel) differs from .bazelversion ($pinned)"
 
-actual=$(bazel --version 2>/dev/null || true)
-[[ $actual == "bazel $CI_BAZEL_VERSION" ]] || die "bazel inside the image is '$actual', expected 'bazel $CI_BAZEL_VERSION'"
+if (( lite_mode == 0 )); then
+  [[ $pinned == "$CI_BAZEL_VERSION" ]] || die ".bazelversion ($pinned) differs from the job image ($CI_BAZEL_VERSION)"
+  actual=$(bazel --version 2>/dev/null || true)
+  [[ $actual == "bazel $CI_BAZEL_VERSION" ]] || die "bazel inside the image is '$actual', expected 'bazel $CI_BAZEL_VERSION'"
+  command -v lcov >/dev/null 2>&1 || die 'lcov is missing from the Bazel CI image (pipeline-standard §4)'
+fi
+
+# Container hardening checks (pipeline-standard §6.2)
+command -v tini >/dev/null 2>&1 || die 'tini is missing from the CI image (pipeline-standard §6.2)'
+[[ -d /etc/ssl/certs ]] || die 'CA certificates directory /etc/ssl/certs is missing (pipeline-standard §6.2)'
 
 python3 - "$control/bazel-ci-config.json" <<'PY'
 import json, sys
@@ -40,7 +52,18 @@ if not isinstance(min_disk, int) or min_disk < 6:
 min_mem = config.get('min_memory_mib')
 if not isinstance(min_mem, int) or min_mem < 1536:
     raise SystemExit('ci contract: bazel-ci-config min_memory_mib must be an integer >= 1536')
-print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}')
+warn_pct = config.get('disk_warn_percent')
+hard_pct = config.get('disk_hard_limit_percent')
+if not isinstance(warn_pct, int) or not isinstance(hard_pct, int) or not (50 <= warn_pct < hard_pct <= 90):
+    raise SystemExit('ci contract: bazel-ci-config disk_warn_percent/disk_hard_limit_percent must satisfy 50 <= warn < hard <= 90')
+cache_max = config.get('disk_cache_max_mib')
+if not isinstance(cache_max, int) or cache_max < 1024:
+    raise SystemExit('ci contract: bazel-ci-config disk_cache_max_mib must be an integer >= 1024')
+dl_conn = config.get('download_connect_timeout_ms')
+dl_read = config.get('download_read_timeout_ms')
+if not isinstance(dl_conn, int) or dl_conn < 1000 or not isinstance(dl_read, int) or dl_read < 5000:
+    raise SystemExit('ci contract: bazel-ci-config download timeout fields are invalid')
+print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}, disk_watermark {warn_pct}%/{hard_pct}%, cache_max {cache_max}MiB')
 PY
 
 # The workflow used to pin its own CI_MIN_DISK_GIB, which silently overrode the
@@ -49,7 +72,8 @@ if grep -qE 'CI_MIN_DISK_GIB|CI_MIN_MEMORY_MIB' "$root"/.forgejo/workflows/*.yml
   die 'the workflow must not set CI_MIN_DISK_GIB/CI_MIN_MEMORY_MIB; use bazel-ci-config.json'
 fi
 
-for script in "$control"/*.sh; do
+for script in "$control"/*.sh "$root"/scripts/ops/pre-merge-gate.sh; do
+  [[ -f $script ]] || continue
   bash -n "$script" || die "syntax error in ${script#"$root"/}"
 done
 
@@ -124,11 +148,24 @@ check_mount_guard
 
 [[ $(sed -n 's/^ARG BAZEL_SHA256=\(.*\)$/\1/p' "$control/Containerfile") =~ ^[0-9a-f]{64}$ ]] \
   || die 'deploy/ci/Containerfile must pin a full BAZEL_SHA256'
+[[ $(sed -n 's/^ARG NODE_SHA256=\(.*\)$/\1/p' "$control/Containerfile.lite") =~ ^[0-9a-f]{64}$ ]] \
+  || die 'deploy/ci/Containerfile.lite must pin a full NODE_SHA256'
 
 for workflow in "$root"/.forgejo/workflows/*.yml; do
   [[ -f $workflow ]] || continue
   grep -q 'runs-on:' "$workflow" || die "${workflow#"$root"/} has no runs-on"
   grep -q 'container:' "$workflow" || die "${workflow#"$root"/} must run in a container, never on the runner host"
+  if grep -qE '^\s*(paths-ignore|paths):' "$workflow"; then
+    die "${workflow#"$root"/} must not use workflow-level paths/paths-ignore (Baton Pipeline Standard §1.3)"
+  fi
 done
 
-echo "ci contract: ok (image $CI_IMAGE, bazel $CI_BAZEL_VERSION, workspace $CI_WORKSPACE)"
+quality_wf="$root/.forgejo/workflows/quality.yml"
+[[ -f $quality_wf ]] || die '.forgejo/workflows/quality.yml is missing (Baton Pipeline Standard §7.1)'
+if grep -qE '^\s*cancel-in-progress:\s*true\s*$' "$quality_wf"; then
+  die '.forgejo/workflows/quality.yml must not set unconditional cancel-in-progress: true (Baton Pipeline Standard §5.1)'
+fi
+grep -qE '^\s*name:\s*quality\s*$' "$quality_wf" \
+  || die '.forgejo/workflows/quality.yml must expose a job named exactly "quality" for Baton required_jobs'
+
+echo "ci contract: ok (image $CI_IMAGE, mode $( (( lite_mode )) && echo lite || echo full ), workspace $CI_WORKSPACE)"

@@ -16,8 +16,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 
@@ -27,6 +29,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from deploy.ci.change_classifier import ClassificationResult, classify_changes  # noqa: E402
 from deploy.ci.check_premerge_verified import verified_tree_ref  # noqa: E402
+from deploy.ci.doc_checks import run_doc_checks  # noqa: E402
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_PR_RE = re.compile(r"^[0-9]+$")
@@ -42,7 +45,7 @@ DEFAULT_POLL_INTERVAL_SEC = 10.0
 DEFAULT_TIMEOUT_SEC = 1680.0
 DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC = 30.0
 DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
-DEFAULT_SUITE = "ci"
+DEFAULT_SUITE = "quality"
 
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
     {"waiting", "running", "queued", "in_progress", "pending", "blocked"}
@@ -73,6 +76,7 @@ class GateConfig:
     allow_red_master: bool = False
     allow_red_master_labels: tuple[str, ...] = DEFAULT_RED_MASTER_LABELS
     report_github_status: bool = False
+    worktree_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -92,12 +96,15 @@ def _default_run_cmd(
     cwd: Path | None = None,
     timeout: float = 60.0,
 ) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         args,
         cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
         check=False,
+        env=env,
         timeout=timeout,
     )
 
@@ -425,7 +432,7 @@ def find_matching_run(
     suite: str = DEFAULT_SUITE,
     min_id: int = 0,
 ) -> ForgejoRun | None:
-    """Locate the newest `workflow_dispatch` `ci.yml` run for `head_sha` with `scope=all`."""
+    """Locate the newest `workflow_dispatch` `quality.yml` run for `head_sha` with `scope=all`."""
     expected_wf = f"{suite}.yml"
     matches: list[dict[str, Any]] = []
     for run in runs:
@@ -598,12 +605,82 @@ def report_github_commit_status(
         )
 
 
+def run_exact_sha_doc_checks(
+    cfg: GateConfig,
+    *,
+    base_sha: str,
+    changed_files: list[str],
+    run_cmd: CmdRunner = _default_run_cmd,
+) -> dict[str, object]:
+    """Run lightweight doc/whitespace checks against the exact `cfg.head_sha`.
+
+    Reuses `cfg.worktree_path` only when its HEAD matches `cfg.head_sha` and its
+    working tree is completely clean; otherwise checks out a temporary detached
+    worktree and removes it on exit.
+    """
+    run_dir: Path | None = None
+    tmp_worktree: Path | None = None
+
+    candidate = cfg.worktree_path
+    if candidate is not None and candidate.is_dir():
+        head_res = run_cmd(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=candidate, timeout=15.0)
+        dirty_res = run_cmd(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=candidate,
+            timeout=15.0,
+        )
+        base_ok = True
+        if base_sha:
+            base_res = run_cmd(
+                ["git", "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
+                cwd=candidate,
+                timeout=15.0,
+            )
+            base_ok = base_res.returncode == 0
+        if (
+            base_ok
+            and head_res.returncode == 0
+            and head_res.stdout.strip().lower() == cfg.head_sha
+            and dirty_res.returncode == 0
+            and not dirty_res.stdout.strip()
+        ):
+            run_dir = candidate
+
+    try:
+        if run_dir is None:
+            tmp_worktree = Path(tempfile.mkdtemp(prefix="baton-pre-merge-"))
+            add_res = run_cmd(
+                ["git", "worktree", "add", "--detach", str(tmp_worktree), cfg.head_sha],
+                cwd=cfg.repo_root,
+                timeout=60.0,
+            )
+            if add_res.returncode != 0:
+                raise RuntimeError(
+                    f"git worktree add --detach {cfg.head_sha} failed: {(add_res.stderr or add_res.stdout).strip()}"
+                )
+            run_dir = tmp_worktree
+
+        return run_doc_checks(run_dir, base_sha=base_sha, files=changed_files)
+    finally:
+        if tmp_worktree is not None:
+            try:
+                run_cmd(
+                    ["git", "worktree", "remove", "--force", str(tmp_worktree)],
+                    cwd=cfg.repo_root,
+                    timeout=30.0,
+                )
+            except Exception:
+                pass
+            shutil.rmtree(tmp_worktree, ignore_errors=True)
+
+
 def execute_gate(
     cfg: GateConfig,
     *,
     run_cmd: CmdRunner = _default_run_cmd,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    doc_check_fn: Callable[..., dict[str, object]] | None = None,
 ) -> int:
     """Run the complete pre-merge Forgejo CI gate. Returns process exit code."""
     if not _SHA40_RE.match(cfg.head_sha):
@@ -632,6 +709,20 @@ def execute_gate(
         forced=False,
     )
     if classification.skip_all:
+        checker = doc_check_fn or run_exact_sha_doc_checks
+        doc_result = checker(
+            cfg,
+            base_sha=base_sha,
+            changed_files=changed_files,
+            run_cmd=run_cmd,
+        )
+        if not doc_result.get("passed"):
+            print(
+                f"Pre-merge doc checks failed for PR #{cfg.pr_number} ({cfg.head_sha[:12]}): "
+                f"{json.dumps(doc_result, ensure_ascii=False)}",
+                file=sys.stderr,
+            )
+            return 1
         summary = {
             "status": "passed",
             "short_circuited": True,
@@ -641,6 +732,7 @@ def execute_gate(
             "tree_sha": tree_sha,
             "domains": [],
             "reason": classification.reason,
+            "doc_checks": doc_result,
         }
         print(json.dumps(summary, ensure_ascii=False))
         return 0
@@ -650,7 +742,7 @@ def execute_gate(
 
     tracked: ForgejoRun | None = None
     try:
-        # 5. Reuse existing or dispatch ci.yml
+        # 5. Reuse existing or dispatch quality.yml
         recent_runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=50)
         max_seen_id = max((int(r.get("id") or 0) for r in recent_runs), default=0)
 
@@ -823,11 +915,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=_parse_bool_env(os.environ.get("PRE_MERGE_REPORT_GITHUB_STATUS")),
         help="Optional: report Forgejo pre-merge status as GitHub Commit Status.",
     )
+    parser.add_argument(
+        "--worktree-path",
+        default=os.environ.get("BATON_WORKTREE_PATH") or os.environ.get("BATON_WORKTREE") or "",
+        help="Optional candidate worktree path (reused only when clean and at exact HEAD_SHA).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    worktree_raw = str(args.worktree_path).strip()
     cfg = GateConfig(
         repo_root=_REPO_ROOT,
         pr_number=str(args.pr_number).strip(),
@@ -843,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         check_master_health=not bool(args.skip_master_health_check),
         allow_red_master=bool(args.allow_red_master),
         report_github_status=bool(args.report_github_status),
+        worktree_path=Path(worktree_raw) if worktree_raw else None,
     )
     try:
         return execute_gate(cfg)

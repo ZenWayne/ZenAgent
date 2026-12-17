@@ -1,0 +1,136 @@
+name: Nightly Full Coverage
+run-name: nightly-coverage · ${{ inputs.source_ref || github.sha }}
+
+on:
+  schedule:
+    # 03:00 Asia/Shanghai (UTC+8) = 19:00 UTC (pipeline-standard §4.2)
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Forgejo Actions runner label'
+        type: string
+        default: linux-small
+      source_ref:
+        description: 'Optional ref or full commit SHA to measure'
+        type: string
+        required: false
+      push_history:
+        description: 'Archive metrics to dedicated coverage-history branch'
+        type: boolean
+        default: false
+      send_alert:
+        description: 'Send regression alert when coverage drops > threshold'
+        type: boolean
+        default: false
+
+concurrency:
+  group: zenagent-nightly-coverage
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  nightly-coverage:
+    name: Nightly full Bazel coverage
+    runs-on: ${{ inputs.runner || 'linux-small' }}
+    container:
+      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+    timeout-minutes: 60
+    env:
+      CI_COVERAGE_HISTORY_BRANCH: ${{ vars.CI_COVERAGE_HISTORY_BRANCH || 'coverage-history' }}
+      CI_COVERAGE_REGRESSION_THRESHOLD: ${{ vars.CI_COVERAGE_REGRESSION_THRESHOLD || '1.0' }}
+    steps:
+      - name: Clone source at the requested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
+          git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+              fetch --quiet --no-tags origin "$SOURCE_REF"
+          git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
+          git -C source log -1 --format='source_sha=%H %s'
+
+      - name: Run full Bazel LCOV coverage
+        run: |
+          set -euo pipefail
+          cd source
+          export CI_WORKSPACE="$PWD"
+          export CI_SCRATCH=/workspace/.ci
+          export CI_RESULTS=/workspace/results
+          mkdir -p "$CI_SCRATCH" "$CI_RESULTS"
+          source deploy/ci/container-guard.sh
+          bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
+          bazel --batch --nosystem_rc --nohome_rc \
+            --host_jvm_args=-Xmx1g --host_jvm_args=-XX:ActiveProcessorCount=4 \
+            --output_user_root="$CI_SCRATCH/bazel-root" \
+            --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
+            coverage //tests/unit/... \
+            --combined_report=lcov \
+            --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
+            --nocache_test_results --test_output=errors \
+            2>&1 | tee "$CI_RESULTS/nightly-coverage.log"
+          cp bazel-out/_coverage/_coverage_report.dat "$CI_RESULTS/nightly.lcov"
+
+      - name: Archive coverage trend and check regression
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUSH_HISTORY: ${{ inputs.push_history }}
+          INPUT_SEND_ALERT: ${{ inputs.send_alert }}
+          TARGET_BRANCH: ${{ inputs.source_ref || github.ref_name || 'master' }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+          COVERAGE_HISTORY_TOKEN: ${{ secrets.COVERAGE_HISTORY_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          FEISHU_COVERAGE_WEBHOOK_URL: ${{ secrets.FEISHU_COVERAGE_WEBHOOK_URL }}
+          FEISHU_COVERAGE_WEBHOOK_SECRET: ${{ secrets.FEISHU_COVERAGE_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ -n "${COVERAGE_HISTORY_TOKEN:-}" ]] && printf '::add-mask::%s\n' "$COVERAGE_HISTORY_TOKEN"
+          [[ -n "${FEISHU_COVERAGE_WEBHOOK_URL:-}" ]] && printf '::add-mask::%s\n' "$FEISHU_COVERAGE_WEBHOOK_URL"
+          [[ -n "${FEISHU_COVERAGE_WEBHOOK_SECRET:-}" ]] && printf '::add-mask::%s\n' "$FEISHU_COVERAGE_WEBHOOK_SECRET"
+          source_sha=$(git -C source rev-parse HEAD)
+          args=(
+            --repo-root source
+            --lcov /workspace/results/nightly.lcov
+            --sha "$source_sha"
+            --branch "$TARGET_BRANCH"
+            --run-id "$RUN_ID"
+            --run-url "$RUN_URL"
+            --history-branch "$CI_COVERAGE_HISTORY_BRANCH"
+            --regression-threshold "$CI_COVERAGE_REGRESSION_THRESHOLD"
+            --summary-json /workspace/results/nightly-summary.json
+            --summary-md /workspace/results/nightly-summary.md
+            --alert-md /workspace/results/nightly-alert.md
+          )
+          if [[ "$EVENT_NAME" == "schedule" || "$INPUT_PUSH_HISTORY" == "true" ]]; then
+            args+=(--push-history)
+          fi
+          if [[ "$EVENT_NAME" == "schedule" || "$INPUT_SEND_ALERT" == "true" ]]; then
+            args+=(--send-alert)
+          fi
+          python3 source/deploy/ci/coverage_nightly.py "${args[@]}" 2>&1 | tee -a /workspace/results/nightly-coverage.log
+
+      - name: Retain nightly coverage report artifact (30 days)
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: nightly-coverage-report
+          path: |
+            /workspace/results/nightly-coverage.log
+            /workspace/results/nightly-summary.json
+            /workspace/results/nightly-summary.md
+            /workspace/results/nightly-alert.md
+            /workspace/results/nightly.lcov
+          retention-days: 30
+          if-no-files-found: warn

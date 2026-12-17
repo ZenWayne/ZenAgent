@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 from deploy.ci import pre_merge_gate as pmg
@@ -65,8 +66,64 @@ class PreMergeGateTest(unittest.TestCase):
                 return _proc(0, "docs/ci/README.md\n")
             raise AssertionError(f"unexpected cmd: {args}")
 
-        rc = pmg.execute_gate(self._cfg(), run_cmd=fake_cmd, sleep_fn=lambda _: None)
+        rc = pmg.execute_gate(
+            self._cfg(),
+            run_cmd=fake_cmd,
+            sleep_fn=lambda _: None,
+            doc_check_fn=lambda *_, **__: {"passed": True, "diff_check_ok": True, "link_errors": []},
+        )
         self.assertEqual(rc, 0)
+
+    def test_pure_docs_pr_fails_when_doc_checks_fail(self) -> None:
+        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["git", "fetch"]:
+                return _proc(0)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
+                return _proc(0, HEAD_SHA)
+            if args[:2] == ["git", "merge-base"]:
+                return _proc(0, BASE_SHA)
+            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
+                return _proc(0, TREE_SHA)
+            if args[:2] == ["git", "-c"] and "diff" in args:
+                return _proc(0, "docs/ci/README.md\n")
+            raise AssertionError(f"unexpected cmd: {args}")
+
+        rc = pmg.execute_gate(
+            self._cfg(check_master_health=False),
+            run_cmd=fake_cmd,
+            sleep_fn=lambda _: None,
+            doc_check_fn=lambda *_, **__: {"passed": False, "diff_check_ok": True, "link_errors": ["broken"]},
+        )
+        self.assertEqual(rc, 1)
+
+    def test_run_exact_sha_doc_checks_creates_and_cleans_detached_worktree_when_dirty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "ci@test.local"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "CI"], check=True)
+
+            (repo / "README.md").write_text("# Title\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            (repo / "README.md").write_text("# Title\n\nClean commit.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "docs"], check=True)
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # Dirty the candidate worktree with a broken link not in head_sha.
+            (repo / "README.md").write_text("[broken](nope.md)\n", encoding="utf-8")
+
+            cfg = self._cfg(repo_root=repo, head_sha=head_sha, worktree_path=repo)
+            res = pmg.run_exact_sha_doc_checks(cfg, base_sha=base_sha, changed_files=["README.md"])
+            self.assertTrue(res["passed"])
+
+            # Verify no leaked worktrees remain.
+            wt_list = subprocess.check_output(["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True)
+            self.assertEqual(wt_list.count("worktree "), 1)
 
     def test_dispatch_pass_pushes_verified_marker_and_cleans_temp_refs(self) -> None:
         calls: list[list[str]] = []
@@ -104,7 +161,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 101,
                                     "index_in_repo": 12,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -135,7 +192,7 @@ class PreMergeGateTest(unittest.TestCase):
         self.assertIn("scope=all", dispatch_cmds[0])
 
         push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
-        self.assertTrue(any(f"{HEAD_SHA}:refs/ci-verified/ci/{TREE_SHA}" in c for c in push_cmds))
+        self.assertTrue(any(f"{HEAD_SHA}:refs/ci-verified/quality/{TREE_SHA}" in c for c in push_cmds))
         self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
 
     def test_failed_run_blocks_merge_and_cleans_temp_refs(self) -> None:
@@ -168,7 +225,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 202,
                                     "index_in_repo": 20,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -218,7 +275,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 303,
                                     "index_in_repo": 30,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -268,7 +325,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 404,
                                     "index_in_repo": 40,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "success",

@@ -23,4 +23,4 @@
    - Continuation preserves tool confirmation, event deduplication, caller/session isolation, and cancellation.
    - `agentflow/core/` remains independent of LiteRT-LM and MCP; `jni/` and `kotlin/` stay thin over `proto/`.
 3. **Protobuf & JNI ABI contracts**: Check changes under `proto/`, `jni/`, and `kotlin/` for backward-compatible wire evolution and clean error/lifecycle handling.
-4. **CI contract & host-build boundary**: Verify `.forgejo/workflows/ci.yml`, `deploy/ci/bazel-ci-config.json`, `deploy/ci/Containerfile`, and `.bazelversion` stay aligned (validated by `deploy/ci/contract-check.sh`), and no host `bazel-*` / `bazel-out/` artifacts are tracked or cited as evidence.
+4. **CI contract & host-build boundary**: Verify `.forgejo/workflows/quality.yml`, `deploy/ci/bazel-ci-config.json`, `deploy/ci/Containerfile`, `deploy/ci/Containerfile.lite`, and `.bazelversion` stay aligned (validated by `deploy/ci/contract-check.sh`), and no host `bazel-*` / `bazel-out/` artifacts are tracked or cited as evidence.
