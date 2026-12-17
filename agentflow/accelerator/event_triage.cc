@@ -218,23 +218,25 @@ EventTriageResult EventTriage::InterpretResult(const DecisionResult& decision,
     return MakeFallbackResult(rule, reason, allow_tools_by_policy, decision);
   }
 
-  const ChoiceAnswer* answer = decision.FindChoice(rule.question_id, 0.0);
+  auto ans_it = decision.answers.find(rule.question_id);
+  const ChoiceAnswer* answer =
+      (ans_it != decision.answers.end()) ? ans_it->second.AsChoice() : nullptr;
   if (answer == nullptr) {
     return MakeFallbackResult(rule, EventTriageFallbackReason::kMissingAnswer,
                               allow_tools_by_policy, decision);
   }
 
-  const double confidence =
-      std::isfinite(answer->confidence) ? answer->confidence : 0.0;
+  const bool confidence_valid = IsValidUnitThreshold(answer->confidence);
+  const double confidence = confidence_valid ? answer->confidence : 0.0;
   double probability = 0.0;
   bool has_probability = false;
   if (auto it = answer->probabilities.find(answer->choice);
-      it != answer->probabilities.end() && std::isfinite(it->second)) {
+      it != answer->probabilities.end() && IsValidUnitThreshold(it->second)) {
     probability = it->second;
     has_probability = true;
   }
 
-  if (confidence < rule.min_confidence) {
+  if (!confidence_valid || confidence < rule.min_confidence) {
     EventTriageResult out = MakeFallbackResult(
         rule, EventTriageFallbackReason::kLowConfidence,
         allow_tools_by_policy, decision);

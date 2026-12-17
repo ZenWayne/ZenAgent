@@ -26,7 +26,6 @@
 #ifndef AGENTFLOW_ACCELERATOR_PRE_TURN_ACCELERATOR_H_
 #define AGENTFLOW_ACCELERATOR_PRE_TURN_ACCELERATOR_H_
 
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -395,10 +394,9 @@ class PreTurnAccelerator {
   const PreTurnAcceleratorConfig& config() const noexcept { return config_; }
 
  private:
-  std::string NextCallId(std::string_view turn_id, std::size_t index) const;
+  static std::string NextCallId(std::string_view turn_id, std::size_t index);
 
   PreTurnAcceleratorConfig config_;
-  mutable std::atomic<std::uint64_t> call_seq_{0};
 };
 
 }  // namespace agentflow::accelerator

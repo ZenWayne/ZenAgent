@@ -629,8 +629,19 @@ TEST(PreTurnAcceleratorTest,
      DynamicCandidateExtractionFromSkillLibraryAndJsonState) {
   // Build a real temporary SkillLibrary on disk with two generic skills.
   namespace fs = std::filesystem;
-  const fs::path tmp_root =
-      fs::temp_directory_path() / "zen_accel_skill_test_root";
+  fs::path tmp_root;
+  struct ScopedTempDir {
+    fs::path dir;
+    ~ScopedTempDir() {
+      std::error_code cleanup_ec;
+      if (!dir.empty()) fs::remove_all(dir, cleanup_ec);
+    }
+  };
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  tmp_root = fs::path(::testing::TempDir()) /
+             ("zen_accel_skill_test_" + std::to_string(nonce));
+  ScopedTempDir cleanup_guard{tmp_root};
   std::error_code ec;
   fs::remove_all(tmp_root, ec);
   ASSERT_TRUE(fs::create_directories(tmp_root / "code-review"));
@@ -744,8 +755,6 @@ TEST(PreTurnAcceleratorTest,
   EXPECT_EQ(conv->synthetic_exchanges()[1].args_json, R"({"doc_id":"doc-2"})");
   EXPECT_NE(conv->synthetic_exchanges()[1].result_json.find("doc-2"),
             std::string::npos);
-
-  fs::remove_all(tmp_root, ec);
 }
 
 TEST(PreTurnAcceleratorTest,
@@ -993,6 +1002,255 @@ TEST(PreTurnAcceleratorTest, PreCancelledAndConfigValidation) {
   PreTurnAcceleratorConfig bad_timeout_cfg = cfg;
   bad_timeout_cfg.decision_timeout_override = 0ms;
   EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(bad_timeout_cfg).ok());
+}
+
+TEST(PreTurnAcceleratorTest,
+     MultiHitNoneDeclineAndEmptyProbabilityThresholdAreEnforced) {
+  auto tool = std::make_shared<AsyncFakeTool>(
+      "read_item",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+
+  // Case 1 (R1-1): max_selected > 1 with choice == "none" must NOT execute
+  // runner-up candidates even if their probability exceeds min_probability.
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "multi_none",
+              DecisionAnswer{
+                  .payload = ChoiceAnswer{
+                      .choice = "none",
+                      .confidence = 0.85,
+                      .probabilities = {{"none", 0.65},
+                                        {"alpha", 0.32},
+                                        {"beta", 0.03}}}});
+          co_return res;
+        });
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    ToolWarmupRule r;
+    r.id = "multi_none";
+    r.instructions = "Select items to prefetch.";
+    r.tool = tool;
+    r.max_selected = 2;
+    r.min_confidence = 0.70;
+    r.min_probability = 0.30;
+    r.static_candidates = {
+        {.key = "alpha", .description = "Alpha", .args_json = R"({"id":"a"})"},
+        {.key = "beta", .description = "Beta", .args_json = R"({"id":"b"})"},
+    };
+    cfg.warmup_rules.push_back(std::move(r));
+
+    PreTurnAccelerator accel(std::move(cfg));
+    auto conv = std::make_shared<testing::FakeConversation>(
+        std::deque<std::string>{}, std::vector<std::string>{});
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Just chatting.");
+    req.conversation = conv;
+
+    const PreTurnResult res = RunAccelerator(accel, req);
+    EXPECT_EQ(tool->invoke_count(), 0);
+    EXPECT_EQ(res.injected_warmup_count, 0u);
+    EXPECT_TRUE(res.warmups.empty());
+  }
+
+  // Case 2 (R1-3): Empty probabilities map still enforces min_probability.
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "single_empty_probs",
+              DecisionAnswer{.payload = ChoiceAnswer{
+                                 .choice = "alpha",
+                                 .confidence = 0.75,
+                                 .probabilities = {}}});
+          co_return res;
+        });
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    ToolWarmupRule r;
+    r.id = "single_empty_probs";
+    r.instructions = "Pick item.";
+    r.tool = tool;
+    r.min_confidence = 0.70;
+    r.min_probability = 0.85;
+    r.static_candidates = {
+        {.key = "alpha", .description = "Alpha", .args_json = R"({"id":"a"})"},
+    };
+    cfg.warmup_rules.push_back(std::move(r));
+
+    PreTurnAccelerator accel(std::move(cfg));
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Maybe alpha.");
+
+    const PreTurnResult res = RunAccelerator(accel, req);
+    EXPECT_EQ(tool->invoke_count(), 0);
+    EXPECT_TRUE(res.warmups.empty());
+  }
+}
+
+TEST(PreTurnAcceleratorTest,
+     CallIdRespectsOpenAiCeilingAndAvoidsCollisionAcrossInstances) {
+  auto tool = std::make_shared<AsyncFakeTool>(
+      "read_item",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+
+  auto make_accel = [&]() {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "w1", DecisionAnswer{.payload = NoulAnswer{.probability = 0.95,
+                                                         .confidence = 0.95}});
+          co_return res;
+        });
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    ToolWarmupRule r;
+    r.id = "w1";
+    r.instructions = "Warmup?";
+    r.question_mode = WarmupQuestionMode::kNoul;
+    r.tool = tool;
+    r.static_candidates = {{.key = "k", .description = "d", .args_json = "{}"}};
+    cfg.warmup_rules.push_back(std::move(r));
+    return PreTurnAccelerator(std::move(cfg));
+  };
+
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+
+  // Two distinct PreTurnAccelerator instances sharing one conversation.
+  PreTurnAccelerator accel1 = make_accel();
+  PreTurnAccelerator accel2 = make_accel();
+
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("First turn.");
+  req.conversation = conv;
+  req.turn_id = "550e8400-e29b-41d4-a716-446655440000";  // 36-char UUID
+
+  const PreTurnResult r1 = RunAccelerator(accel1, req);
+  EXPECT_EQ(r1.injected_warmup_count, 1u);
+
+  req.turn_id = std::string(100, 'x');  // Overlong turn_id
+  const PreTurnResult r2 = RunAccelerator(accel2, req);
+  EXPECT_EQ(r2.injected_warmup_count, 1u);
+
+  req.turn_id.clear();  // Empty turn_id across fresh instance
+  PreTurnAccelerator accel3 = make_accel();
+  const PreTurnResult r3 = RunAccelerator(accel3, req);
+  EXPECT_EQ(r3.injected_warmup_count, 1u);
+
+  ASSERT_EQ(conv->synthetic_exchanges().size(), 3u);
+  for (const auto& ex : conv->synthetic_exchanges()) {
+    EXPECT_LE(ex.call_id.size(), 40u) << "call_id exceeded OpenAI 40-char limit: "
+                                      << ex.call_id;
+    EXPECT_FALSE(ex.call_id.empty());
+  }
+  EXPECT_NE(conv->synthetic_exchanges()[0].call_id,
+            conv->synthetic_exchanges()[1].call_id);
+  EXPECT_NE(conv->synthetic_exchanges()[1].call_id,
+            conv->synthetic_exchanges()[2].call_id);
+  EXPECT_NE(conv->synthetic_exchanges()[0].call_id,
+            conv->synthetic_exchanges()[2].call_id);
+}
+
+TEST(PreTurnAcceleratorTest,
+     ThrowingReadOnlyGuardCancelThrowAndDedupAfterResolve) {
+  auto bound_tool = std::make_shared<AsyncFakeTool>(
+      "shared_read",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"resolved":"from_bound"})";
+      });
+  auto guard_throw_tool = std::make_shared<AsyncFakeTool>(
+      "guard_boom",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"should_not_run":true})";
+      });
+  auto throw_on_cancel_tool = std::make_shared<AsyncFakeTool>(
+      "cancel_throw_read",
+      [](std::string_view, std::string_view,
+         const CancelToken& cancel) -> asio::awaitable<std::string> {
+        auto exec = co_await asio::this_coro::executor;
+        asio::steady_timer timer(exec, 500ms);
+        auto reg = cancel.OnCancelScoped([&]() { timer.cancel(); });
+        co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        if (cancel.IsCancelled()) {
+          throw std::runtime_error("operation_aborted");
+        }
+        co_return R"({"late":true})";
+      });
+
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        for (const char* id :
+             {"r_missing_first", "r_bound_second", "r_guard_boom", "r_cancel_throw"}) {
+          res.answers.emplace(
+              id, DecisionAnswer{.payload = NoulAnswer{.probability = 0.95,
+                                                       .confidence = 0.95}});
+        }
+        co_return res;
+      });
+
+  auto make_noul = [](std::string id, std::shared_ptr<Tool> tool,
+                      std::string tool_name) {
+    ToolWarmupRule r;
+    r.id = std::move(id);
+    r.instructions = "Warmup?";
+    r.question_mode = WarmupQuestionMode::kNoul;
+    r.tool = std::move(tool);
+    r.tool_name = std::move(tool_name);
+    r.static_candidates = {{.key = "k", .description = "d", .args_json = "{}"}};
+    return r;
+  };
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_timeout = 50ms;
+  cfg.is_read_only_tool = [](std::string_view name) {
+    if (name == "guard_boom") {
+      throw std::runtime_error("policy lookup failed");
+    }
+    return true;
+  };
+  // R1-6: Earlier missing tool must not poison dedup key for later bound tool.
+  cfg.warmup_rules.push_back(make_noul("r_missing_first", nullptr, "shared_read"));
+  cfg.warmup_rules.push_back(make_noul("r_bound_second", bound_tool, "shared_read"));
+  // R1-4: Throwing is_read_only_tool fails closed for that warmup, Fail-Open for turn.
+  cfg.warmup_rules.push_back(make_noul("r_guard_boom", guard_throw_tool, "guard_boom"));
+  // R1-5: Tool throwing on cancel during warmup_timeout is kExecutionTimedOut.
+  cfg.warmup_rules.push_back(
+      make_noul("r_cancel_throw", throw_on_cancel_tool, "cancel_throw_read"));
+
+  PreTurnAccelerator accel(std::move(cfg));
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("Test guards.");
+  req.conversation = conv;
+
+  const PreTurnResult res = RunAccelerator(accel, req);
+
+  EXPECT_EQ(guard_throw_tool->invoke_count(), 0);
+  EXPECT_EQ(bound_tool->invoke_count(), 1);
+  EXPECT_EQ(res.injected_warmup_count, 1u);
+  ASSERT_EQ(res.warmups.size(), 4u);
+  EXPECT_EQ(res.warmups[0].outcome, WarmupStatus::kSkippedToolNotFound);
+  EXPECT_EQ(res.warmups[1].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(res.warmups[2].outcome, WarmupStatus::kSkippedNotReadOnly);
+  EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kExecutionTimedOut);
 }
 
 }  // namespace

@@ -374,5 +374,26 @@ TEST(EventTriageTest, MultimodalExtraPartsAndInvalidUtf8PayloadAreSafe) {
             DecisionInputPart::Kind::kInlineMedia);
 }
 
+TEST(EventTriageTest, InterpretResultRejectsNonFiniteAndOutOfRangeConfidence) {
+  EventTriageRule rule;
+  rule.min_confidence = 0.0;  // Even at 0.0 threshold, invalid floats must fail open.
+
+  const double bad_values[] = {
+      std::numeric_limits<double>::quiet_NaN(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+      -0.1,
+      1.5,
+  };
+  for (double bad_conf : bad_values) {
+    const DecisionResult decision = MakeChoiceDecision(
+        "event_triage", std::string(kTriageChoiceDefer), bad_conf);
+    const EventTriageResult res = EventTriage::InterpretResult(decision, rule);
+    EXPECT_TRUE(res.degraded) << "conf=" << bad_conf;
+    EXPECT_EQ(res.action, EventTriageAction::kRunWithTools);
+    EXPECT_EQ(res.fallback_reason, EventTriageFallbackReason::kLowConfidence);
+  }
+}
+
 }  // namespace
 }  // namespace agentflow::accelerator

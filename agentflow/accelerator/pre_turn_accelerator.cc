@@ -2,6 +2,7 @@
 #include "agentflow/accelerator/pre_turn_accelerator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <exception>
 #include <set>
@@ -26,7 +27,8 @@ using json = nlohmann::json;
 constexpr std::size_t kMaxDecisionQuestions = 1000;
 constexpr std::size_t kMinClosedSetItems = 2;
 constexpr std::size_t kMaxClosedSetItems = 255;
-constexpr std::size_t kMaxTurnTagLen = 48;
+// OpenAI /v1/chat/completions enforces a 40-char ceiling on tool_call_id.
+constexpr std::size_t kMaxSyntheticCallIdLen = 40;
 
 bool IsValidUnitThreshold(double v) noexcept {
   return std::isfinite(v) && v >= 0.0 && v <= 1.0;
@@ -67,11 +69,11 @@ bool InputHasImage(const DecisionInput& input) {
   return false;
 }
 
-std::string SanitizeTurnTag(std::string_view turn_id) {
+std::string SanitizeTurnTag(std::string_view turn_id, std::size_t max_len) {
   std::string out;
-  out.reserve(std::min(turn_id.size(), kMaxTurnTagLen));
+  out.reserve(std::min(turn_id.size(), max_len));
   for (unsigned char c : turn_id) {
-    if (out.size() >= kMaxTurnTagLen) break;
+    if (out.size() >= max_len) break;
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
         (c >= '0' && c <= '9') || c == '-' || c == '_') {
       out.push_back(static_cast<char>(c));
@@ -367,8 +369,8 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
   if (prepared.is_noul) {
     const NoulAnswer* ans =
         decision.FindNoul(prepared.question_id, rule.min_confidence);
-    if (ans == nullptr) return;
-    if (!std::isfinite(ans->probability) ||
+    if (ans == nullptr || !IsValidUnitThreshold(ans->confidence)) return;
+    if (!IsValidUnitThreshold(ans->probability) ||
         ans->probability < rule.min_probability) {
       return;
     }
@@ -384,7 +386,12 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
 
   const ChoiceAnswer* ans =
       decision.FindChoice(prepared.question_id, rule.min_confidence);
-  if (ans == nullptr) return;
+  if (ans == nullptr || !IsValidUnitThreshold(ans->confidence)) return;
+
+  // Respect explicit "none" decline across both single-hit and multi-hit modes.
+  if (rule.include_none_option && ans->choice == rule.none_option_key) {
+    return;
+  }
 
   auto find_candidate = [&](std::string_view key) -> const WarmupCandidate* {
     for (const auto& c : prepared.candidates) {
@@ -394,21 +401,21 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
   };
 
   if (rule.max_selected <= 1 || ans->probabilities.empty()) {
-    if (rule.include_none_option && ans->choice == rule.none_option_key) {
-      return;
-    }
     const WarmupCandidate* c = find_candidate(ans->choice);
     if (c == nullptr) return;
 
     double prob = 0.0;
     if (!ans->probabilities.empty()) {
       auto it = ans->probabilities.find(ans->choice);
-      if (it == ans->probabilities.end() || !std::isfinite(it->second)) return;
+      if (it == ans->probabilities.end() || !IsValidUnitThreshold(it->second)) {
+        return;
+      }
       prob = it->second;
-      if (prob < rule.min_probability) return;
     } else {
       prob = ans->confidence;
     }
+    if (!IsValidUnitThreshold(prob) || prob < rule.min_probability) return;
+
     out->push_back(SelectedWarmup{
         .rule_index = prepared.rule_index,
         .rule_id = prepared.question_id,
@@ -430,7 +437,9 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
   for (std::size_t i = 0; i < prepared.candidates.size(); ++i) {
     const auto& key = prepared.candidates[i].key;
     auto it = ans->probabilities.find(key);
-    if (it == ans->probabilities.end() || !std::isfinite(it->second)) continue;
+    if (it == ans->probabilities.end() || !IsValidUnitThreshold(it->second)) {
+      continue;
+    }
     if (it->second >= rule.min_probability) {
       hits.push_back(ScoredCandidate{.idx = i, .prob = it->second});
     }
@@ -478,7 +487,10 @@ std::string EvaluateModelRouteRule(const ModelRouteRule& rule,
 
   if (rule.mode == ModelRouteMode::kScore) {
     const ScoreAnswer* ans = decision.FindScore(question_id, rule.min_confidence);
-    if (ans == nullptr || !std::isfinite(ans->score)) return {};
+    if (ans == nullptr || !IsValidUnitThreshold(ans->confidence) ||
+        !std::isfinite(ans->score)) {
+      return {};
+    }
 
     bool found = false;
     double best_min_score = 0.0;
@@ -501,10 +513,10 @@ std::string EvaluateModelRouteRule(const ModelRouteRule& rule,
 
   const ChoiceAnswer* ans =
       decision.FindChoice(question_id, rule.min_confidence);
-  if (ans == nullptr) return {};
+  if (ans == nullptr || !IsValidUnitThreshold(ans->confidence)) return {};
   if (rule.min_probability > 0.0) {
     auto pit = ans->probabilities.find(ans->choice);
-    if (pit == ans->probabilities.end() || !std::isfinite(pit->second) ||
+    if (pit == ans->probabilities.end() || !IsValidUnitThreshold(pit->second) ||
         pit->second < rule.min_probability) {
       return {};
     }
@@ -602,13 +614,28 @@ absl::Status PreTurnAccelerator::ValidateConfig(
 }
 
 std::string PreTurnAccelerator::NextCallId(std::string_view turn_id,
-                                           std::size_t index) const {
-  const std::uint64_t seq = call_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-  const std::string tag = SanitizeTurnTag(turn_id);
-  if (tag.empty()) {
-    return absl::StrCat("warmup_", seq, "_", index);
+                                           std::size_t index) {
+  static std::atomic<std::uint64_t> global_seq{0};
+  const std::uint64_t seq =
+      global_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  constexpr std::string_view kPrefix = "warmup_";
+  const std::string suffix = absl::StrCat("_", seq, "_", index);
+
+  if (kPrefix.size() + suffix.size() < kMaxSyntheticCallIdLen) {
+    // Budget for "<tag>_" between "warmup_" and "_<seq>_<index>".
+    const std::size_t max_tag =
+        kMaxSyntheticCallIdLen - kPrefix.size() - suffix.size();
+    const std::string tag = SanitizeTurnTag(turn_id, max_tag);
+    if (!tag.empty()) {
+      return absl::StrCat(kPrefix, tag, suffix);
+    }
   }
-  return absl::StrCat("warmup_", tag, "_", seq, "_", index);
+
+  std::string id = absl::StrCat("w", suffix);
+  if (id.size() > kMaxSyntheticCallIdLen) {
+    id.resize(kMaxSyntheticCallIdLen);
+  }
+  return id;
 }
 
 asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
@@ -885,13 +912,6 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
       continue;
     }
 
-    if (!seen_exec_keys.emplace(rec.tool_name, canonical_args).second) {
-      rec.outcome = WarmupStatus::kSkippedDuplicate;
-      rec.status = absl::AlreadyExistsError("duplicate warmup tool invocation");
-      result.warmups.push_back(std::move(rec));
-      continue;
-    }
-
     if (injection_unsupported) {
       rec.outcome = WarmupStatus::kSkippedInjectionUnsupported;
       rec.status = absl::UnimplementedError(
@@ -900,12 +920,28 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
       continue;
     }
 
-    if (config_.is_read_only_tool && !config_.is_read_only_tool(rec.tool_name)) {
-      rec.outcome = WarmupStatus::kSkippedNotReadOnly;
-      rec.status = absl::PermissionDeniedError(
-          absl::StrCat("tool '", rec.tool_name, "' is not authorized read-only"));
-      result.warmups.push_back(std::move(rec));
-      continue;
+    if (config_.is_read_only_tool) {
+      bool allowed = false;
+      std::string err_msg;
+      try {
+        allowed = config_.is_read_only_tool(rec.tool_name);
+      } catch (const std::exception& e) {
+        allowed = false;
+        err_msg = absl::StrCat("is_read_only_tool predicate threw: ", e.what());
+      } catch (...) {
+        allowed = false;
+        err_msg = "is_read_only_tool predicate threw unknown exception";
+      }
+      if (!allowed) {
+        rec.outcome = WarmupStatus::kSkippedNotReadOnly;
+        rec.status = absl::PermissionDeniedError(
+            err_msg.empty()
+                ? absl::StrCat("tool '", rec.tool_name,
+                               "' is not authorized read-only")
+                : err_msg);
+        result.warmups.push_back(std::move(rec));
+        continue;
+      }
     }
 
     std::shared_ptr<Tool> tool = ResolveTool(rule, request, rec.tool_name);
@@ -913,6 +949,13 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
       rec.outcome = WarmupStatus::kSkippedToolNotFound;
       rec.status = absl::NotFoundError(
           absl::StrCat("warmup tool '", rec.tool_name, "' not found"));
+      result.warmups.push_back(std::move(rec));
+      continue;
+    }
+
+    if (!seen_exec_keys.emplace(rec.tool_name, canonical_args).second) {
+      rec.outcome = WarmupStatus::kSkippedDuplicate;
+      rec.status = absl::AlreadyExistsError("duplicate warmup tool invocation");
       result.warmups.push_back(std::move(rec));
       continue;
     }
@@ -948,8 +991,14 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
             }
             co_return output;
           } catch (const std::exception& e) {
+            if (task_cancel.IsCancelled()) {
+              co_return absl::CancelledError("warmup tool cancelled");
+            }
             co_return absl::InternalError(e.what());
           } catch (...) {
+            if (task_cancel.IsCancelled()) {
+              co_return absl::CancelledError("warmup tool cancelled");
+            }
             co_return absl::InternalError(
                 "unknown exception in warmup tool execution");
           }
