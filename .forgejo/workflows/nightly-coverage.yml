@@ -35,11 +35,19 @@ env:
 jobs:
   nightly-coverage:
     name: Nightly full Bazel coverage
+    enable-openid-connect: true
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
-      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+      image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      volumes:
+        - ${{ vars.CI_BAZEL_REPO_CACHE_VOLUME || 'baton-ci-bazel-repo-cache:/ci-repo-cache' }}
     timeout-minutes: 60
     env:
+      CI_CONTAINER: '1'
+      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      CI_BAZEL_REPO_CACHE_DIR: ${{ vars.CI_BAZEL_REPO_CACHE_DIR || '/ci-repo-cache/bazel-repo-cache' }}
+      CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
+      CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
       CI_COVERAGE_HISTORY_BRANCH: ${{ vars.CI_COVERAGE_HISTORY_BRANCH || 'coverage-history' }}
       CI_COVERAGE_REGRESSION_THRESHOLD: ${{ vars.CI_COVERAGE_REGRESSION_THRESHOLD || '1.0' }}
     steps:
@@ -71,14 +79,33 @@ jobs:
           mkdir -p "$CI_SCRATCH" "$CI_RESULTS"
           source deploy/ci/container-guard.sh
           bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
+          python3 deploy/ci/cache_governance.py \
+            --workspace "$CI_WORKSPACE" \
+            --scratch "$CI_SCRATCH" \
+            --bazel-version "${CI_BAZEL_VERSION:-8.4.2}" \
+            --repo-cache-dir "${CI_BAZEL_REPO_CACHE_DIR:-}" > "$CI_SCRATCH/cache-gov.json"
+          repo_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository_cache"])' "$CI_SCRATCH/cache-gov.json")
+          repo_cache_args=()
+          [[ -n "$repo_cache" ]] && repo_cache_args=("--repository_cache=$repo_cache")
+          python3 deploy/ci/bazel_remote_cache.py configure \
+            --workspace "$CI_WORKSPACE" \
+            --scratch "$CI_SCRATCH" \
+            --bazelrc-out "$CI_SCRATCH/remote-cache.bazelrc" \
+            --status-out "$CI_RESULTS/remote-cache-status.json" >/dev/null
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64
+          export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
+          export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
           bazel --batch --nosystem_rc --nohome_rc \
             --host_jvm_args=-Xmx1g --host_jvm_args=-XX:ActiveProcessorCount=4 \
             --output_user_root="$CI_SCRATCH/bazel-root" \
             --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
+            --bazelrc="$CI_SCRATCH/remote-cache.bazelrc" \
             coverage //tests/unit/... \
             --combined_report=lcov \
+            --disk_cache= \
+            "${repo_cache_args[@]}" \
             --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
-            --nocache_test_results --test_output=errors \
+            --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache --test_output=errors \
             2>&1 | tee "$CI_RESULTS/nightly-coverage.log"
           cp bazel-out/_coverage/_coverage_report.dat "$CI_RESULTS/nightly.lcov"
 

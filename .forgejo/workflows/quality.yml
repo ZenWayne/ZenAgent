@@ -197,14 +197,23 @@ jobs:
 
   verify:
     name: Build and test
+    enable-openid-connect: true
     needs: classify
     if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_all != 'true' && needs.classify.outputs.run_verify == 'true'
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
-      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+      image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      volumes:
+        - ${{ vars.CI_BAZEL_REPO_CACHE_VOLUME || 'baton-ci-bazel-repo-cache:/ci-repo-cache' }}
     timeout-minutes: 45
     env:
       CI: 'true'
+      CI_CONTAINER: '1'
+      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      CI_BAZEL_REPO_CACHE_DIR: ${{ vars.CI_BAZEL_REPO_CACHE_DIR || '/ci-repo-cache/bazel-repo-cache' }}
+      CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
+      CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
+      CI_ZEN_CACHE_CAPTURE: ${{ vars.CI_ZEN_CACHE_CAPTURE || '1' }}
       GIT_TERMINAL_PROMPT: '0'
       SCOPE: ${{ inputs.scope || 'all' }}
       CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.pull_request.base.sha || github.event.before || '' }}
@@ -234,6 +243,9 @@ jobs:
           git -C source log -1 --format='source_sha=%H %s'
 
       - name: Locked Bazel build and unit tests
+        env:
+          FORGEJO_FETCH_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
           cd source
@@ -258,13 +270,22 @@ jobs:
           export CI_SCRATCH=/workspace/.ci
           export CI_RESULTS=/workspace/results
           bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
+          rc_extra=()
+          if [[ -f "$CI_SCRATCH/bazel-remote-cache.rc" ]]; then
+            rc_extra=("--bazelrc=$CI_SCRATCH/bazel-remote-cache.rc")
+            export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
+            export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
+          fi
+          unset GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64
           bazel --batch --nosystem_rc --nohome_rc \
-            --output_user_root="$CI_SCRATCH/bazel-root" \
+            --output_user_root="$CI_SCRATCH/bazel" \
             --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
+            "${rc_extra[@]}" \
             coverage //tests/unit/... \
             --combined_report=lcov \
+            --disk_cache= \
             --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
-            --nocache_test_results 2>&1 | tee -a "$CI_RESULTS/ci.log"
+            --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache 2>&1 | tee -a "$CI_RESULTS/ci.log"
           lcov_file="bazel-out/_coverage/_coverage_report.dat"
           if [[ -f "$lcov_file" ]]; then
             cp "$lcov_file" "$CI_RESULTS/coverage.lcov"
@@ -302,6 +323,9 @@ jobs:
           path: |
             /workspace/results/build.bep.jsonl
             /workspace/results/test.bep.jsonl
+            /workspace/results/remote-cache-status.json
+            /workspace/results/build-cache-report.json
+            /workspace/results/test-cache-report.json
             /workspace/results/test-report.json
             /workspace/results/phase-metrics.jsonl
             /workspace/results/testlogs/

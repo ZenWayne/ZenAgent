@@ -38,11 +38,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 #   system JDK, and without one analysis fails before any C++ compile
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl git g++ lcov make patch \
-        openjdk-21-jdk-headless \
-        python3 tini tzdata unzip xz-utils zlib1g-dev file \
+        bash binutils ca-certificates curl file g++ gcc git lcov libc6-dev make \
+        openjdk-21-jdk-headless patch python3 tini tzdata unzip xz-utils zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
-ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
+    CI_ZEN_TOOLCHAIN_DIR=/opt/zen-ci-toolchain
 
 RUN curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 \
         "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
@@ -58,6 +58,15 @@ RUN curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 \
     && printf '%s  %s\n' "$BAZEL_SHA256" /usr/local/bin/bazel | sha256sum --check --strict - \
     && chmod 755 /usr/local/bin/bazel \
     && test "$(bazel --version)" = "bazel ${BAZEL_VERSION}"
+
+RUN install -d -m 0755 /opt/zen-ci-toolchain \
+    && dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort > /opt/zen-ci-toolchain/packages.txt \
+    && { \
+        printf 'arch=%s\n' "$(dpkg --print-architecture)"; \
+        grep -E '^(g\+\+(-[0-9.]+)?|gcc(-[0-9.]+)?|gcc-[0-9]+-base|libc6|libc6-dev|libstdc\+\+-[0-9]+-dev|libstdc\+\+6|libgcc-s1|libgcc-[0-9]+-dev|binutils(-[a-z0-9._-]+)?|zlib1g|zlib1g-dev|linux-libc-dev)(:[a-z0-9-]+)?=' \
+            /opt/zen-ci-toolchain/packages.txt; \
+    } > /opt/zen-ci-toolchain/cxx-abi-inputs.txt \
+    && sha256sum /opt/zen-ci-toolchain/cxx-abi-inputs.txt | awk '{print $1}' > /opt/zen-ci-toolchain/cxx-abi.sha256
 
 LABEL org.zen.ci.image="zen-ci" \
       org.zen.ci.bazel.version="${BAZEL_VERSION}" \
