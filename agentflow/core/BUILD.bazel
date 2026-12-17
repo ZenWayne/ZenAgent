@@ -4,9 +4,17 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "cancel",
+    srcs = ["cancel.cc"],
+    hdrs = ["cancel.h"],
+    deps = [
+        "@asio",
+    ],
+)
+
+cc_library(
     name = "core",
     srcs = [
-        "cancel.cc",
         "errors.cc",
         "event.cc",
         "graph.cc",
@@ -27,6 +35,7 @@ cc_library(
         "token_channel.h",
     ],
     deps = [
+        ":cancel",
         "//agentflow/persist",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",
