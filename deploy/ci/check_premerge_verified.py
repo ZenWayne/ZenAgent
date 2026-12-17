@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-_VALID_SUITES: frozenset[str] = frozenset({"ci"})
+_VALID_SUITES: frozenset[str] = frozenset({"quality", "ci"})
 _DEFAULT_BRANCH_REFS: frozenset[str] = frozenset({"refs/heads/master", "refs/heads/main"})
 _LS_REMOTE_TIMEOUT_SEC = 30
 
@@ -102,7 +102,7 @@ def _write_log(log_path: Path, lines: list[str]) -> None:
 
 def check_verified_tree(
     *,
-    suite: str = "ci",
+    suite: str = "quality",
     source_root: Path,
     event_name: str,
     ref: str,
@@ -165,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="check_premerge_verified.py",
         description="Check whether HEAD^{tree} was already verified in pre_merge.",
     )
-    parser.add_argument("--suite", choices=sorted(_VALID_SUITES), default="ci", help="CI suite name.")
+    parser.add_argument("--suite", choices=sorted(_VALID_SUITES), default="quality", help="CI suite name.")
     parser.add_argument("--source", type=Path, required=True, help="Path to source git checkout.")
     parser.add_argument("--event-name", default="push", help="Forgejo event name.")
     parser.add_argument("--ref", default="refs/heads/master", help="Forgejo git ref.")

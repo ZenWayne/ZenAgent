@@ -22,17 +22,32 @@ NON_BUSINESS_DOMAIN = "non_business"
 ZERO_SHA = "0" * 40
 _SHA40_RE = re.compile(r"^[a-f0-9]{40}$")
 
-# CI files whose modification changes the build/test inputs, runtime, or
-# evidence verification itself; these must trigger both `ci_contract` and `cpp`.
+# CI files whose modification changes the build/test inputs, runtime,
+# classification, pre-merge verification, or evidence verification itself;
+# these must trigger both `ci_contract` and `cpp`.
 BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
     {
-        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/quality.yml",
         "deploy/ci/Containerfile",
+        "deploy/ci/Containerfile.lite",
         "deploy/ci/bazel-ci-config.json",
+        "deploy/ci/cache_governance.py",
+        "deploy/ci/change_classifier.py",
+        "deploy/ci/check_premerge_verified.py",
         "deploy/ci/checks.sh",
         "deploy/ci/container-guard.sh",
+        "deploy/ci/contract-check.sh",
+        "deploy/ci/doc_checks.py",
         "deploy/ci/proxy-bazelrc.sh",
         "deploy/ci/verify-results.py",
+        "deploy/ci/write_identity.py",
+    }
+)
+
+# Host-side CI orchestration scripts outside deploy/ci/ that affect ci_contract.
+CI_CONTRACT_EXACT: frozenset[str] = frozenset(
+    {
+        "scripts/ops/pre-merge-gate.sh",
     }
 )
 
@@ -72,6 +87,7 @@ NON_BUSINESS_PREFIXES: tuple[str, ...] = (
     ".github/",
     ".claude/",
     ".agents/",
+    ".baton/",
     ".devcontainer/",
 )
 
@@ -83,6 +99,8 @@ NON_BUSINESS_EXACT: frozenset[str] = frozenset(
         "TODO.md",
         ".gitignore",
         ".gitmodules",
+        "scripts/wf",
+        "scripts/workflow",
     }
 )
 
@@ -116,6 +134,7 @@ class ClassificationResult:
     def to_dict(self) -> dict[str, object]:
         return {
             "skip_all": self.skip_all,
+            "skip_quality": self.skip_all,
             "run_verify": self.run_verify,
             "domains": list(self.domains),
             "domains_env": self.domains_env_value,
@@ -145,7 +164,7 @@ def classify_path(raw_path: str) -> tuple[set[str], bool]:
 
     matched: set[str] = set()
 
-    if norm.startswith("deploy/ci/") or norm.startswith(".forgejo/workflows/"):
+    if norm in CI_CONTRACT_EXACT or norm.startswith("deploy/ci/") or norm.startswith(".forgejo/workflows/"):
         matched.add("ci_contract")
 
     if norm in CPP_EXACT or any(norm.startswith(prefix) for prefix in CPP_PREFIXES):
@@ -219,7 +238,7 @@ def classify_changes(
     """Classify a list of changed paths into CI gate decision and domains."""
     normalized_event = (event_name or "").strip().lower()
     dispatch_allowed = normalized_event == "workflow_dispatch" and allow_dispatch_classification
-    if normalized_event != "push" and not dispatch_allowed:
+    if normalized_event not in ("push", "pull_request") and not dispatch_allowed:
         return ClassificationResult(
             skip_all=False,
             domains=ALL_DOMAINS,
@@ -255,10 +274,10 @@ def classify_changes(
     cleaned = tuple(_normalize_path(p) for p in changed_files if p.strip())
     if not cleaned:
         return ClassificationResult(
-            skip_all=True,
-            domains=(),
-            reason="no changed files vs comparison base",
-            fallback=False,
+            skip_all=False,
+            domains=ALL_DOMAINS,
+            reason="empty changed file list requires conservative full CI",
+            fallback=True,
             changed_files=(),
             unknown_paths=(),
             file_domains={},
@@ -336,6 +355,7 @@ def _write_github_output(output_path: Path, result: ClassificationResult) -> Non
     safe_reason = " ".join(result.reason.splitlines()).strip()
     lines = [
         f"skip_all={'true' if result.skip_all else 'false'}",
+        f"skip_quality={'true' if result.skip_all else 'false'}",
         f"run_verify={'true' if result.run_verify else 'false'}",
         f"domains={result.domains_env_value}",
         f"reason={safe_reason}",
@@ -395,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
 
     changed: list[str] | None = None
     if not forced and (
-        event_name.lower() == "push"
+        event_name.lower() in ("push", "pull_request")
         or (event_name.lower() == "workflow_dispatch" and allow_dispatch)
     ):
         changed = detect_changed_files(source_root, args.base_sha)

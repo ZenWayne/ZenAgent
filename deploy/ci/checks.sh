@@ -10,7 +10,7 @@
 #   test   bazel test  //tests/unit/...
 #   all    both, in that order
 #
-# Environment (set by .forgejo/workflows/ci.yml):
+# Environment (set by .forgejo/workflows/quality.yml):
 #   CI_WORKSPACE            private source copy inside the container (required)
 #   CI_SCRATCH              private scratch dir for bazel output and reports
 #   CI_MIN_DISK_GIB         minimum free disk before starting; default is
@@ -20,7 +20,12 @@
 #   CI_RESULTS              results directory (default $CI_SCRATCH/results)
 #   CI_COORDINATION_DIR     optional host-mounted lock dir outside workspace
 #                           for cross-repo compile.lock coordination
-#   CI_BAZEL_REPO_CACHE_DIR optional Phase 2 read-only Bazel repository cache
+#   CI_BAZEL_REPO_CACHE_DIR optional layered dependency cache (--repository_cache,
+#                           must be outside workspace)
+#   CI_BAZEL_DISK_CACHE_DIR optional layered build artifact cache (--disk_cache,
+#                           keyed by <project>-<os>-<arch>-bazel<ver>-<lockhash>,
+#                           LRU-pruned at 80% / disabled at 85% disk watermark,
+#                           never caches test results)
 #
 # Test evidence: $CI_RESULTS/testlogs/<package>/<target>/test.xml holds the raw
 # GTest XML for every executed target, copied out of the Bazel output tree so it
@@ -51,6 +56,7 @@ log() { printf '[%s] %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 # Free space on the scratch filesystem, in GiB. Logged around every scope so a
 # run records the peak it actually needed instead of the guess in the config.
 free_gib() { df -Pk "$scratch" | awk 'NR==2 {printf "%d", $4 / 1024 / 1024}'; }
+disk_used_pct() { df -Pk "$scratch" | awk 'NR==2 {gsub(/%/, "", $5); printf "%d", $5}'; }
 # Available host memory from /proc/meminfo, in MiB.
 avail_mem_mib() {
   awk '$1=="MemAvailable:" && $3=="kB" {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null || echo 0
@@ -76,15 +82,16 @@ cgroup_headroom_mib() {
 
 record_metric() {
   local phase=$1 started_epoch=$2 phase_status=$3 disk_before=$4 disk_after=$5 mem_before=$6 mem_after=$7
-  local finished_epoch duration
+  local finished_epoch duration used_pct_after
   finished_epoch=$(date -u +%s)
   duration=$(( finished_epoch - started_epoch ))
+  used_pct_after=$(disk_used_pct)
   python3 - "$metrics_file" "$phase" "$started_epoch" "$finished_epoch" "$duration" \
-    "$phase_status" "$disk_before" "$disk_after" "$mem_before" "$mem_after" "${source_sha:-unknown}" <<'PY'
+    "$phase_status" "$disk_before" "$disk_after" "$used_pct_after" "$mem_before" "$mem_after" "${source_sha:-unknown}" <<'PY'
 import json, sys
 from datetime import datetime, timezone
 
-path, phase, start_s, end_s, dur_s, status, d_b, d_a, m_b, m_a, sha = sys.argv[1:12]
+path, phase, start_s, end_s, dur_s, status, d_b, d_a, d_pct, m_b, m_a, sha = sys.argv[1:13]
 entry = {
     "schema_version": 1,
     "phase": phase,
@@ -94,6 +101,7 @@ entry = {
     "status": status,
     "free_disk_gib_before": int(d_b),
     "free_disk_gib_after": int(d_a),
+    "disk_used_percent_after": int(d_pct),
     "mem_available_mib_before": int(m_b),
     "mem_available_mib_after": int(m_a),
     "source_sha": sha,
@@ -110,20 +118,54 @@ preflight_mem_before=$(avail_mem_mib)
 
 source "$control/contract-check.sh"
 
-config_min_disk_gib=$(python3 -c \
-  'import json,sys;print(json.load(open(sys.argv[1]))["min_disk_gib"])' \
-  "$control/bazel-ci-config.json")
-config_min_memory_mib=$(python3 -c \
-  'import json,sys;print(json.load(open(sys.argv[1]))["min_memory_mib"])' \
-  "$control/bazel-ci-config.json")
+read -r config_min_disk_gib config_min_memory_mib disk_warn_pct disk_hard_pct disk_cache_max_mib dl_connect_ms dl_read_ms < <(
+  python3 - "$control/bazel-ci-config.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+print(
+    cfg["min_disk_gib"],
+    cfg["min_memory_mib"],
+    cfg.get("disk_warn_percent", 80),
+    cfg.get("disk_hard_limit_percent", 85),
+    cfg.get("disk_cache_max_mib", 15360),
+    cfg.get("download_connect_timeout_ms", 30000),
+    cfg.get("download_read_timeout_ms", 120000),
+)
+PY
+)
 min_disk_gib=${CI_MIN_DISK_GIB:-$config_min_disk_gib}
 min_memory_mib=${CI_MIN_MEMORY_MIB:-$config_min_memory_mib}
 
+cache_gov_json=$scratch/cache-governance.json
+cache_gov_rc=0
+python3 "$control/cache_governance.py" \
+  --workspace "$workspace" \
+  --scratch "$scratch" \
+  --bazel-version "$CI_BAZEL_VERSION" \
+  --warn-percent "$disk_warn_pct" \
+  --hard-limit-percent "$disk_hard_pct" \
+  --min-disk-gib "$min_disk_gib" \
+  --disk-cache-max-mib "$disk_cache_max_mib" \
+  --repo-cache-dir "${CI_BAZEL_REPO_CACHE_DIR:-}" \
+  --disk-cache-dir "${CI_BAZEL_DISK_CACHE_DIR:-}" \
+  >"$cache_gov_json" || cache_gov_rc=$?
+
+python3 - "$cache_gov_json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+for w in data.get("warnings") or []:
+    print(f"::warning::{w}")
+if data.get("pruned_files", 0) > 0:
+    mib = data["pruned_bytes"] / (1024 * 1024)
+    print(f"cache governance: pruned {data['pruned_files']} file(s) ({mib:.1f} MiB)")
+if not data.get("preflight_ok"):
+    print(f"ci preflight: {data.get('fail_reason', 'disk watermark exceeded')}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+[[ $cache_gov_rc -eq 0 ]] || exit 1
+
 available_gib=$(free_gib)
-[[ $available_gib -ge $min_disk_gib ]] || {
-  echo "ci preflight: ${available_gib}GiB free, ${min_disk_gib}GiB required" >&2
-  exit 1
-}
+used_pct=$(disk_used_pct)
 
 available_mem_mib=$(avail_mem_mib)
 [[ $available_mem_mib -ge $min_memory_mib ]] || {
@@ -137,7 +179,7 @@ if (( cg_headroom >= 0 && cg_headroom < min_memory_mib )); then
   exit 1
 fi
 
-log "preflight: ${available_gib}GiB free (${min_disk_gib}GiB req), ${available_mem_mib}MiB MemAvailable (${min_memory_mib}MiB req, cgroup_headroom=${cg_headroom}MiB), image $CI_IMAGE, bazel $CI_BAZEL_VERSION"
+log "preflight: ${available_gib}GiB free (${used_pct}% used, warn=${disk_warn_pct}%/hard=${disk_hard_pct}%, ${min_disk_gib}GiB req), ${available_mem_mib}MiB MemAvailable (${min_memory_mib}MiB req, cgroup_headroom=${cg_headroom}MiB), image $CI_IMAGE, bazel $CI_BAZEL_VERSION"
 
 source_sha=$(git -C "$workspace" rev-parse HEAD 2>/dev/null || echo unknown)
 configuration_sha=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)
@@ -170,17 +212,27 @@ fi
 
 # ── Bazel invocation ────────────────────────────────────────────────
 proxy_rc=$scratch/bazel-proxy.rc
-bash "$control/proxy-bazelrc.sh" "$proxy_rc"
+CI_DOWNLOAD_CONNECT_TIMEOUT_MS="$dl_connect_ms" \
+CI_DOWNLOAD_READ_TIMEOUT_MS="$dl_read_ms" \
+  bash "$control/proxy-bazelrc.sh" "$proxy_rc"
 
 mapfile -t startup < <(python3 -c 'import json,sys;print("\n".join(json.load(open(sys.argv[1]))["startup_options"]))' "$control/bazel-ci-config.json")
 mapfile -t build_options < <(python3 -c 'import json,sys;print("\n".join(json.load(open(sys.argv[1]))["build_options"]))' "$control/bazel-ci-config.json")
 mapfile -t test_options < <(python3 -c 'import json,sys;print("\n".join(json.load(open(sys.argv[1]))["test_options"]))' "$control/bazel-ci-config.json")
 
-# Phase 2 optional opt-in: read-only repository cache (never caches test results).
-if [[ -n ${CI_BAZEL_REPO_CACHE_DIR:-} && -d ${CI_BAZEL_REPO_CACHE_DIR} ]]; then
-  build_options+=("--repository_cache=${CI_BAZEL_REPO_CACHE_DIR}")
-  test_options+=("--repository_cache=${CI_BAZEL_REPO_CACHE_DIR}")
-  log "repository cache enabled: ${CI_BAZEL_REPO_CACHE_DIR}"
+# Layered Bazel cache (opt-in, validated outside workspace by cache_governance.py;
+# test results are never cached because --nocache_test_results is locked).
+resolved_repo_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository_cache"])' "$cache_gov_json")
+resolved_disk_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["disk_cache"])' "$cache_gov_json")
+if [[ -n $resolved_repo_cache ]]; then
+  build_options+=("--repository_cache=${resolved_repo_cache}")
+  test_options+=("--repository_cache=${resolved_repo_cache}")
+  log "layered cache: repository_cache=${resolved_repo_cache}"
+fi
+if [[ -n $resolved_disk_cache ]]; then
+  build_options+=("--disk_cache=${resolved_disk_cache}")
+  test_options+=("--disk_cache=${resolved_disk_cache}")
+  log "layered cache: disk_cache=${resolved_disk_cache}"
 fi
 
 bazel_cmd=(bazel "${startup[@]}" "--output_user_root=$scratch/bazel" "--bazelrc=$proxy_rc")

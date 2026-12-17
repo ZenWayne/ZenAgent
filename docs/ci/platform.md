@@ -79,7 +79,7 @@ podman build --network host -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 \
 - `build_options`：`--jobs=2`、`--local_ram_resources=2048`、`--verbose_failures`。
 - `test_options`：`--nocache_test_results`（必须真实执行）、`--local_test_jobs=1`、`--test_output=errors`、`--test_summary=detailed`。
 
-Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Bazel 服务器 JVM，不认 `http_proxy`。`deploy/ci/proxy-bazelrc.sh` 把 Runner 注入的代理环境变量转成 `startup --host_jvm_args=-Dhttps.proxyHost=...`，**不把任何机器地址写进仓库**。没有代理时它生成空 rc，构建照常进行。
+Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Bazel 服务器 JVM，不认 `http_proxy`。`deploy/ci/proxy-bazelrc.sh` 把 Runner 注入的代理环境变量转成 `startup --host_jvm_args=-Dhttps.proxyHost=...`，并始终写入 JVM 下载连接/读取超时参数（`defaultConnectTimeout`/`defaultReadTimeout`），**不把任何机器地址写进仓库**。没有代理时它仅写入超时参数，构建照常进行。
 
 ## 检查范围与目标选择
 
@@ -107,16 +107,17 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 
 ### 变更分类、短路与主干同树去重
 
-- **同树去重（`deploy/ci/check_premerge_verified.py`）**：PR 在 `pre_merge_gate.py` 通过 `ci.yml` 后推送 `refs/ci-verified/ci/<tree_sha>`；合入 `master` 后若 `HEAD^{tree}` 命中即秒级短路并留存审计日志与 `identity.json`。`workflow_dispatch` 及人工绕过 Merge Queue 直合不短路。
-- **变更分类（`deploy/ci/change_classifier.py`）**：将 `comparison_base..HEAD` 分类为 `cpp`、`ci_contract`、`non_business`。纯文档/设计/编排白名单改动秒级短路；仅非构建输入 CI 编排脚本改动只跑 `quality`（静态契约 + Python `unittest`）；构建输入级 CI 文件、C++/Bazel 源码、未知路径、force-push、缺失/全零/不可达 `comparison_base` 或默认 `workflow_dispatch`（非 `scoped`）一律 Fail-Safe 保守执行全量 `quality` + `verify`。
+- **同树去重（`deploy/ci/check_premerge_verified.py`）**：PR 在 `pre_merge_gate.py` 通过 `quality.yml` 后推送 `refs/ci-verified/quality/<tree_sha>`；合入 `master` 后若 `HEAD^{tree}` 命中即秒级短路并留存审计日志与 `identity.json`。`workflow_dispatch` 及人工绕过 Merge Queue 直合不短路。
+- **变更分类（`deploy/ci/change_classifier.py` + `deploy/ci/doc_checks.py`）**：将 `comparison_base..HEAD` 分类为 `cpp`、`ci_contract`、`non_business`（输出 `skip_all` 与 `skip_quality` 兼容字段）。纯文档/设计/编排白名单改动运行 `git diff --check` + Markdown 相对链接检查后秒级短路；仅非构建输入 CI 编排脚本改动只跑 `classify`（静态契约 + Python `unittest`）；构建输入级 CI 文件（含分类器与同树校验脚本自身）、C++/Bazel 源码、空 diff、未知路径、force-push、缺失/全零/不可达 `comparison_base` 或默认 `workflow_dispatch`（非 `scoped`）一律 Fail-Closed 保守执行全量 `classify` + `verify`，最终由聚合门禁 Job `quality` 统一向 Baton 上报状态。
 
 ## 缓存策略
 
-默认不共享 Bazel 编译缓存、不复用 `bazel-out`：每次运行使用容器内私有 `--output_user_root`，测试强制 `--nocache_test_results`。
+默认不共享 Bazel 编译缓存、不复用 `bazel-out`：每次运行使用容器内私有 `--output_user_root`，测试强制 `--nocache_test_results`；`proxy-bazelrc.sh` 统一注入 JVM 下载连接/读取超时（来源 `bazel-ci-config.json`）。
 
-**Phase 2 可选加速演进（默认关闭，显式开关控制，不破坏测试门槛）**：
-- 只读 `--repository_cache`：配置只读挂载目录并注入 `CI_BAZEL_REPO_CACHE_DIR` 时，`checks.sh` 自动附加 `--repository_cache`，仅加速外部依赖下载；
-- 复用 `video_maker` 的 `zen-bazel-cache`（Envoy OIDC + `bazel-remote`）：开启 OIDC 与远端缓存变量后，普通任务仅允许只读命中构建缓存，仅受保护 `master` push 允许写入，测试阶段仍强制 `--nocache_test_results` 与真实 GTest XML 核验。
+**分层缓存与磁盘水位治理（`deploy/ci/cache_governance.py`，默认关闭，显式开关控制，禁止污染工作区）**：
+- 依赖下载缓存（长生命周期）：配置工作区外目录 `CI_BAZEL_REPO_CACHE_DIR` 时，`checks.sh` 自动附加 `--repository_cache`，仅加速外部依赖下载；
+- 构建产物缓存（可重建，四要素键隔离）：配置工作区外可写目录 `CI_BAZEL_DISK_CACHE_DIR` 时，按 `zen-<os>-<arch>-bazel<version>-<lockfile_sha12>` 隔离 `--disk_cache`，测试阶段仍强制 `--nocache_test_results` 与真实 GTest XML 核验；
+- 磁盘 80%/85% 水位裁剪：达到 `disk_warn_percent`（80%）或超出 `disk_cache_max_mib`（15360 MiB）时自动按 mtime LRU 淘汰旧缓存文件；达到 `disk_hard_limit_percent`（85%）红线时停止向持久构建缓存写入，若同时低于双倍最低可用空间安全线（`min_disk_gib * 2`）则预检直接 Fail-Closed。
 
 ## 不做的检查
 
