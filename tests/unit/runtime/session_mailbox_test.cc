@@ -502,5 +502,125 @@ TEST(SessionMailboxTest, GatherTupleRunsHeterogeneousTasksOnSameStrand) {
   scheduler.Drain();
 }
 
+TEST(SessionMailboxTest, CancelTokenOnCancelScopedDeregistrationAndMove) {
+  CancelSource src;
+  int fired = 0;
+  {
+    auto reg1 = src.Token().OnCancelScoped([&]() { ++fired; });
+    auto reg2 = std::move(reg1);
+    reg2.Reset();
+  }
+  int alive_fired = 0;
+  auto alive_reg = src.Token().OnCancelScoped([&]() { ++alive_fired; });
+  src.Cancel();
+  EXPECT_EQ(fired, 0);
+  EXPECT_EQ(alive_fired, 1);
+}
+
+TEST(SessionMailboxTest, MoveOnlyTypeWorksWithAsyncSendAndReceiveBatch) {
+  ActorScheduler scheduler(
+      ActorSchedulerOptions{.io_threads = 2, .blocking_threads = 1});
+  ASSERT_TRUE(scheduler.Start().ok());
+
+  ActorStrand strand = scheduler.MakeStrand();
+  SessionMailbox<std::unique_ptr<int>> mailbox(
+      strand, SessionMailboxOptions{.capacity = 4, .max_batch_size = 4});
+
+  CancelSource cs;
+  auto fut = asio::co_spawn(
+      strand,
+      [&]() -> asio::awaitable<void> {
+        EXPECT_TRUE(
+            (co_await mailbox.AsyncSend(std::make_unique<int>(11), cs.Token()))
+                .ok());
+        EXPECT_TRUE(
+            (co_await mailbox.AsyncSend(std::make_unique<int>(22), cs.Token()))
+                .ok());
+        auto batch = co_await mailbox.ReceiveBatch(0, cs.Token());
+        ASSERT_TRUE(batch.ok());
+        ASSERT_EQ(batch->size(), 2u);
+        EXPECT_EQ(*(*batch)[0], 11);
+        EXPECT_EQ(*(*batch)[1], 22);
+      },
+      asio::use_future);
+
+  ASSERT_EQ(fut.wait_for(5s), std::future_status::ready);
+  fut.get();
+  scheduler.Drain();
+}
+
+TEST(SessionMailboxTest, OuterAsioCancellationPropagatesToMailboxAndFanOut) {
+  ActorScheduler scheduler(
+      ActorSchedulerOptions{.io_threads = 2, .blocking_threads = 1});
+  ASSERT_TRUE(scheduler.Start().ok());
+
+  ActorStrand strand = scheduler.MakeStrand();
+  SessionMailbox<int> mailbox(
+      strand, SessionMailboxOptions{.capacity = 1, .max_batch_size = 4});
+
+  auto fut = asio::co_spawn(
+      strand,
+      [&]() -> asio::awaitable<void> {
+        using namespace asio::experimental::awaitable_operators;
+        CancelSource never_cancelled;
+
+        auto short_timer = []() -> asio::awaitable<void> {
+          asio::steady_timer t(co_await asio::this_coro::executor);
+          t.expires_after(20ms);
+          co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
+        };
+
+        // 1. Outer cancellation of ReceiveBatch with cancellable token.
+        auto r1 = co_await (mailbox.ReceiveBatch(0, never_cancelled.Token()) ||
+                            short_timer());
+        EXPECT_EQ(r1.index(), 1u);
+
+        // 2. Outer cancellation of AsyncSend when full with cancellable token.
+        ASSERT_TRUE(mailbox.TrySend(1).ok());
+        auto r2 = co_await (mailbox.AsyncSend(2, never_cancelled.Token()) ||
+                            short_timer());
+        EXPECT_EQ(r2.index(), 1u);
+
+        // 3. Outer cancellation of FanOutGather cancels children and joins them.
+        std::atomic<bool> child_exited{false};
+        std::vector<FanOutTask<int>> tasks;
+        tasks.push_back(
+            [&child_exited](CancelToken tok)
+                -> asio::awaitable<absl::StatusOr<int>> {
+              asio::steady_timer t(co_await asio::this_coro::executor);
+              t.expires_after(5s);
+              co_await (t.async_wait(asio::as_tuple(asio::use_awaitable)) ||
+                        detail::WaitForCancelSignal(tok));
+              child_exited.store(true, std::memory_order_release);
+              co_return absl::CancelledError("stopped");
+            });
+        auto r3 = co_await (FanOutGather(std::move(tasks)) || short_timer());
+        EXPECT_EQ(r3.index(), 1u);
+        EXPECT_TRUE(child_exited.load(std::memory_order_acquire));
+
+        // 4. Outer cancellation of GatherTuple cancels children and joins them.
+        std::atomic<bool> tuple_child_exited{false};
+        auto r4 = co_await (
+            GatherTuple(
+                never_cancelled.Token(),
+                [&tuple_child_exited](CancelToken tok) -> asio::awaitable<int> {
+                  asio::steady_timer t(co_await asio::this_coro::executor);
+                  t.expires_after(5s);
+                  co_await (t.async_wait(asio::as_tuple(asio::use_awaitable)) ||
+                            detail::WaitForCancelSignal(tok));
+                  tuple_child_exited.store(true, std::memory_order_release);
+                  co_return 0;
+                }) ||
+            short_timer());
+        EXPECT_EQ(r4.index(), 1u);
+        EXPECT_TRUE(tuple_child_exited.load(std::memory_order_acquire));
+      },
+      asio::use_future);
+
+  ASSERT_EQ(fut.wait_for(5s), std::future_status::ready);
+  fut.get();
+  scheduler.Drain();
+}
+
 }  // namespace
 }  // namespace agentflow::runtime

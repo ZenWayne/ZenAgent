@@ -29,7 +29,7 @@ bool IsChannelClosedError(const asio::error_code& ec) noexcept {
   return ec == asio::experimental::error::channel_closed;
 }
 
-absl::Status MapChannelSendError(const asio::error_code& ec) noexcept {
+absl::Status MapChannelSendError(const asio::error_code& ec) {
   if (!ec) return absl::OkStatus();
   if (ec == asio::experimental::error::channel_closed) {
     return absl::FailedPreconditionError("session mailbox is closed");
@@ -41,7 +41,7 @@ absl::Status MapChannelSendError(const asio::error_code& ec) noexcept {
   return absl::InternalError("mailbox send failed: " + ec.message());
 }
 
-absl::Status MapChannelReceiveError(const asio::error_code& ec) noexcept {
+absl::Status MapChannelReceiveError(const asio::error_code& ec) {
   if (!ec) return absl::OkStatus();
   if (ec == asio::experimental::error::channel_closed) {
     return absl::FailedPreconditionError("session mailbox is closed");

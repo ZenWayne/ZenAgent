@@ -240,6 +240,7 @@ class ActorScheduler {
     auto [ec, result] = co_await shared->ch.async_receive(
         asio::as_tuple(asio::use_awaitable));
     if (ec) {
+      shared->completed.store(true, std::memory_order_release);
       co_return detail::MakeBlockingError<ResultType>(
           absl::CancelledError("blocking task wait aborted: " + ec.message()));
     }

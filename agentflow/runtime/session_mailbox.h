@@ -85,9 +85,9 @@ SessionMailboxOptions NormalizeMailboxOptions(
 std::size_t ResolveBatchLimit(std::size_t requested,
                               std::size_t default_limit) noexcept;
 
-absl::Status MapChannelSendError(const asio::error_code& ec) noexcept;
+absl::Status MapChannelSendError(const asio::error_code& ec);
 
-absl::Status MapChannelReceiveError(const asio::error_code& ec) noexcept;
+absl::Status MapChannelReceiveError(const asio::error_code& ec);
 
 bool IsChannelClosedError(const asio::error_code& ec) noexcept;
 
@@ -181,8 +181,23 @@ class SessionMailbox {
             if (cancel.IsCancelled()) {
               co_return asio::error::operation_aborted;
             }
+            auto coro_cs = co_await asio::this_coro::cancellation_state;
+            if (coro_cs.cancelled() != asio::cancellation_type::none) {
+              co_return asio::error::operation_aborted;
+            }
             auto sig = std::make_shared<asio::cancellation_signal>();
             auto done = std::make_shared<std::atomic<bool>>(false);
+            if (coro_cs.slot().is_connected()) {
+              coro_cs.slot().assign(
+                  [op_strand, sig, done](asio::cancellation_type type) {
+                    if (done->load(std::memory_order_acquire)) return;
+                    asio::post(op_strand, [sig, done, type]() {
+                      if (!done->load(std::memory_order_acquire)) {
+                        sig->emit(type);
+                      }
+                    });
+                  });
+            }
             auto reg = cancel.OnCancelScoped([op_strand, sig, done]() {
               if (done->load(std::memory_order_acquire)) return;
               asio::post(op_strand, [sig, done]() {
@@ -196,6 +211,9 @@ class SessionMailbox {
                 asio::bind_cancellation_slot(
                     sig->slot(), asio::as_tuple(asio::use_awaitable)));
             done->store(true, std::memory_order_release);
+            if (coro_cs.slot().is_connected()) {
+              coro_cs.slot().clear();
+            }
             co_return send_ec;
           },
           asio::use_awaitable);
@@ -265,8 +283,24 @@ class SessionMailbox {
               co_return std::pair<asio::error_code, std::optional<T>>{
                   asio::error::operation_aborted, std::nullopt};
             }
+            auto coro_cs = co_await asio::this_coro::cancellation_state;
+            if (coro_cs.cancelled() != asio::cancellation_type::none) {
+              co_return std::pair<asio::error_code, std::optional<T>>{
+                  asio::error::operation_aborted, std::nullopt};
+            }
             auto sig = std::make_shared<asio::cancellation_signal>();
             auto done = std::make_shared<std::atomic<bool>>(false);
+            if (coro_cs.slot().is_connected()) {
+              coro_cs.slot().assign(
+                  [op_strand, sig, done](asio::cancellation_type type) {
+                    if (done->load(std::memory_order_acquire)) return;
+                    asio::post(op_strand, [sig, done, type]() {
+                      if (!done->load(std::memory_order_acquire)) {
+                        sig->emit(type);
+                      }
+                    });
+                  });
+            }
             auto reg = cancel.OnCancelScoped([op_strand, sig, done]() {
               if (done->load(std::memory_order_acquire)) return;
               asio::post(op_strand, [sig, done]() {
@@ -279,6 +313,9 @@ class SessionMailbox {
                 asio::bind_cancellation_slot(
                     sig->slot(), asio::as_tuple(asio::use_awaitable)));
             done->store(true, std::memory_order_release);
+            if (coro_cs.slot().is_connected()) {
+              coro_cs.slot().clear();
+            }
             if (inner_ec) {
               co_return std::pair<asio::error_code, std::optional<T>>{
                   inner_ec, std::nullopt};
@@ -292,8 +329,7 @@ class SessionMailbox {
     }
 
     if (ec) {
-      if (detail::IsChannelClosedError(ec) ||
-          closed_.load(std::memory_order_acquire)) {
+      if (detail::IsChannelClosedError(ec)) {
         // Return empty vector to signal clean EOF.
         co_return batch;
       }
@@ -640,10 +676,13 @@ auto GatherTuple(CancelToken parent_cancel, TaskFns&&... fns)
                  co_await std::get<Is>(*fn_tuple)(child_cancel->Token());
              std::get<Is>(*results).emplace(std::move(val));
            } catch (...) {
-             std::lock_guard<std::mutex> lock(error_box->mu);
-             if (!error_box->first_error) {
-               error_box->first_error = std::current_exception();
+             {
+               std::lock_guard<std::mutex> lock(error_box->mu);
+               if (!error_box->first_error) {
+                 error_box->first_error = std::current_exception();
+               }
              }
+             child_cancel->Cancel();
            }
            done_ch->try_send(asio::error_code{}, Is);
            co_return;

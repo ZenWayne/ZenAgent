@@ -1,11 +1,9 @@
 // agentflow/core/cancel.cc
 #include "agentflow/core/cancel.h"
 
-#include <algorithm>
 #include <chrono>
 #include <utility>
 
-#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
@@ -42,13 +40,20 @@ void CancelRegistration::Reset() noexcept {
   state_ref_.reset();
   if (!locked_void) return;
   auto state = std::static_pointer_cast<CancelToken::State>(locked_void);
-  std::lock_guard<std::mutex> lock(state->mu);
-  auto& cbs = state->on_cancel_cbs;
-  cbs.erase(std::remove_if(cbs.begin(), cbs.end(),
-                           [target_id](const CancelToken::CallbackEntry& e) {
-                             return e.id == target_id;
-                           }),
-            cbs.end());
+  // Destroy the removed callback outside state->mu to prevent reentrancy
+  // deadlocks if the callback's captures touch this CancelToken/CancelSource.
+  std::function<void()> removed_cb;
+  {
+    std::lock_guard<std::mutex> lock(state->mu);
+    auto& cbs = state->on_cancel_cbs;
+    for (auto it = cbs.begin(); it != cbs.end(); ++it) {
+      if (it->id == target_id) {
+        removed_cb = std::move(it->cb);
+        cbs.erase(it);
+        break;
+      }
+    }
+  }
 }
 
 CancelSource::CancelSource() : state_(std::make_shared<CancelToken::State>()) {}

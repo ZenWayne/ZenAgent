@@ -10,7 +10,6 @@
 #include <vector>
 
 #include <asio/awaitable.hpp>
-#include <asio/experimental/channel.hpp>
 
 namespace agentflow {
 
@@ -33,7 +32,6 @@ class CancelRegistration {
 
  private:
   friend class CancelToken;
-  struct StateRef;
   CancelRegistration(std::weak_ptr<void> state_ref, std::uint64_t id) noexcept;
 
   std::weak_ptr<void> state_ref_;
