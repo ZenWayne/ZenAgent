@@ -161,7 +161,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 101,
                                     "index_in_repo": 12,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -192,7 +192,7 @@ class PreMergeGateTest(unittest.TestCase):
         self.assertIn("scope=all", dispatch_cmds[0])
 
         push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
-        self.assertTrue(any(f"{HEAD_SHA}:refs/ci-verified/ci/{TREE_SHA}" in c for c in push_cmds))
+        self.assertTrue(any(f"{HEAD_SHA}:refs/ci-verified/quality/{TREE_SHA}" in c for c in push_cmds))
         self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
 
     def test_failed_run_blocks_merge_and_cleans_temp_refs(self) -> None:
@@ -225,7 +225,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 202,
                                     "index_in_repo": 20,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -275,7 +275,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 303,
                                     "index_in_repo": 30,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "running",
@@ -325,7 +325,7 @@ class PreMergeGateTest(unittest.TestCase):
                                 {
                                     "id": 404,
                                     "index_in_repo": 40,
-                                    "workflow_id": "ci.yml",
+                                    "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"ci · {HEAD_SHA} · all",
                                     "status": "success",

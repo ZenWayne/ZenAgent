@@ -5,7 +5,7 @@
 #   - Never compiles C++/Bazel on the host.
 #   - Delegates exact BATON_HEAD_SHA verification, change classification,
 #     clean/detached-worktree doc checks, Forgejo CI dispatch, and Tree-SHA
-#     `refs/ci-verified/ci/<tree_sha>` publishing to `deploy/ci/pre_merge_gate.py`.
+#     `refs/ci-verified/quality/<tree_sha>` publishing to `deploy/ci/pre_merge_gate.py`.
 set -euo pipefail
 
 export GIT_TERMINAL_PROMPT=0

@@ -1,0 +1,43 @@
+# Lightweight Forgejo job image for ZenAgent non-compiler CI jobs:
+#   * `contracts` (change classification, pre-merge tree verification, static contracts, Python unittest)
+#   * `quality`   (aggregate required gate job matching Baton ci.required_jobs)
+#   * `report`    (master CI status reporter)
+#
+# Follows Baton pipeline-standard §6.2 (tini, tzdata, ca-certificates) and §6.3
+# (Per-Job Container Images: never pull a 1 GiB+ Bazel/JDK image for lightweight jobs).
+#
+# Build (host, from the repository root):
+#   podman build --network host -t localhost/zen-ci:lite-v1 \
+#     -f deploy/ci/Containerfile.lite .
+FROM docker.io/library/ubuntu:24.04
+
+# Forgejo Actions execute Node actions (e.g. actions/upload-artifact@v3) inside
+# the job container, so Node is required even in lightweight images.
+ARG NODE_VERSION=24.22.3
+ARG NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git jq python3 tini tzdata xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --fail --location --retry 3 --connect-timeout 20 --max-time 300 \
+        "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+        -o /tmp/node.tar.xz \
+    && printf '%s  %s\n' "$NODE_SHA256" /tmp/node.tar.xz | sha256sum --check --strict - \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/node.tar.xz \
+    && test "$(node --version)" = "v${NODE_VERSION}"
+
+LABEL org.zen.ci.image="zen-ci-lite" \
+      org.zen.ci.role="lite" \
+      org.zen.ci.node.version="${NODE_VERSION}"
+
+ENV CI_CONTAINER=1 \
+    CI_IMAGE=zen-ci:lite-v1 \
+    CI_IMAGE_ROLE=lite
+
+WORKDIR /workspace
+CMD ["bash"]

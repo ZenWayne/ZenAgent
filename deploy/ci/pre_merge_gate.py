@@ -45,7 +45,7 @@ DEFAULT_POLL_INTERVAL_SEC = 10.0
 DEFAULT_TIMEOUT_SEC = 1680.0
 DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC = 30.0
 DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
-DEFAULT_SUITE = "ci"
+DEFAULT_SUITE = "quality"
 
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
     {"waiting", "running", "queued", "in_progress", "pending", "blocked"}
@@ -432,7 +432,7 @@ def find_matching_run(
     suite: str = DEFAULT_SUITE,
     min_id: int = 0,
 ) -> ForgejoRun | None:
-    """Locate the newest `workflow_dispatch` `ci.yml` run for `head_sha` with `scope=all`."""
+    """Locate the newest `workflow_dispatch` `quality.yml` run for `head_sha` with `scope=all`."""
     expected_wf = f"{suite}.yml"
     matches: list[dict[str, Any]] = []
     for run in runs:
@@ -742,7 +742,7 @@ def execute_gate(
 
     tracked: ForgejoRun | None = None
     try:
-        # 5. Reuse existing or dispatch ci.yml
+        # 5. Reuse existing or dispatch quality.yml
         recent_runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=50)
         max_seen_id = max((int(r.get("id") or 0) for r in recent_runs), default=0)
 

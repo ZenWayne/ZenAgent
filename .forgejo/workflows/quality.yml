@@ -1,15 +1,16 @@
-name: CI
-run-name: ci · ${{ inputs.source_ref || github.sha }} · ${{ inputs.scope || 'all' }}
+name: Quality
+run-name: quality · ${{ inputs.source_ref || github.sha }} · ${{ inputs.scope || 'all' }}
 on:
   push:
     # master is the upstream default branch; main is kept for a future rename.
-    # Only the default branch is gated by push — feature refs use workflow_dispatch
-    # with an explicit source_ref, so a mirror branch never burns the full suite.
+    # Never add workflow-level paths/paths-ignore (Baton Pipeline Standard §1.3).
+    branches: [master, main]
+  pull_request:
     branches: [master, main]
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Prepared ordinary-CI runner label; must expose the local zen-ci image'
+        description: 'Prepared ordinary-CI runner label; must expose the local zen-ci images'
         type: string
         default: linux-small
       source_ref:
@@ -30,19 +31,23 @@ on:
         type: choice
         default: conservative
         options: [conservative, scoped]
+      with_diff_coverage:
+        description: 'Collect Bazel LCOV diff coverage against comparison_base (warn mode by default)'
+        type: boolean
+        default: false
 concurrency:
-  # Isolate master/main pushes from workflow_dispatch runs.
-  # Keep cancel-in-progress: false so consecutive master pushes serialize without
-  # cancelling earlier commits (Baton treats cancelled runs as red, and
-  # change_classifier.py diffs against github.event.before).
-  group: zenagent-ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || 'push' }}
-  cancel-in-progress: false
+  # Master/main pushes MUST keep cancel-in-progress: false so consecutive pushes
+  # serialize without cancelling earlier commits (Baton treats cancelled runs as
+  # red and trips the master circuit breaker — Baton Pipeline Standard §5.1).
+  # Pull requests may cancel superseded runs to save Runner capacity.
+  group: zenagent-quality-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number || github.ref) || 'push-master') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   classify:
     name: CI contracts & classification
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
-      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+      image: localhost/zen-ci:lite-v1
     timeout-minutes: 10
     outputs:
       premerge_verified: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
@@ -54,12 +59,11 @@ jobs:
     env:
       CI: 'true'
       GIT_TERMINAL_PROMPT: '0'
-      CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.before || '' }}
+      CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.pull_request.base.sha || github.event.before || '' }}
     steps:
       # Plain git clone instead of actions/checkout: this repository carries
-      # gitlinks (edge-agent-workspace, rig) without .gitmodules entries, and the
-      # action's unconditional `git submodule foreach` fails on them. CI needs no
-      # submodule at all.
+      # gitlinks (edge-agent-workspace, rig) that cause actions/checkout's
+      # submodule handling to fail. CI needs no submodule at all.
       - name: Clone source at the requested revision
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,7 +105,7 @@ jobs:
           set -euo pipefail
           mkdir -p /workspace/results
           python3 source/deploy/ci/check_premerge_verified.py \
-            --suite ci \
+            --suite quality \
             --source source \
             --event-name "${{ github.event_name }}" \
             --ref "${{ github.ref }}" \
@@ -137,7 +141,7 @@ jobs:
             --base-sha "$CI_COMPARISON_BASE" \
             --log-path /workspace/results/ci.log
 
-      - name: Static CI contract and Python unit tests, no compiler
+      - name: Static CI contract and Python unit tests (lite container, no compiler)
         if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true'
         run: |
           set -euo pipefail
@@ -145,7 +149,7 @@ jobs:
           cd source
           export CI_WORKSPACE="$PWD" CI_SCRATCH=/workspace/.ci
           {
-            bash deploy/ci/contract-check.sh
+            bash deploy/ci/contract-check.sh --lite
             python3 -m unittest discover -s deploy/ci/tests -p 'test_*.py' -v
           } 2>&1 | tee /workspace/results/ci.log
 
@@ -203,6 +207,10 @@ jobs:
       CI: 'true'
       GIT_TERMINAL_PROMPT: '0'
       SCOPE: ${{ inputs.scope || 'all' }}
+      CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.pull_request.base.sha || github.event.before || '' }}
+      CI_DIFF_COVERAGE_MODE: ${{ vars.CI_DIFF_COVERAGE_MODE || 'warn' }}
+      CI_DIFF_COVERAGE_THRESHOLD: ${{ vars.CI_DIFF_COVERAGE_THRESHOLD || '70.0' }}
+      CI_WITH_DIFF_COVERAGE: ${{ (inputs.with_diff_coverage == true || vars.CI_ENABLE_DIFF_COVERAGE == 'true') && 'true' || 'false' }}
       # Compilation happens only here: inside the throwaway job container. The
       # disk and memory floors live in deploy/ci/bazel-ci-config.json so there
       # is one place to change them; nothing here overrides them.
@@ -224,6 +232,7 @@ jobs:
               fetch --quiet --no-tags origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
+
       - name: Locked Bazel build and unit tests
         run: |
           set -euo pipefail
@@ -233,6 +242,42 @@ jobs:
           export CI_RESULTS=/workspace/results
           mkdir -p "$CI_RESULTS"
           bash deploy/ci/checks.sh "$SCOPE" 2>&1 | tee "$CI_RESULTS/ci.log"
+
+      - name: Optional Diff coverage report (pipeline-standard §4.1)
+        if: env.CI_WITH_DIFF_COVERAGE == 'true' && env.CI_DIFF_COVERAGE_MODE != 'off' && (env.SCOPE == 'all' || env.SCOPE == 'test') && env.CI_COMPARISON_BASE != '' && env.CI_COMPARISON_BASE != '0000000000000000000000000000000000000000'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::${AUTH_B64}"
+          timeout 60 git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
+            fetch --quiet --no-tags --depth=1 -- origin "$CI_COMPARISON_BASE" || true
+          cd source
+          export CI_WORKSPACE="$PWD"
+          export CI_SCRATCH=/workspace/.ci
+          export CI_RESULTS=/workspace/results
+          bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
+          bazel --batch --nosystem_rc --nohome_rc \
+            --output_user_root="$CI_SCRATCH/bazel-root" \
+            --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
+            coverage //tests/unit/... \
+            --combined_report=lcov \
+            --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
+            --nocache_test_results 2>&1 | tee -a "$CI_RESULTS/ci.log"
+          lcov_file="bazel-out/_coverage/_coverage_report.dat"
+          if [[ -f "$lcov_file" ]]; then
+            cp "$lcov_file" "$CI_RESULTS/coverage.lcov"
+            python3 deploy/ci/coverage_diff.py \
+              --repo-root "$PWD" \
+              --base-ref "$CI_COMPARISON_BASE" \
+              --lcov "$CI_RESULTS/coverage.lcov" \
+              --mode "$CI_DIFF_COVERAGE_MODE" \
+              --threshold "$CI_DIFF_COVERAGE_THRESHOLD" \
+              --summary-json "$CI_RESULTS/diff-coverage.json" \
+              --summary-md "$CI_RESULTS/diff-coverage.md" 2>&1 | tee -a "$CI_RESULTS/ci.log"
+          fi
+
       - name: Retain check log
         if: always()
         uses: actions/upload-artifact@v3
@@ -260,6 +305,8 @@ jobs:
             /workspace/results/test-report.json
             /workspace/results/phase-metrics.jsonl
             /workspace/results/testlogs/
+            /workspace/results/diff-coverage.json
+            /workspace/results/diff-coverage.md
           retention-days: 7
           if-no-files-found: warn
 
@@ -269,7 +316,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
-      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+      image: localhost/zen-ci:lite-v1
     timeout-minutes: 5
     env:
       CI: 'true'
@@ -304,7 +351,7 @@ jobs:
     if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
-      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+      image: localhost/zen-ci:lite-v1
     timeout-minutes: 5
     continue-on-error: true
     env:
@@ -361,7 +408,7 @@ jobs:
             log_args=(--log-path /workspace/downloaded-log/ci.log)
           fi
           python3 source/deploy/ci/report_ci_issue.py \
-            --workflow ci \
+            --workflow quality \
             --status "$overall" \
             --sha "${{ github.sha }}" \
             --source-dir source \

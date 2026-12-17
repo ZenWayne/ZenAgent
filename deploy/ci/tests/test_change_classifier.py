@@ -41,7 +41,8 @@ class ChangeClassifierTest(unittest.TestCase):
 
     def test_build_input_ci_file_triggers_full(self) -> None:
         for path in (
-            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/quality.yml",
+            "deploy/ci/Containerfile.lite",
             "deploy/ci/checks.sh",
             "deploy/ci/bazel-ci-config.json",
             "deploy/ci/Containerfile",

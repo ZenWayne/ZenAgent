@@ -70,7 +70,11 @@ fi
 
 [[ ${CI_CONTAINER:-0} == 1 ]] || die 'CI_CONTAINER=1 is not set; run inside the Forgejo job container'
 [[ -f /run/.containerenv || -f /.dockerenv ]] || die 'no container marker; host execution is forbidden'
-[[ -n ${CI_IMAGE:-} && -n ${CI_BAZEL_VERSION:-} ]] || die 'CI_IMAGE / CI_BAZEL_VERSION image markers are missing'
+if [[ ${CI_ALLOW_LITE_CONTAINER:-0} == 1 && ${CI_IMAGE_ROLE:-} == lite ]]; then
+  [[ -n ${CI_IMAGE:-} ]] || die 'CI_IMAGE image marker is missing'
+else
+  [[ -n ${CI_IMAGE:-} && -n ${CI_BAZEL_VERSION:-} ]] || die 'CI_IMAGE / CI_BAZEL_VERSION image markers are missing'
+fi
 
 # The workspace must be a private copy inside the container filesystem.
 workspace=$(realpath -- "${CI_WORKSPACE:-}")

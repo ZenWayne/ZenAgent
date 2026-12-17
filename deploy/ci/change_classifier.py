@@ -27,8 +27,9 @@ _SHA40_RE = re.compile(r"^[a-f0-9]{40}$")
 # these must trigger both `ci_contract` and `cpp`.
 BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
     {
-        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/quality.yml",
         "deploy/ci/Containerfile",
+        "deploy/ci/Containerfile.lite",
         "deploy/ci/bazel-ci-config.json",
         "deploy/ci/cache_governance.py",
         "deploy/ci/change_classifier.py",
@@ -237,7 +238,7 @@ def classify_changes(
     """Classify a list of changed paths into CI gate decision and domains."""
     normalized_event = (event_name or "").strip().lower()
     dispatch_allowed = normalized_event == "workflow_dispatch" and allow_dispatch_classification
-    if normalized_event != "push" and not dispatch_allowed:
+    if normalized_event not in ("push", "pull_request") and not dispatch_allowed:
         return ClassificationResult(
             skip_all=False,
             domains=ALL_DOMAINS,
@@ -414,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
 
     changed: list[str] | None = None
     if not forced and (
-        event_name.lower() == "push"
+        event_name.lower() in ("push", "pull_request")
         or (event_name.lower() == "workflow_dispatch" and allow_dispatch)
     ):
         changed = detect_changed_files(source_root, args.base_sha)

@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Static contracts for the ZenAgent CI entry points. Runs no compiler.
 #
-# Used by the `classify` job of .forgejo/workflows/ci.yml and at the start of
+# Used by the `classify` job of .forgejo/workflows/quality.yml and at the start of
 # deploy/ci/checks.sh, so a broken CI contract fails before the expensive build.
 set -euo pipefail
-control=$(cd "$(dirname "$0")" && pwd)
+control=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$control/../.." && pwd)
+
+lite_mode=0
+if [[ ${1:-} == --lite ]]; then
+  lite_mode=1
+  export CI_ALLOW_LITE_CONTAINER=1
+fi
 
 source "$control/container-guard.sh"
 
@@ -13,13 +19,19 @@ die() { echo "ci contract: $*" >&2; exit 1; }
 
 [[ -f $root/.bazelversion ]] || die '.bazelversion is missing'
 pinned=$(tr -d '[:space:]' <"$root/.bazelversion")
-[[ $pinned == "$CI_BAZEL_VERSION" ]] || die ".bazelversion ($pinned) differs from the job image ($CI_BAZEL_VERSION)"
-
 image_bazel=$(sed -n 's/^ARG BAZEL_VERSION=\(.*\)$/\1/p' "$control/Containerfile")
-[[ $image_bazel == "$CI_BAZEL_VERSION" ]] || die "deploy/ci/Containerfile ARG BAZEL_VERSION ($image_bazel) differs from the job image ($CI_BAZEL_VERSION)"
+[[ $image_bazel == "$pinned" ]] || die "deploy/ci/Containerfile ARG BAZEL_VERSION ($image_bazel) differs from .bazelversion ($pinned)"
 
-actual=$(bazel --version 2>/dev/null || true)
-[[ $actual == "bazel $CI_BAZEL_VERSION" ]] || die "bazel inside the image is '$actual', expected 'bazel $CI_BAZEL_VERSION'"
+if (( lite_mode == 0 )); then
+  [[ $pinned == "$CI_BAZEL_VERSION" ]] || die ".bazelversion ($pinned) differs from the job image ($CI_BAZEL_VERSION)"
+  actual=$(bazel --version 2>/dev/null || true)
+  [[ $actual == "bazel $CI_BAZEL_VERSION" ]] || die "bazel inside the image is '$actual', expected 'bazel $CI_BAZEL_VERSION'"
+  command -v lcov >/dev/null 2>&1 || die 'lcov is missing from the Bazel CI image (pipeline-standard §4)'
+fi
+
+# Container hardening checks (pipeline-standard §6.2)
+command -v tini >/dev/null 2>&1 || die 'tini is missing from the CI image (pipeline-standard §6.2)'
+[[ -d /etc/ssl/certs ]] || die 'CA certificates directory /etc/ssl/certs is missing (pipeline-standard §6.2)'
 
 python3 - "$control/bazel-ci-config.json" <<'PY'
 import json, sys
@@ -136,6 +148,8 @@ check_mount_guard
 
 [[ $(sed -n 's/^ARG BAZEL_SHA256=\(.*\)$/\1/p' "$control/Containerfile") =~ ^[0-9a-f]{64}$ ]] \
   || die 'deploy/ci/Containerfile must pin a full BAZEL_SHA256'
+[[ $(sed -n 's/^ARG NODE_SHA256=\(.*\)$/\1/p' "$control/Containerfile.lite") =~ ^[0-9a-f]{64}$ ]] \
+  || die 'deploy/ci/Containerfile.lite must pin a full NODE_SHA256'
 
 for workflow in "$root"/.forgejo/workflows/*.yml; do
   [[ -f $workflow ]] || continue
@@ -146,11 +160,12 @@ for workflow in "$root"/.forgejo/workflows/*.yml; do
   fi
 done
 
-ci_wf="$root/.forgejo/workflows/ci.yml"
-[[ -f $ci_wf ]] || die '.forgejo/workflows/ci.yml is missing'
-grep -qE '^\s*cancel-in-progress:\s*false\b' "$ci_wf" \
-  || die '.forgejo/workflows/ci.yml must set cancel-in-progress: false for master push serialization'
-grep -qE '^\s*name:\s*quality\s*$' "$ci_wf" \
-  || die '.forgejo/workflows/ci.yml must expose a job named exactly "quality" for Baton required_jobs'
+quality_wf="$root/.forgejo/workflows/quality.yml"
+[[ -f $quality_wf ]] || die '.forgejo/workflows/quality.yml is missing (Baton Pipeline Standard §7.1)'
+if grep -qE '^\s*cancel-in-progress:\s*true\s*$' "$quality_wf"; then
+  die '.forgejo/workflows/quality.yml must not set unconditional cancel-in-progress: true (Baton Pipeline Standard §5.1)'
+fi
+grep -qE '^\s*name:\s*quality\s*$' "$quality_wf" \
+  || die '.forgejo/workflows/quality.yml must expose a job named exactly "quality" for Baton required_jobs'
 
-echo "ci contract: ok (image $CI_IMAGE, bazel $CI_BAZEL_VERSION, workspace $CI_WORKSPACE)"
+echo "ci contract: ok (image $CI_IMAGE, mode $( (( lite_mode )) && echo lite || echo full ), workspace $CI_WORKSPACE)"

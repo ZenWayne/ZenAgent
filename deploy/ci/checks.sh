@@ -10,7 +10,7 @@
 #   test   bazel test  //tests/unit/...
 #   all    both, in that order
 #
-# Environment (set by .forgejo/workflows/ci.yml):
+# Environment (set by .forgejo/workflows/quality.yml):
 #   CI_WORKSPACE            private source copy inside the container (required)
 #   CI_SCRATCH              private scratch dir for bazel output and reports
 #   CI_MIN_DISK_GIB         minimum free disk before starting; default is
