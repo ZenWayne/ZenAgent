@@ -207,8 +207,12 @@ class OpenAiConversation : public IConversation {
       if (auto status = AdaptToolHistory(origin, wire_storage); !status.ok()) {
         co_return status;
       }
+      const bool effective_strict_tools =
+          opts_.strict_tools &&
+          (!has_override || effective_model == opts_.model ||
+           effective_model.rfind("deepseek", 0) == 0);
       req.body = BuildRequestBody(origin.model, conv_opts_, wire_storage,
-                                  /*stream=*/true, opts_.strict_tools,
+                                  /*stream=*/true, effective_strict_tools,
                                   send_opts.allow_tools);
 
       StreamAccumulator acc(opts_.provider, origin.family);
