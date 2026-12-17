@@ -14,10 +14,19 @@ from deploy.ci import change_classifier as cc
 class ChangeClassifierTest(unittest.TestCase):
     def test_pure_non_business_short_circuits(self) -> None:
         res = cc.classify_changes(
-            ["docs/ci/README.md", "design/spec.md", "AGENTS.md", ".github/workflows/sync-master-to-forgejo.yml", "NOTES.md"],
+            [
+                "docs/ci/README.md",
+                "design/spec.md",
+                "AGENTS.md",
+                ".github/workflows/sync-master-to-forgejo.yml",
+                ".baton/workflow.yaml",
+                "scripts/wf",
+                "NOTES.md",
+            ],
             event_name="push",
         )
         self.assertTrue(res.skip_all)
+        self.assertTrue(res.to_dict()["skip_quality"])
         self.assertFalse(res.run_verify)
         self.assertEqual(res.domains, ())
         self.assertEqual(res.domains_env_value, "none")
@@ -37,6 +46,10 @@ class ChangeClassifierTest(unittest.TestCase):
             "deploy/ci/bazel-ci-config.json",
             "deploy/ci/Containerfile",
             "deploy/ci/verify-results.py",
+            "deploy/ci/change_classifier.py",
+            "deploy/ci/check_premerge_verified.py",
+            "deploy/ci/cache_governance.py",
+            "deploy/ci/doc_checks.py",
         ):
             res = cc.classify_changes([path], event_name="push")
             self.assertFalse(res.skip_all, path)
@@ -46,7 +59,11 @@ class ChangeClassifierTest(unittest.TestCase):
 
     def test_ci_helper_script_runs_quality_only(self) -> None:
         res = cc.classify_changes(
-            ["deploy/ci/report_ci_issue.py", "deploy/ci/tests/test_report_ci_issue.py"],
+            [
+                "deploy/ci/report_ci_issue.py",
+                "deploy/ci/tests/test_report_ci_issue.py",
+                "scripts/ops/pre-merge-gate.sh",
+            ],
             event_name="push",
         )
         self.assertFalse(res.skip_all)
@@ -92,10 +109,12 @@ class ChangeClassifierTest(unittest.TestCase):
         self.assertTrue(missing.run_verify)
         self.assertTrue(missing.fallback)
 
-    def test_empty_diff_short_circuits(self) -> None:
+    def test_empty_diff_fails_closed_to_full_ci(self) -> None:
         res = cc.classify_changes([], event_name="push")
-        self.assertTrue(res.skip_all)
-        self.assertFalse(res.run_verify)
+        self.assertFalse(res.skip_all)
+        self.assertTrue(res.run_verify)
+        self.assertTrue(res.fallback)
+        self.assertEqual(res.domains, cc.ALL_DOMAINS)
 
     def test_cli_with_real_git_repo_writes_outputs_and_skip_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,6 +154,7 @@ class ChangeClassifierTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             out_text = gh_out.read_text(encoding="utf-8")
             self.assertIn("skip_all=true\n", out_text)
+            self.assertIn("skip_quality=true\n", out_text)
             self.assertIn("run_verify=false\n", out_text)
             self.assertIn("domains=none\n", out_text)
             log_text = skip_log.read_text(encoding="utf-8")

@@ -2,6 +2,11 @@
   "schema_version": 1,
   "min_disk_gib": 6,
   "min_memory_mib": 2048,
+  "disk_warn_percent": 80,
+  "disk_hard_limit_percent": 85,
+  "disk_cache_max_mib": 15360,
+  "download_connect_timeout_ms": 30000,
+  "download_read_timeout_ms": 120000,
   "startup_options": [
     "--batch",
     "--nosystem_rc",

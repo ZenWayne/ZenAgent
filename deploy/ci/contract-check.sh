@@ -40,7 +40,18 @@ if not isinstance(min_disk, int) or min_disk < 6:
 min_mem = config.get('min_memory_mib')
 if not isinstance(min_mem, int) or min_mem < 1536:
     raise SystemExit('ci contract: bazel-ci-config min_memory_mib must be an integer >= 1536')
-print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}')
+warn_pct = config.get('disk_warn_percent')
+hard_pct = config.get('disk_hard_limit_percent')
+if not isinstance(warn_pct, int) or not isinstance(hard_pct, int) or not (50 <= warn_pct < hard_pct <= 90):
+    raise SystemExit('ci contract: bazel-ci-config disk_warn_percent/disk_hard_limit_percent must satisfy 50 <= warn < hard <= 90')
+cache_max = config.get('disk_cache_max_mib')
+if not isinstance(cache_max, int) or cache_max < 1024:
+    raise SystemExit('ci contract: bazel-ci-config disk_cache_max_mib must be an integer >= 1024')
+dl_conn = config.get('download_connect_timeout_ms')
+dl_read = config.get('download_read_timeout_ms')
+if not isinstance(dl_conn, int) or dl_conn < 1000 or not isinstance(dl_read, int) or dl_read < 5000:
+    raise SystemExit('ci contract: bazel-ci-config download timeout fields are invalid')
+print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}, disk_watermark {warn_pct}%/{hard_pct}%, cache_max {cache_max}MiB')
 PY
 
 # The workflow used to pin its own CI_MIN_DISK_GIB, which silently overrode the
@@ -49,7 +60,8 @@ if grep -qE 'CI_MIN_DISK_GIB|CI_MIN_MEMORY_MIB' "$root"/.forgejo/workflows/*.yml
   die 'the workflow must not set CI_MIN_DISK_GIB/CI_MIN_MEMORY_MIB; use bazel-ci-config.json'
 fi
 
-for script in "$control"/*.sh; do
+for script in "$control"/*.sh "$root"/scripts/ops/pre-merge-gate.sh; do
+  [[ -f $script ]] || continue
   bash -n "$script" || die "syntax error in ${script#"$root"/}"
 done
 
@@ -129,6 +141,16 @@ for workflow in "$root"/.forgejo/workflows/*.yml; do
   [[ -f $workflow ]] || continue
   grep -q 'runs-on:' "$workflow" || die "${workflow#"$root"/} has no runs-on"
   grep -q 'container:' "$workflow" || die "${workflow#"$root"/} must run in a container, never on the runner host"
+  if grep -qE '^\s*paths-ignore:' "$workflow"; then
+    die "${workflow#"$root"/} must not use workflow-level paths-ignore (Baton Pipeline Standard §1.3)"
+  fi
 done
+
+ci_wf="$root/.forgejo/workflows/ci.yml"
+[[ -f $ci_wf ]] || die '.forgejo/workflows/ci.yml is missing'
+grep -qE '^\s*cancel-in-progress:\s*false\b' "$ci_wf" \
+  || die '.forgejo/workflows/ci.yml must set cancel-in-progress: false for master push serialization'
+grep -qE '^\s*name:\s*quality\s*$' "$ci_wf" \
+  || die '.forgejo/workflows/ci.yml must expose a job named exactly "quality" for Baton required_jobs'
 
 echo "ci contract: ok (image $CI_IMAGE, bazel $CI_BAZEL_VERSION, workspace $CI_WORKSPACE)"

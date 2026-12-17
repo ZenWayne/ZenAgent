@@ -38,7 +38,7 @@ concurrency:
   group: zenagent-ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || 'push' }}
   cancel-in-progress: false
 jobs:
-  quality:
+  classify:
     name: CI contracts & classification
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
@@ -47,11 +47,13 @@ jobs:
     outputs:
       premerge_verified: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
       skip_all: ${{ steps.classify.outputs.skip_all || 'false' }}
+      skip_quality: ${{ steps.classify.outputs.skip_quality || 'false' }}
       run_verify: ${{ steps.classify.outputs.run_verify || 'true' }}
       domains: ${{ steps.classify.outputs.domains || 'all' }}
       reason: ${{ steps.premerge.outputs.premerge_verified == 'true' && steps.premerge.outputs.reason || steps.classify.outputs.reason || '' }}
     env:
       CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
       CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.before || '' }}
     steps:
       # Plain git clone instead of actions/checkout: this repository carries
@@ -125,6 +127,16 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --skip-log /workspace/results/ci.log
 
+      - name: Run lightweight doc & whitespace checks on short-circuit
+        if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p /workspace/results
+          python3 source/deploy/ci/doc_checks.py \
+            --source source \
+            --base-sha "$CI_COMPARISON_BASE" \
+            --log-path /workspace/results/ci.log
+
       - name: Static CI contract and Python unit tests, no compiler
         if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true'
         run: |
@@ -181,14 +193,15 @@ jobs:
 
   verify:
     name: Build and test
-    needs: quality
-    if: needs.quality.outputs.premerge_verified != 'true' && needs.quality.outputs.skip_all != 'true' && needs.quality.outputs.run_verify == 'true'
+    needs: classify
+    if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_all != 'true' && needs.classify.outputs.run_verify == 'true'
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
       image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
     timeout-minutes: 45
     env:
       CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
       SCOPE: ${{ inputs.scope || 'all' }}
       # Compilation happens only here: inside the throwaway job container. The
       # disk and memory floors live in deploy/ci/bazel-ci-config.json so there
@@ -250,9 +263,44 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  quality:
+    name: quality
+    needs: [classify, verify]
+    if: always()
+    runs-on: ${{ inputs.runner || 'linux-small' }}
+    container:
+      image: localhost/zen-ci:ubuntu24.04-bazel8.4.2
+    timeout-minutes: 5
+    env:
+      CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
+      CLASSIFY_RESULT: ${{ needs.classify.result }}
+      VERIFY_RESULT: ${{ needs.verify.result }}
+      PREMERGE_VERIFIED: ${{ needs.classify.outputs.premerge_verified || 'false' }}
+      SKIP_ALL: ${{ needs.classify.outputs.skip_all || 'false' }}
+      RUN_VERIFY: ${{ needs.classify.outputs.run_verify || 'true' }}
+      REASON: ${{ needs.classify.outputs.reason || '' }}
+    steps:
+      - name: Aggregate required quality gate
+        run: |
+          set -euo pipefail
+          echo "quality gate: classify=$CLASSIFY_RESULT verify=$VERIFY_RESULT premerge_verified=$PREMERGE_VERIFIED skip_all=$SKIP_ALL run_verify=$RUN_VERIFY reason=$REASON"
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "quality gate failed: classify job result is $CLASSIFY_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$VERIFY_RESULT" != "success" && "$VERIFY_RESULT" != "skipped" ]]; then
+            echo "quality gate failed: verify job result is $VERIFY_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$PREMERGE_VERIFIED" != "true" && "$SKIP_ALL" != "true" && "$RUN_VERIFY" == "true" && "$VERIFY_RESULT" != "success" ]]; then
+            echo "quality gate failed: verify was required (run_verify=true) but result is $VERIFY_RESULT" >&2
+            exit 1
+          fi
+
   report:
     name: Report master CI status
-    needs: [quality, verify]
+    needs: [classify, verify, quality]
     if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
@@ -261,6 +309,7 @@ jobs:
     continue-on-error: true
     env:
       CI: 'true'
+      GIT_TERMINAL_PROMPT: '0'
     steps:
       - name: Clone source for reporter and commit metadata
         env:
@@ -279,7 +328,7 @@ jobs:
               fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
       - name: Download check log on failure
-        if: needs.quality.result == 'failure' || needs.verify.result == 'failure'
+        if: needs.classify.result == 'failure' || needs.verify.result == 'failure' || needs.quality.result == 'failure'
         continue-on-error: true
         uses: actions/download-artifact@v3
         with:
@@ -288,14 +337,15 @@ jobs:
       - name: Report master CI status to GitHub Issue
         env:
           GH_ISSUE_TOKEN: ${{ secrets.GH_ISSUE_TOKEN }}
-          QUALITY_RESULT: ${{ needs.quality.result }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
-          PREMERGE_VERIFIED: ${{ needs.quality.outputs.premerge_verified || 'false' }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          PREMERGE_VERIFIED: ${{ needs.classify.outputs.premerge_verified || 'false' }}
         run: |
           set -euo pipefail
-          if [[ "$QUALITY_RESULT" == "failure" || "$VERIFY_RESULT" == "failure" ]]; then
+          if [[ "$CLASSIFY_RESULT" == "failure" || "$VERIFY_RESULT" == "failure" || "$QUALITY_RESULT" == "failure" ]]; then
             overall="failure"
-          elif [[ "$QUALITY_RESULT" == "cancelled" || "$VERIFY_RESULT" == "cancelled" ]]; then
+          elif [[ "$CLASSIFY_RESULT" == "cancelled" || "$VERIFY_RESULT" == "cancelled" || "$QUALITY_RESULT" == "cancelled" ]]; then
             overall="cancelled"
           elif [[ "$VERIFY_RESULT" == "success" || "$PREMERGE_VERIFIED" == "true" ]]; then
             overall="success"

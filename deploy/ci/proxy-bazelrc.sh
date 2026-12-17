@@ -8,15 +8,31 @@
 # the repository.
 #
 # Usage: proxy-bazelrc.sh <output-file>
-# Writes an empty (but valid) file when no proxy is configured.
+# Writes JVM download timeouts (always) and proxy settings (when configured).
 set -euo pipefail
 
 [[ $# == 1 ]] || { echo 'usage: proxy-bazelrc.sh <output-file>' >&2; exit 1; }
 output=$1
 : >"$output"
 
+connect_timeout_ms=${CI_DOWNLOAD_CONNECT_TIMEOUT_MS:-30000}
+read_timeout_ms=${CI_DOWNLOAD_READ_TIMEOUT_MS:-120000}
+[[ $connect_timeout_ms =~ ^[0-9]+$ && $connect_timeout_ms -ge 1000 ]] || {
+  echo "ci proxy: invalid CI_DOWNLOAD_CONNECT_TIMEOUT_MS: $connect_timeout_ms" >&2
+  exit 1
+}
+[[ $read_timeout_ms =~ ^[0-9]+$ && $read_timeout_ms -ge 5000 ]] || {
+  echo "ci proxy: invalid CI_DOWNLOAD_READ_TIMEOUT_MS: $read_timeout_ms" >&2
+  exit 1
+}
+
+{
+  printf 'startup --host_jvm_args=-Dsun.net.client.defaultConnectTimeout=%s\n' "$connect_timeout_ms"
+  printf 'startup --host_jvm_args=-Dsun.net.client.defaultReadTimeout=%s\n' "$read_timeout_ms"
+} >>"$output"
+
 proxy=${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}
-[[ -n $proxy ]] || { echo 'ci proxy: no proxy configured; Bazel downloads go direct'; exit 0; }
+[[ -n $proxy ]] || { echo "ci proxy: no proxy configured (timeouts=${connect_timeout_ms}/${read_timeout_ms}ms); Bazel downloads go direct"; exit 0; }
 
 [[ $proxy =~ ^[a-z]+://([^/:]+):([0-9]+)/?$ ]] || {
   echo "ci proxy: unsupported proxy form (expected scheme://host:port): $proxy" >&2
@@ -33,4 +49,4 @@ port=${BASH_REMATCH[2]}
   printf 'startup --host_jvm_args=-Dhttp.nonProxyHosts=localhost|127.0.0.1|[::1]\n'
 } >>"$output"
 
-echo "ci proxy: Bazel JVM uses $host:$port"
+echo "ci proxy: Bazel JVM uses $host:$port (timeouts=${connect_timeout_ms}/${read_timeout_ms}ms)"
