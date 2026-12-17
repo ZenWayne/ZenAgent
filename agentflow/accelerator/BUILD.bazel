@@ -1,0 +1,53 @@
+# agentflow/accelerator/BUILD.bazel
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "event_triage",
+    srcs = ["event_triage.cc"],
+    hdrs = ["event_triage.h"],
+    deps = [
+        "//agentflow/core",
+        "//agentflow/inference:chat_backend",
+        "//agentflow/inference:decision_backend",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "pre_turn_accelerator",
+    srcs = ["pre_turn_accelerator.cc"],
+    hdrs = ["pre_turn_accelerator.h"],
+    deps = [
+        "//agentflow/core",
+        "//agentflow/inference:chat_backend",
+        "//agentflow/inference:decision_backend",
+        "//agentflow/inference:model_catalog",
+        "//agentflow/inference:model_name",
+        "//agentflow/runtime:session_mailbox",
+        "//agentflow/skills",
+        "//agentflow/tools",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "accelerator",
+    hdrs = [
+        "event_triage.h",
+        "pre_turn_accelerator.h",
+    ],
+    deps = [
+        ":event_triage",
+        ":pre_turn_accelerator",
+    ],
+)
