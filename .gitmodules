@@ -16,3 +16,6 @@
 	path = edge-agent-workspace
 	url = https://example.invalid/edge-agent-workspace.git
 	update = none
+[submodule ".baton/upstream"]
+	path = .baton/upstream
+	url = https://github.com/ZenWayne/baton.git

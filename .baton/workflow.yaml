@@ -1,0 +1,25 @@
+# Managed project workflow profile for Baton (`baton wf`, `baton init`, `baton workflow sync`).
+schema_version: 1
+project:
+    name: zen
+    default_branch: master
+    tech_stack:
+        - cpp-bazel
+remotes:
+    primary: origin
+    ci_mirror: forgejo
+paths:
+    worktree_dir: .worktree
+    plan_dir: docs/superpowers/specs
+    review_reports_dir: test-results/reviews
+    ci_docs: docs/ci/README.md
+commands:
+    execution_policy: forgejo-ci-only
+    execution_note: 禁止宿主机编译 C++/Bazel，唯一验证入口为 Forgejo CI（deploy/ci/checks.sh）与容器复现脚本（bash deploy/ci/reproduce.sh all）
+    lint: git diff --check
+defaults:
+    dev_review_rounds: 3
+    design_review_rounds: 3
+review: {}
+workflow_overlay:
+    dir: .baton/upstream/templates/docs/workflow
