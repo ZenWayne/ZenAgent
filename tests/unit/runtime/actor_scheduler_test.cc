@@ -186,8 +186,10 @@ TEST(ActorSchedulerTest, RunBlockingOffloadsOffIoThreadsAndResumesOnStrand) {
             [p = std::move(ptr)]() -> absl::StatusOr<std::string> {
               return *p;
             });
-        ASSERT_TRUE(status_or_res.ok());
-        EXPECT_EQ(*status_or_res, "litert-ok");
+        EXPECT_TRUE(status_or_res.ok());
+        if (status_or_res.ok()) {
+          EXPECT_EQ(*status_or_res, "litert-ok");
+        }
 
         // Exception propagation -> InternalError.
         auto err_res = co_await scheduler.RunBlocking([]() -> int {

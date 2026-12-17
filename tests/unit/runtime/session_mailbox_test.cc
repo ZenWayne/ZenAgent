@@ -329,13 +329,15 @@ TEST(SessionMailboxTest, FanOutGatherRunsConcurrentlyPreservesOrderAndIsolatesEr
 
         // Deterministic concurrency proof (no fragile wall-clock threshold).
         EXPECT_EQ(peak, 4);
-        ASSERT_EQ(results.size(), 4u);
-        ASSERT_TRUE(results[0].ok());
-        EXPECT_EQ(*results[0], 0);
-        EXPECT_TRUE(absl::IsNotFound(results[1].status()));
-        EXPECT_TRUE(absl::IsInternal(results[2].status()));
-        ASSERT_TRUE(results[3].ok());
-        EXPECT_EQ(*results[3], 30);
+        EXPECT_EQ(results.size(), 4u);
+        if (results.size() == 4u) {
+          EXPECT_TRUE(results[0].ok());
+          if (results[0].ok()) EXPECT_EQ(*results[0], 0);
+          EXPECT_TRUE(absl::IsNotFound(results[1].status()));
+          EXPECT_TRUE(absl::IsInternal(results[2].status()));
+          EXPECT_TRUE(results[3].ok());
+          if (results[3].ok()) EXPECT_EQ(*results[3], 30);
+        }
 
         // Verify move-only T compiles and works end-to-end.
         std::vector<FanOutTask<std::unique_ptr<int>>> move_only_tasks;
@@ -344,10 +346,16 @@ TEST(SessionMailboxTest, FanOutGatherRunsConcurrentlyPreservesOrderAndIsolatesEr
               co_return std::make_unique<int>(77);
             });
         auto mo_results = co_await FanOutGather(std::move(move_only_tasks));
-        ASSERT_EQ(mo_results.size(), 1u);
-        ASSERT_TRUE(mo_results[0].ok());
-        ASSERT_NE(*mo_results[0], nullptr);
-        EXPECT_EQ(**mo_results[0], 77);
+        EXPECT_EQ(mo_results.size(), 1u);
+        if (mo_results.size() == 1u) {
+          EXPECT_TRUE(mo_results[0].ok());
+          if (mo_results[0].ok()) {
+            EXPECT_NE(*mo_results[0], nullptr);
+            if (*mo_results[0] != nullptr) {
+              EXPECT_EQ(**mo_results[0], 77);
+            }
+          }
+        }
       },
       asio::use_future);
 
@@ -386,10 +394,12 @@ TEST(SessionMailboxTest, FanOutGatherFailFastTimeoutAndMaxConcurrency) {
         auto res = co_await FanOutGather(
             std::move(tasks), FanOutOptions{.max_concurrency = 2});
         EXPECT_EQ(peak, 2);
-        ASSERT_EQ(res.size(), 6u);
-        for (int i = 0; i < 6; ++i) {
-          ASSERT_TRUE(res[i].ok());
-          EXPECT_EQ(*res[i], i);
+        EXPECT_EQ(res.size(), 6u);
+        for (std::size_t i = 0; i < res.size(); ++i) {
+          EXPECT_TRUE(res[i].ok());
+          if (res[i].ok()) {
+            EXPECT_EQ(*res[i], static_cast<int>(i));
+          }
         }
       },
       asio::use_future);
@@ -420,10 +430,12 @@ TEST(SessionMailboxTest, FanOutGatherFailFastTimeoutAndMaxConcurrency) {
 
         auto res = co_await FanOutGather(
             std::move(tasks), FanOutOptions{.timeout = 30ms});
-        ASSERT_EQ(res.size(), 2u);
-        ASSERT_TRUE(res[0].ok());
-        EXPECT_EQ(*res[0], 7);
-        EXPECT_TRUE(absl::IsDeadlineExceeded(res[1].status()));
+        EXPECT_EQ(res.size(), 2u);
+        if (res.size() == 2u) {
+          EXPECT_TRUE(res[0].ok());
+          if (res[0].ok()) EXPECT_EQ(*res[0], 7);
+          EXPECT_TRUE(absl::IsDeadlineExceeded(res[1].status()));
+        }
       },
       asio::use_future);
   ASSERT_EQ(timeout_fut.wait_for(5s), std::future_status::ready);
@@ -453,9 +465,11 @@ TEST(SessionMailboxTest, FanOutGatherFailFastTimeoutAndMaxConcurrency) {
 
         auto res = co_await FanOutGather(
             std::move(tasks), FanOutOptions{.fail_fast = true});
-        ASSERT_EQ(res.size(), 2u);
-        EXPECT_TRUE(absl::IsPermissionDenied(res[0].status()));
-        EXPECT_TRUE(absl::IsCancelled(res[1].status()));
+        EXPECT_EQ(res.size(), 2u);
+        if (res.size() == 2u) {
+          EXPECT_TRUE(absl::IsPermissionDenied(res[0].status()));
+          EXPECT_TRUE(absl::IsCancelled(res[1].status()));
+        }
       },
       asio::use_future);
   ASSERT_EQ(ff_fut.wait_for(5s), std::future_status::ready);
@@ -537,10 +551,14 @@ TEST(SessionMailboxTest, MoveOnlyTypeWorksWithAsyncSendAndReceiveBatch) {
             (co_await mailbox.AsyncSend(std::make_unique<int>(22), cs.Token()))
                 .ok());
         auto batch = co_await mailbox.ReceiveBatch(0, cs.Token());
-        ASSERT_TRUE(batch.ok());
-        ASSERT_EQ(batch->size(), 2u);
-        EXPECT_EQ(*(*batch)[0], 11);
-        EXPECT_EQ(*(*batch)[1], 22);
+        EXPECT_TRUE(batch.ok());
+        if (batch.ok()) {
+          EXPECT_EQ(batch->size(), 2u);
+          if (batch->size() == 2u) {
+            EXPECT_EQ(*(*batch)[0], 11);
+            EXPECT_EQ(*(*batch)[1], 22);
+          }
+        }
       },
       asio::use_future);
 
@@ -576,7 +594,7 @@ TEST(SessionMailboxTest, OuterAsioCancellationPropagatesToMailboxAndFanOut) {
         EXPECT_EQ(r1.index(), 1u);
 
         // 2. Outer cancellation of AsyncSend when full with cancellable token.
-        ASSERT_TRUE(mailbox.TrySend(1).ok());
+        EXPECT_TRUE(mailbox.TrySend(1).ok());
         auto r2 = co_await (mailbox.AsyncSend(2, never_cancelled.Token()) ||
                             short_timer());
         EXPECT_EQ(r2.index(), 1u);
