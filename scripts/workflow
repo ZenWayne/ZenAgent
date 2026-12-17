@@ -18,6 +18,8 @@ REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 
 if [[ -n "${BATON_BIN:-}" && -x "${BATON_BIN}" ]]; then
   exec "${BATON_BIN}" wf "$@"
+elif [[ -x "$REPO_ROOT/.baton/bin/baton" ]]; then
+  exec "$REPO_ROOT/.baton/bin/baton" wf "$@"
 elif [[ -x "$REPO_ROOT/build/bin/baton" ]]; then
   exec "$REPO_ROOT/build/bin/baton" wf "$@"
 elif [[ -x "$HOME/.local/bin/baton" ]]; then
@@ -25,6 +27,6 @@ elif [[ -x "$HOME/.local/bin/baton" ]]; then
 elif command -v baton >/dev/null 2>&1; then
   exec baton wf "$@"
 else
-  echo "Error: 'baton' binary not found (checked BATON_BIN, $REPO_ROOT/build/bin/baton, ~/.local/bin/baton, PATH)." >&2
+  echo "Error: 'baton' binary not found (checked BATON_BIN, $REPO_ROOT/.baton/bin/baton, $REPO_ROOT/build/bin/baton, ~/.local/bin/baton, PATH)." >&2
   exit 1
 fi
