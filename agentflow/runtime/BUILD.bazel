@@ -1,0 +1,45 @@
+# agentflow/runtime/BUILD.bazel
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "actor_scheduler",
+    srcs = ["actor_scheduler.cc"],
+    hdrs = ["actor_scheduler.h"],
+    deps = [
+        "//agentflow/core:cancel",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)
+
+cc_library(
+    name = "session_mailbox",
+    srcs = ["session_mailbox.cc"],
+    hdrs = ["session_mailbox.h"],
+    deps = [
+        ":actor_scheduler",
+        "//agentflow/core:cancel",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)
+
+cc_library(
+    name = "runtime",
+    hdrs = [
+        "actor_scheduler.h",
+        "session_mailbox.h",
+    ],
+    deps = [
+        ":actor_scheduler",
+        ":session_mailbox",
+        "//agentflow/core:cancel",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)

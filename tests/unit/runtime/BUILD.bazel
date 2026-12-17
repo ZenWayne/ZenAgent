@@ -1,0 +1,48 @@
+# tests/unit/runtime/BUILD.bazel
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_test(
+    name = "actor_scheduler_test",
+    size = "small",
+    srcs = ["actor_scheduler_test.cc"],
+    deps = [
+        "//agentflow/core:cancel",
+        "//agentflow/runtime:actor_scheduler",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "session_mailbox_test",
+    size = "small",
+    srcs = ["session_mailbox_test.cc"],
+    deps = [
+        "//agentflow/core:cancel",
+        "//agentflow/runtime:actor_scheduler",
+        "//agentflow/runtime:session_mailbox",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "runtime_stress_test",
+    size = "medium",
+    srcs = ["runtime_stress_test.cc"],
+    deps = [
+        "//agentflow/core:cancel",
+        "//agentflow/runtime",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
