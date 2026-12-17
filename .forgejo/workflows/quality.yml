@@ -313,7 +313,7 @@ jobs:
   quality:
     name: quality
     needs: [classify, verify]
-    if: ${{ !cancelled() }}
+    if: always() && !cancelled() && needs.classify.result != 'cancelled' && needs.verify.result != 'cancelled'
     runs-on: ${{ inputs.runner || 'linux-small' }}
     container:
       image: localhost/zen-ci:lite-v1
