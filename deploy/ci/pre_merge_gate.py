@@ -629,8 +629,17 @@ def run_exact_sha_doc_checks(
             cwd=candidate,
             timeout=15.0,
         )
+        base_ok = True
+        if base_sha:
+            base_res = run_cmd(
+                ["git", "rev-parse", "--verify", "--quiet", f"{base_sha}^{{commit}}"],
+                cwd=candidate,
+                timeout=15.0,
+            )
+            base_ok = base_res.returncode == 0
         if (
-            head_res.returncode == 0
+            base_ok
+            and head_res.returncode == 0
             and head_res.stdout.strip().lower() == cfg.head_sha
             and dirty_res.returncode == 0
             and not dirty_res.stdout.strip()

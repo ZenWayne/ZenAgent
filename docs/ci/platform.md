@@ -79,7 +79,7 @@ podman build --network host -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 \
 - `build_options`：`--jobs=2`、`--local_ram_resources=2048`、`--verbose_failures`。
 - `test_options`：`--nocache_test_results`（必须真实执行）、`--local_test_jobs=1`、`--test_output=errors`、`--test_summary=detailed`。
 
-Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Bazel 服务器 JVM，不认 `http_proxy`。`deploy/ci/proxy-bazelrc.sh` 把 Runner 注入的代理环境变量转成 `startup --host_jvm_args=-Dhttps.proxyHost=...`，**不把任何机器地址写进仓库**。没有代理时它生成空 rc，构建照常进行。
+Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Bazel 服务器 JVM，不认 `http_proxy`。`deploy/ci/proxy-bazelrc.sh` 把 Runner 注入的代理环境变量转成 `startup --host_jvm_args=-Dhttps.proxyHost=...`，并始终写入 JVM 下载连接/读取超时参数（`defaultConnectTimeout`/`defaultReadTimeout`），**不把任何机器地址写进仓库**。没有代理时它仅写入超时参数，构建照常进行。
 
 ## 检查范围与目标选择
 

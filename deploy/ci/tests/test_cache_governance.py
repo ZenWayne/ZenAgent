@@ -99,6 +99,30 @@ class CacheGovernanceTest(unittest.TestCase):
             self.assertFalse(res_low["preflight_ok"])
             self.assertIn("85%", res_low["fail_reason"])
 
+    def test_separate_cache_pvc_watermark_triggers_prune_and_disable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            scratch = Path(tmp) / "scratch"
+            disk_cache = Path(tmp) / "disk_cache"
+            for d in (ws, scratch, disk_cache):
+                d.mkdir()
+
+            def fake_stats(path: Path) -> tuple[int, int]:
+                if path.resolve() == disk_cache.resolve():
+                    return (90, 5)
+                return (40, 50)
+
+            with mock.patch.object(cg, "disk_usage_stats", side_effect=fake_stats):
+                res = cg.evaluate_cache_and_watermark(
+                    workspace=ws,
+                    scratch=scratch,
+                    bazel_version="8.4.2",
+                    disk_cache_dir=str(disk_cache),
+                )
+            self.assertTrue(res["preflight_ok"])
+            self.assertEqual(res["disk_cache"], "")
+            self.assertTrue(any("cache=90%" in w for w in res["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

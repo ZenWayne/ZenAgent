@@ -23,8 +23,6 @@ from urllib.parse import unquote
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _ZERO_SHA = "0" * 40
-# Match Markdown links/images `[label](target)` while ignoring fenced/inline code.
-_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _SKIP_SCHEMES = ("http://", "https://", "mailto:", "tel:", "file://", "data:", "javascript:")
@@ -36,24 +34,33 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def run_git_diff_check(source_root: Path, base_sha: str | None = None) -> tuple[bool, str]:
-    """Run `git diff --check` against base_sha..HEAD when reachable, else working tree."""
-    base = (base_sha or "").strip().lower()
-    use_range = False
-    if _SHA40_RE.match(base) and base != _ZERO_SHA:
-        verify = subprocess.run(
-            ["git", "-C", str(source_root), "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=_git_env(),
-            timeout=15,
-        )
-        use_range = verify.returncode == 0
+def _verify_base_sha(source_root: Path, base_sha: str) -> tuple[bool, str]:
+    """Validate that a non-empty base_sha is a reachable 40-char commit SHA."""
+    base = base_sha.strip().lower()
+    if not _SHA40_RE.match(base) or base == _ZERO_SHA:
+        return False, f"invalid or zero base_sha: {base_sha!r}"
+    verify = subprocess.run(
+        ["git", "-C", str(source_root), "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_git_env(),
+        timeout=15,
+    )
+    if verify.returncode != 0:
+        return False, f"unreachable base_sha: {base}"
+    return True, base
 
+
+def run_git_diff_check(source_root: Path, base_sha: str | None = None) -> tuple[bool, str]:
+    """Run `git diff --check` against base_sha..HEAD (fail-closed if base_sha is non-empty and invalid)."""
+    raw_base = (base_sha or "").strip()
     cmd = ["git", "-C", str(source_root), "diff", "--check"]
-    if use_range:
-        cmd.append(f"{base}..HEAD")
+    if raw_base:
+        ok, detail = _verify_base_sha(source_root, raw_base)
+        if not ok:
+            return False, f"doc_checks fail-closed: {detail}"
+        cmd.append(f"{detail}..HEAD")
 
     res = subprocess.run(
         cmd,
@@ -67,21 +74,14 @@ def run_git_diff_check(source_root: Path, base_sha: str | None = None) -> tuple[
     return res.returncode == 0, output
 
 
-def list_changed_markdown_files(source_root: Path, base_sha: str | None = None) -> list[str]:
-    """Return existing changed `.md` repo-relative paths for base_sha..HEAD."""
-    base = (base_sha or "").strip().lower()
-    if not _SHA40_RE.match(base) or base == _ZERO_SHA:
-        return []
-    verify = subprocess.run(
-        ["git", "-C", str(source_root), "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_git_env(),
-        timeout=15,
-    )
-    if verify.returncode != 0:
-        return []
+def list_changed_markdown_files(source_root: Path, base_sha: str | None = None) -> tuple[list[str], str]:
+    """Return `(md_files, error)` for existing changed `.md` paths in base_sha..HEAD."""
+    raw_base = (base_sha or "").strip()
+    if not raw_base:
+        return [], ""
+    ok, detail = _verify_base_sha(source_root, raw_base)
+    if not ok:
+        return [], f"doc_checks fail-closed: {detail}"
     diff = subprocess.run(
         [
             "git",
@@ -93,7 +93,7 @@ def list_changed_markdown_files(source_root: Path, base_sha: str | None = None) 
             "--no-renames",
             "--diff-filter=ACMR",
             "--name-only",
-            f"{base}..HEAD",
+            f"{detail}..HEAD",
         ],
         capture_output=True,
         text=True,
@@ -102,12 +102,55 @@ def list_changed_markdown_files(source_root: Path, base_sha: str | None = None) 
         timeout=30,
     )
     if diff.returncode != 0:
-        return []
+        err = (diff.stderr or diff.stdout or "").strip()
+        return [], f"doc_checks fail-closed: git diff --name-only failed ({err})"
     return [
         line.strip()
         for line in diff.stdout.splitlines()
         if line.strip().lower().endswith(".md")
-    ]
+    ], ""
+
+
+def _iter_markdown_link_targets(line: str) -> list[str]:
+    """Extract raw link destinations from `](...)` sequences with balanced parentheses / `<...>`."""
+    targets: list[str] = []
+    idx = 0
+    n = len(line)
+    while idx < n:
+        pos = line.find("](", idx)
+        if pos == -1:
+            break
+        start = pos + 2
+        if start >= n:
+            break
+        if line[start] == "<":
+            end_angle = line.find(">", start + 1)
+            if end_angle != -1:
+                close_paren = line.find(")", end_angle + 1)
+                if close_paren != -1:
+                    targets.append(line[start : end_angle + 1])
+                    idx = close_paren + 1
+                    continue
+        depth = 1
+        cur = start
+        while cur < n and depth > 0:
+            ch = line[cur]
+            if ch == "\\" and cur + 1 < n:
+                cur += 2
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            cur += 1
+        if depth == 0:
+            targets.append(line[start:cur])
+            idx = cur + 1
+        else:
+            idx = start
+    return targets
 
 
 def _extract_link_target(raw_target: str) -> str:
@@ -156,8 +199,8 @@ def check_markdown_links(source_root: Path, md_rel_paths: list[str]) -> list[str
                 continue
 
             scrubbed = _INLINE_CODE_RE.sub("", line)
-            for match in _MD_LINK_RE.finditer(scrubbed):
-                target = _extract_link_target(match.group(1))
+            for raw_target in _iter_markdown_link_targets(scrubbed):
+                target = _extract_link_target(raw_target)
                 if not target or target.startswith("#"):
                     continue
                 lower = target.lower()
@@ -193,11 +236,14 @@ def run_doc_checks(
 ) -> dict[str, object]:
     """Run git diff --check and Markdown link validation."""
     diff_ok, diff_output = run_git_diff_check(source_root, base_sha=base_sha)
+    list_error = ""
     if files is not None:
         md_files = [f for f in files if f.lower().endswith(".md")]
     else:
-        md_files = list_changed_markdown_files(source_root, base_sha=base_sha)
+        md_files, list_error = list_changed_markdown_files(source_root, base_sha=base_sha)
     link_errors = check_markdown_links(source_root, md_files)
+    if list_error:
+        link_errors.append(list_error)
     passed = diff_ok and not link_errors
     return {
         "passed": passed,

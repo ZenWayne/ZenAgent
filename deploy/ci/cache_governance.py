@@ -152,17 +152,22 @@ def evaluate_cache_and_watermark(
     if disk_cache_dir.strip():
         base_cand = Path(disk_cache_dir.strip())
         if base_cand.is_dir() and os.access(base_cand, os.W_OK) and is_outside_workspace(base_cand, workspace):
+            cache_used_before, _ = disk_usage_stats(base_cand)
+            effective_used_before = max(used_pct_before, cache_used_before)
             max_bytes = max(0, disk_cache_max_mib) * 1024 * 1024
-            if used_pct_before >= warn_percent:
-                # Aggressive prune (half quota) when filesystem is at/above 80% warning line.
+            if effective_used_before >= warn_percent:
+                # Aggressive prune (half quota) when scratch or cache PVC is at/above 80% warning line.
                 target_bytes = max_bytes // 2
             else:
                 target_bytes = max_bytes
             pruned_files, pruned_bytes = prune_lru_cache(base_cand, target_bytes)
-            used_pct_after_prune, _ = disk_usage_stats(scratch)
-            if used_pct_after_prune >= hard_limit_percent:
+            scratch_used_after, _ = disk_usage_stats(scratch)
+            cache_used_after, _ = disk_usage_stats(base_cand)
+            effective_used_after = max(scratch_used_after, cache_used_after)
+            if effective_used_after >= hard_limit_percent:
                 warnings.append(
-                    f"disk usage {used_pct_after_prune}% >= {hard_limit_percent}% hard watermark after pruning; "
+                    f"disk usage {effective_used_after}% (scratch={scratch_used_after}%, cache={cache_used_after}%) "
+                    f">= {hard_limit_percent}% hard watermark after pruning; "
                     f"disabling persistent --disk_cache for this run"
                 )
             else:

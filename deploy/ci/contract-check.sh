@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static contracts for the ZenAgent CI entry points. Runs no compiler.
 #
-# Used by the `quality` job of .forgejo/workflows/ci.yml and at the start of
+# Used by the `classify` job of .forgejo/workflows/ci.yml and at the start of
 # deploy/ci/checks.sh, so a broken CI contract fails before the expensive build.
 set -euo pipefail
 control=$(cd "$(dirname "$0")" && pwd)
@@ -141,8 +141,8 @@ for workflow in "$root"/.forgejo/workflows/*.yml; do
   [[ -f $workflow ]] || continue
   grep -q 'runs-on:' "$workflow" || die "${workflow#"$root"/} has no runs-on"
   grep -q 'container:' "$workflow" || die "${workflow#"$root"/} must run in a container, never on the runner host"
-  if grep -qE '^\s*paths-ignore:' "$workflow"; then
-    die "${workflow#"$root"/} must not use workflow-level paths-ignore (Baton Pipeline Standard §1.3)"
+  if grep -qE '^\s*(paths-ignore|paths):' "$workflow"; then
+    die "${workflow#"$root"/} must not use workflow-level paths/paths-ignore (Baton Pipeline Standard §1.3)"
   fi
 done
 

@@ -83,6 +83,40 @@ class DocChecksTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("diff_check_ok=False", log_path.read_text(encoding="utf-8"))
 
+    def test_invalid_or_unreachable_base_sha_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            (repo / "README.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            res_bad = dc.run_doc_checks(repo, base_sha="not-a-sha")
+            self.assertFalse(res_bad["passed"])
+            self.assertFalse(res_bad["diff_check_ok"])
+
+            res_unreachable = dc.run_doc_checks(repo, base_sha="f" * 40)
+            self.assertFalse(res_unreachable["passed"])
+            self.assertFalse(res_unreachable["diff_check_ok"])
+
+    def test_parenthesized_paths_angle_brackets_and_nested_badges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "spec_(v2).md").write_text("# v2\n", encoding="utf-8")
+            (repo / "docs" / "spec (v3).md").write_text("# v3\n", encoding="utf-8")
+            (repo / "docs" / "badge.png").write_bytes(b"png")
+            (repo / "docs" / "index.md").write_text(
+                "[v2](spec_(v2).md)\n"
+                "[v3](<spec (v3).md>)\n"
+                "[![badge](badge.png)](missing_target.md)\n",
+                encoding="utf-8",
+            )
+            errors = dc.check_markdown_links(repo, ["docs/index.md"])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("broken relative link: missing_target.md", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()
