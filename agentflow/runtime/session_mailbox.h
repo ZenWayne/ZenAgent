@@ -37,6 +37,7 @@
 #include <asio/awaitable.hpp>
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/cancellation_signal.hpp>
+#include <asio/cancellation_state.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/error.hpp>
@@ -565,14 +566,15 @@ asio::awaitable<std::vector<absl::StatusOr<T>>> FanOutGather(
         co_await done_ch->async_receive(asio::as_tuple(asio::use_awaitable));
     (void)finished_idx;
     if (ec) {
-      // Outer Asio cancellation: propagate to children and drain all in-flight
-      // coroutines with cancellation disabled so structured concurrency holds.
+      // Outer Asio cancellation: propagate to children, reset & disable
+      // cancellation state on this coroutine, and drain all in-flight children
+      // so structured concurrency holds.
       child_cancel->Cancel();
+      co_await asio::this_coro::reset_cancellation_state(
+          asio::disable_cancellation());
       while (in_flight > 0) {
         auto [drain_ec, drained_idx] = co_await done_ch->async_receive(
-            asio::bind_cancellation_slot(
-                asio::cancellation_slot{},
-                asio::as_tuple(asio::use_awaitable)));
+            asio::as_tuple(asio::use_awaitable));
         (void)drained_idx;
         if (drain_ec) {
           aborted_unjoined = true;
@@ -700,11 +702,11 @@ auto GatherTuple(CancelToken parent_cancel, TaskFns&&... fns)
     (void)idx;
     if (ec) {
       child_cancel->Cancel();
+      co_await asio::this_coro::reset_cancellation_state(
+          asio::disable_cancellation());
       while (completed < kCount) {
         auto [drain_ec, drained_idx] = co_await done_ch->async_receive(
-            asio::bind_cancellation_slot(
-                asio::cancellation_slot{},
-                asio::as_tuple(asio::use_awaitable)));
+            asio::as_tuple(asio::use_awaitable));
         (void)drained_idx;
         if (drain_ec) {
           aborted_unjoined = true;
