@@ -17,6 +17,7 @@
 #include <asio/awaitable.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/observability/trace_context.h"
 
 namespace agentflow::net {
 struct SseEvent;
@@ -25,6 +26,7 @@ struct HttpRequest {
   std::string url;  // http(s)://host[:port]/path
   std::string body;
   std::vector<std::pair<std::string, std::string>> headers;
+  observability::RequestTraceContext trace_context;
 };
 
 // What the response line + headers carried. Header names are lowercased.

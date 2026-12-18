@@ -4,6 +4,24 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "trace_context",
+    hdrs = ["trace_context.h"],
+    deps = [
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "json_log",
+    srcs = ["json_log.cc"],
+    hdrs = ["json_log.h"],
+    deps = [
+        ":trace_context",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "observability",
     srcs = [
         "jsonl_event_emitter.cc",
@@ -15,6 +33,8 @@ cc_library(
         "multi_event_emitter.h",
     ],
     deps = [
+        ":json_log",
+        ":trace_context",
         "//agentflow/core:core",
         "//proto:agentflow_proto",
         "@com_google_protobuf//:protobuf",

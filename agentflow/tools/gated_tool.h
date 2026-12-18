@@ -9,6 +9,7 @@
 
 #include <asio/awaitable.hpp>
 
+#include "agentflow/observability/trace_context.h"
 #include "agentflow/tools/tool.h"
 
 namespace agentflow {
@@ -22,6 +23,8 @@ struct ToolInvocationContext {
   // Server-issued callback capability for asynchronous MCP work.  This never
   // enters the model schema or arguments JSON.
   std::string session_id;
+  // Request trace context propagated to outbound MCP HTTP headers and logs.
+  observability::RequestTraceContext trace_context;
   // Lifecycle callbacks deliberately contain no result payload.
   std::function<void(std::string_view phase, const ToolInvocationContext&,
                      std::string_view tool_name, std::string_view call_id)> event;

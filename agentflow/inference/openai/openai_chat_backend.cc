@@ -2,7 +2,10 @@
 #include "agentflow/inference/openai/openai_chat_backend.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -20,6 +23,8 @@
 #include "agentflow/inference/model_name.h"
 #include "agentflow/inference/openai/message_map.h"
 #include "agentflow/inference/openai/stream_accumulator.h"
+#include "agentflow/observability/json_log.h"
+#include "agentflow/observability/trace_context.h"
 
 namespace agentflow::openai {
 namespace {
@@ -31,6 +36,13 @@ using json = nlohmann::json;
 bool IsRetryable(const absl::Status& s) {
   return s.code() == absl::StatusCode::kUnavailable ||
          s.code() == absl::StatusCode::kResourceExhausted;
+}
+
+double ElapsedMs(std::chrono::steady_clock::time_point start) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  return std::round(static_cast<double>(us) / 100.0) / 10.0;
 }
 
 std::string SanitizeUtf8(std::string_view text) {
@@ -150,6 +162,9 @@ class OpenAiConversation : public IConversation {
       co_return absl::InvalidArgumentError("too many images in session (max 20)");
     }
 
+    const auto effective_trace =
+        conv_opts_.trace_context.MergedWith(send_opts.trace_context);
+
     net::HttpRequest req;
     req.url = absl::StrCat(opts_.base_url, "/chat/completions");
     req.headers = {{"Content-Type", "application/json"}};
@@ -161,10 +176,30 @@ class OpenAiConversation : public IConversation {
       req.headers.push_back(
           {"Authorization", absl::StrCat("Bearer ", opts_.api_key)});
     }
+    effective_trace.AppendHttpHeaders(req.headers);
+    req.trace_context = effective_trace;
+
+    const auto send_start = std::chrono::steady_clock::now();
+    std::string last_model = effective_model;
+    std::string last_route =
+        !send_opts.model_override.empty() ? "override" : "default";
+    std::optional<double> last_ttft_ms;
+    int last_attempt = 0;
 
     absl::Status last = absl::UnknownError("no attempt made");
     for (int attempt = 0; attempt < opts_.max_retries; ++attempt) {
-      if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+      last_attempt = attempt;
+      if (cancel.IsCancelled()) {
+        observability::LogWarn(
+            "llm.failed", "LLM request cancelled before attempt",
+            effective_trace,
+            {{"model", last_model},
+             {"model_route", last_route},
+             {"duration_ms", ElapsedMs(send_start)},
+             {"retries", attempt},
+             {"status_code", "CANCELLED"}});
+        co_return absl::CancelledError("cancelled");
+      }
 
       // image_ref 只存 key；每次发请求前现解析成 URL，只改发出去的副本。
       std::vector<json> wire_storage;
@@ -204,6 +239,11 @@ class OpenAiConversation : public IConversation {
           opts_.history_route.empty() ? opts_.base_url : opts_.history_route,
           has_override ? effective_model
                        : (vision ? opts_.vision_model : opts_.model)};
+      const std::string_view model_route =
+          vision ? "vision_fallback" : (has_override ? "override" : "default");
+      last_model = origin.model;
+      last_route = std::string(model_route);
+
       if (auto status = AdaptToolHistory(origin, wire_storage); !status.ok()) {
         co_return status;
       }
@@ -217,9 +257,14 @@ class OpenAiConversation : public IConversation {
 
       StreamAccumulator acc(opts_.provider, origin.family);
       bool emitted = false;
+      const auto attempt_start = std::chrono::steady_clock::now();
+      std::optional<double> ttft_ms;
       auto status = co_await http_.PostSse(
           req,
           [&](std::string_view frame) -> asio::awaitable<void> {
+            if (!ttft_ms.has_value()) {
+              ttft_ms = ElapsedMs(attempt_start);
+            }
             std::string delta = acc.Feed(frame);
             if (delta.empty()) co_return;
             emitted = true;
@@ -228,8 +273,30 @@ class OpenAiConversation : public IConversation {
             co_return;
           },
           cancel);
+      last_ttft_ms = ttft_ms;
 
       if (status.ok()) {
+        json telemetry = {
+            {"model", origin.model},
+            {"model_route", model_route},
+            {"duration_ms", ElapsedMs(send_start)},
+            {"prompt_tokens", acc.input_tokens()},
+            {"completion_tokens", acc.output_tokens()},
+            {"retries", attempt},
+        };
+        if (ttft_ms.has_value()) telemetry["ttft_ms"] = *ttft_ms;
+        if (!acc.served_model().empty()) {
+          telemetry["served_model"] = acc.served_model();
+        }
+        if (vision || has_override) {
+          telemetry["configured_model"] = opts_.model;
+        }
+        if (!acc.finish_reason().empty()) {
+          telemetry["finish_reason"] = acc.finish_reason();
+        }
+        observability::LogInfo("llm.complete", "LLM streaming completion succeeded",
+                               effective_trace, telemetry);
+
         std::string canonical = acc.Canonical();
         // Record the assistant turn so the next Send resends full history —
         // HTTP is stateless, unlike the on-device engine.
@@ -244,26 +311,94 @@ class OpenAiConversation : public IConversation {
       }
 
       last = status;
-      if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+      if (cancel.IsCancelled()) {
+        json fail_fields = {
+            {"model", origin.model},
+            {"model_route", model_route},
+            {"duration_ms", ElapsedMs(send_start)},
+            {"retries", attempt},
+            {"partial_output", emitted},
+            {"status_code", "CANCELLED"},
+        };
+        if (ttft_ms.has_value()) fail_fields["ttft_ms"] = *ttft_ms;
+        observability::LogWarn("llm.failed", "LLM request cancelled",
+                               effective_trace, fail_fields);
+        co_return absl::CancelledError("cancelled");
+      }
 
       // The UI-protecting rule (design spec §6): once the user has seen part
       // of an answer, retrying would duplicate it on screen. Report instead.
       if (emitted) {
-        co_return absl::Status(
+        auto interrupted = absl::Status(
             status.code(),
             absl::StrCat("stream interrupted after partial output: ",
                           status.message()));
+        json fail_fields = {
+            {"model", origin.model},
+            {"model_route", model_route},
+            {"duration_ms", ElapsedMs(send_start)},
+            {"retries", attempt},
+            {"partial_output", true},
+            {"status_code", absl::StatusCodeToString(status.code())},
+            {"error", observability::TruncateUtf8(interrupted.message(), 512)},
+        };
+        if (ttft_ms.has_value()) fail_fields["ttft_ms"] = *ttft_ms;
+        observability::LogError("llm.failed",
+                                "LLM stream interrupted after partial output",
+                                effective_trace, fail_fields);
+        co_return interrupted;
       }
-      if (!IsRetryable(status)) co_return status;
+      if (!IsRetryable(status)) {
+        json fail_fields = {
+            {"model", origin.model},
+            {"model_route", model_route},
+            {"duration_ms", ElapsedMs(send_start)},
+            {"retries", attempt},
+            {"partial_output", false},
+            {"status_code", absl::StatusCodeToString(status.code())},
+            {"error", observability::TruncateUtf8(status.message(), 512)},
+        };
+        if (ttft_ms.has_value()) fail_fields["ttft_ms"] = *ttft_ms;
+        observability::LogError("llm.failed",
+                                "LLM request failed with non-retryable status",
+                                effective_trace, fail_fields);
+        co_return status;
+      }
       if (attempt + 1 >= opts_.max_retries) break;
+
+      const auto backoff = opts_.retry_base_delay * (1 << attempt);
+      observability::LogWarn(
+          "llm.retry", "Retrying LLM request after transient failure",
+          effective_trace,
+          {{"model", origin.model},
+           {"model_route", model_route},
+           {"attempt", attempt + 1},
+           {"max_retries", opts_.max_retries},
+           {"backoff_ms", backoff.count()},
+           {"duration_ms", ElapsedMs(attempt_start)},
+           {"status_code", absl::StatusCodeToString(status.code())},
+           {"error", observability::TruncateUtf8(status.message(), 512)}});
 
       // Exponential backoff: base, 2×base, 4×base…
       asio::steady_timer timer(co_await asio::this_coro::executor);
-      timer.expires_after(opts_.retry_base_delay * (1 << attempt));
+      timer.expires_after(backoff);
       auto [ec] = co_await timer.async_wait(
           asio::as_tuple(asio::use_awaitable));
       (void)ec;
     }
+
+    json exhausted_fields = {
+        {"model", last_model},
+        {"model_route", last_route},
+        {"duration_ms", ElapsedMs(send_start)},
+        {"retries", last_attempt},
+        {"partial_output", false},
+        {"status_code", absl::StatusCodeToString(last.code())},
+        {"error", observability::TruncateUtf8(last.message(), 512)},
+    };
+    if (last_ttft_ms.has_value()) exhausted_fields["ttft_ms"] = *last_ttft_ms;
+    observability::LogError("llm.failed", "LLM request exhausted retries",
+                            effective_trace, exhausted_fields);
     co_return last;
   }
 

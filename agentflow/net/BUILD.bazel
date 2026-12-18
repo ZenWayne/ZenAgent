@@ -8,6 +8,7 @@ cc_library(
     hdrs = ["http_client.h"],
     deps = [
         "//agentflow/core",
+        "//agentflow/observability:trace_context",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@asio",
@@ -33,6 +34,8 @@ cc_library(
         ":http_client",
         ":http_parse",
         "//agentflow/core",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",

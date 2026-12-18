@@ -43,6 +43,8 @@ cc_test(
         "mcp_tool_adapter_test.cc",
     ],
     deps = [
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "//agentflow/tools",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",
@@ -80,6 +82,7 @@ cc_test(
         "tool_registry_mcp_test.cc",
     ],
     deps = [
+        "//agentflow/observability:json_log",
         "//agentflow/tools",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",
@@ -87,6 +90,7 @@ cc_test(
         "@asio",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
     ],
 )
 
@@ -112,6 +116,8 @@ cc_test(
         "//agentflow/core",
         "//agentflow/net:http_client",
         "//agentflow/net:http_parse",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "//agentflow/tools",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",

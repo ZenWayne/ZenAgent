@@ -13,7 +13,10 @@
 
 #include "agentflow/net/http_client.h"
 #include "agentflow/net/http_parse.h"
+#include "agentflow/observability/json_log.h"
+#include "agentflow/observability/trace_context.h"
 #include "agentflow/tools/mcp_client.h"
+#include "agentflow/tools/mcp_tool_adapter.h"
 #include "mcp_spec.pb.h"
 
 namespace agentflow::mcp {
@@ -659,6 +662,78 @@ TEST(McpHttpClient, FailedPostBreaksClientAndForcesRehandshake) {
   EXPECT_EQ(json::parse(fake->seen[4].body)["method"],
             "notifications/initialized");
   EXPECT_EQ(HeaderOf(fake->seen[5], "Mcp-Session-Id"), "S11");
+}
+
+TEST(McpHttpClient, ToolsCallPropagatesTraceHeadersAndLogsFailure) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_TRACE"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+      {503, {}, "upstream down"},
+  };
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  McpCallContext base_ctx;
+  base_ctx.session_id = "sess_mcp_1";
+  base_ctx.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  base_ctx.trace_context.traceparent =
+      "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01";
+  base_ctx.trace_context.req_id = "req_mcp_1";
+  base_ctx.trace_context.turn_id = "turn_mcp_1";
+  base_ctx.trace_context.user_id = "user_mcp_1";
+
+  ToolSchema schema{.name = "render", .description = "d", .params_json_schema = "{}"};
+  auto adapter = std::make_shared<McpToolAdapter>(client, "render", schema)
+                     ->WithCallContext(base_ctx);
+
+  std::string ok_res;
+  std::string fail_res;
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        ok_res = co_await adapter->Invoke("{}", "call_abc_1", CancelToken{});
+        fail_res = co_await adapter->Invoke("{}", "call_abc_2", CancelToken{});
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 4u);
+  // Request 2 is the first tools/call.
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Request-Id"), "req_mcp_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "traceparent"),
+            "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Turn-Id"), "turn_mcp_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Tool-Call-Id"), "call_abc_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Zen-Chat-Session-Id"), "sess_mcp_1");
+
+  // Request 3 failed with HTTP 503 and must emit ERROR mcp.call_failed.
+  EXPECT_TRUE(json::parse(fail_res).value("isError", false));
+  const auto it = std::find_if(logs.begin(), logs.end(), [](const json& j) {
+    return j.value("event", "") == "mcp.call_failed";
+  });
+  ASSERT_NE(it, logs.end());
+  EXPECT_EQ(it->at("level"), "error");
+  EXPECT_EQ(it->at("tool"), "render");
+  EXPECT_EQ(it->at("tool_call_id"), "call_abc_2");
+  EXPECT_EQ(it->at("req_id"), "req_mcp_1");
+  EXPECT_EQ(it->at("turn_id"), "turn_mcp_1");
+  EXPECT_EQ(it->at("trace_id"), "0123456789abcdef0123456789abcdef");
+  EXPECT_EQ(it->at("timed_out"), false);
 }
 
 }  // namespace

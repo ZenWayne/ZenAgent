@@ -31,6 +31,8 @@ cc_library(
         "//agentflow/net:http_client",
         "//agentflow/net:http_parse",
         "//agentflow/net:https_client",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",

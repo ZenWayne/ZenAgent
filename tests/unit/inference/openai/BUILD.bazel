@@ -32,6 +32,8 @@ cc_test(
     deps = [
         "//agentflow/core",
         "//agentflow/inference/openai:openai_chat_backend",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "//tests/support:fake_http_client",
         "@abseil-cpp//absl/status",
         "@asio",
