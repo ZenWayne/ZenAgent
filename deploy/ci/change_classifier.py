@@ -31,6 +31,7 @@ BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
         "deploy/ci/Containerfile",
         "deploy/ci/Containerfile.lite",
         "deploy/ci/bazel-ci-config.json",
+        "deploy/ci/bazel_remote_cache.py",
         "deploy/ci/cache_governance.py",
         "deploy/ci/change_classifier.py",
         "deploy/ci/check_premerge_verified.py",
@@ -39,6 +40,8 @@ BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
         "deploy/ci/contract-check.sh",
         "deploy/ci/doc_checks.py",
         "deploy/ci/proxy-bazelrc.sh",
+        "deploy/ci/reproduce.py",
+        "deploy/ci/reproduce.sh",
         "deploy/ci/verify-results.py",
         "deploy/ci/write_identity.py",
     }

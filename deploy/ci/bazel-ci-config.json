@@ -4,7 +4,7 @@
   "min_memory_mib": 2048,
   "disk_warn_percent": 80,
   "disk_hard_limit_percent": 85,
-  "disk_cache_max_mib": 15360,
+  "repo_cache_max_mib": 2048,
   "download_connect_timeout_ms": 30000,
   "download_read_timeout_ms": 120000,
   "startup_options": [
@@ -24,6 +24,7 @@
     "--local_resources=memory=2048",
     "--local_test_jobs=1",
     "--nocache_test_results",
+    "--modify_execution_info=^TestRunner$=+no-cache",
     "--runs_per_test=1",
     "--flaky_test_attempts=1",
     "--test_output=errors",

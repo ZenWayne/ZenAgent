@@ -87,7 +87,7 @@ fj run download <run_number> --host 127.0.0.1:3001 --repo wayne/zenagent
 | artifact | 用途 |
 | --- | --- |
 | `ci-source-identity` | `identity.json`：实际 checkout 的 `source_sha`、`configuration_sha`、镜像 tag、`image_id`/`image_digest`、Bazel 版本、run/job/attempt（短路运行时附带 `short_circuited` 与原因） |
-| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`test-report.json`、`phase-metrics.jsonl`（阶段耗时与磁盘/内存观测）；`testlogs/`：每个已执行目标的原始 GTest `test.xml` |
+| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`remote-cache-status.json`、`build-cache-report.json`、`test-cache-report.json`、`test-report.json`、`phase-metrics.jsonl`；`testlogs/`：每个已执行目标的原始 GTest `test.xml` |
 | `ci-log` | 完整执行日志（含预检、参数、失败原因或短路审计日志） |
 
 `status=success` 与 commit 显示都不算证据。结论要求：`identity.json` 的 `source_sha` 等于待验证 SHA；`test-report.json` 的 `targets` 覆盖本次应有目标且 `test_cases > 0`；`testlogs/` 里有对应目标的原始 XML；日志里没有 skip/缓存命中。
@@ -102,13 +102,12 @@ bash deploy/ci/reproduce.sh all            # 或 build / test
 bash deploy/ci/reproduce.sh test /path/to/worktree
 ```
 
-它把当前 worktree 的已跟踪文件 + 未忽略的新文件打成快照，挂进一次性容器，以与 CI 相同的 `deploy/ci/checks.sh` 执行；宿主只负责启动容器。复现结果只用于定位失败原因，不能替代目标 SHA 的 CI 记录（工作区可能脏）。
+它通过 `deploy/ci/reproduce.py` 把当前 worktree 的已跟踪文件 + 未忽略的新文件打成快照，挂进一次性容器（默认镜像 `127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2`），以与 CI 相同的 `deploy/ci/checks.sh` 执行；检测到宿主机 `~/.config/zen-cache/{ca.pem,readonly.header}` 时自动只读挂载并连接 `https://127.0.0.1:30843` 复用 K3s 共享 `zen-bazel-cache`（含 `403` 只读探针校验），宿主只负责启动容器。复现结果只用于定位失败原因，不能替代目标 SHA 的 CI 记录（工作区可能脏）。
 
-镜像缺失时先构建（宿主只装工具，不编项目）：
+镜像缺失时从本机 K3s Registry 拉取统一工具链镜像（或回退构建本地镜像，只装工具、不编项目）：
 
 ```bash
-podman build --network host -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 \
-  -f deploy/ci/Containerfile .
+NO_PROXY=127.0.0.1,localhost podman pull --tls-verify=false 127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2
 ```
 
 ## 6. 结果复用与重跑

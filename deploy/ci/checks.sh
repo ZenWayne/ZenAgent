@@ -20,12 +20,11 @@
 #   CI_RESULTS              results directory (default $CI_SCRATCH/results)
 #   CI_COORDINATION_DIR     optional host-mounted lock dir outside workspace
 #                           for cross-repo compile.lock coordination
-#   CI_BAZEL_REPO_CACHE_DIR optional layered dependency cache (--repository_cache,
-#                           must be outside workspace)
-#   CI_BAZEL_DISK_CACHE_DIR optional layered build artifact cache (--disk_cache,
-#                           keyed by <project>-<os>-<arch>-bazel<ver>-<lockhash>,
-#                           LRU-pruned at 80% / disabled at 85% disk watermark,
-#                           never caches test results)
+#   CI_BAZEL_REPO_CACHE_DIR optional shared dependency cache (--repository_cache,
+#                           must be outside workspace, LRU-capped at 2 GiB)
+#   CI_ZEN_CACHE_ORIGIN     optional K3s zen-bazel-cache HTTPS origin override
+#   CI_ZEN_CACHE_CA_B64     base64 PEM CA for Forgejo OIDC remote cache mode
+#   CI_ZEN_CACHE_CAPTURE    record Bazel execution log & cache hit summary (default 1 when remote cache enabled)
 #
 # Test evidence: $CI_RESULTS/testlogs/<package>/<target>/test.xml holds the raw
 # GTest XML for every executed target, copied out of the Bazel output tree so it
@@ -118,7 +117,7 @@ preflight_mem_before=$(avail_mem_mib)
 
 source "$control/contract-check.sh"
 
-read -r config_min_disk_gib config_min_memory_mib disk_warn_pct disk_hard_pct disk_cache_max_mib dl_connect_ms dl_read_ms < <(
+read -r config_min_disk_gib config_min_memory_mib disk_warn_pct disk_hard_pct repo_cache_max_mib dl_connect_ms dl_read_ms < <(
   python3 - "$control/bazel-ci-config.json" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -127,7 +126,7 @@ print(
     cfg["min_memory_mib"],
     cfg.get("disk_warn_percent", 80),
     cfg.get("disk_hard_limit_percent", 85),
-    cfg.get("disk_cache_max_mib", 15360),
+    cfg.get("repo_cache_max_mib", 2048),
     cfg.get("download_connect_timeout_ms", 30000),
     cfg.get("download_read_timeout_ms", 120000),
 )
@@ -145,7 +144,7 @@ python3 "$control/cache_governance.py" \
   --warn-percent "$disk_warn_pct" \
   --hard-limit-percent "$disk_hard_pct" \
   --min-disk-gib "$min_disk_gib" \
-  --disk-cache-max-mib "$disk_cache_max_mib" \
+  --repo-cache-max-mib "$repo_cache_max_mib" \
   --repo-cache-dir "${CI_BAZEL_REPO_CACHE_DIR:-}" \
   --disk-cache-dir "${CI_BAZEL_DISK_CACHE_DIR:-}" \
   >"$cache_gov_json" || cache_gov_rc=$?
@@ -220,36 +219,91 @@ mapfile -t startup < <(python3 -c 'import json,sys;print("\n".join(json.load(ope
 mapfile -t build_options < <(python3 -c 'import json,sys;print("\n".join(json.load(open(sys.argv[1]))["build_options"]))' "$control/bazel-ci-config.json")
 mapfile -t test_options < <(python3 -c 'import json,sys;print("\n".join(json.load(open(sys.argv[1]))["test_options"]))' "$control/bazel-ci-config.json")
 
-# Layered Bazel cache (opt-in, validated outside workspace by cache_governance.py;
-# test results are never cached because --nocache_test_results is locked).
+# Shared --repository_cache (validated outside workspace by cache_governance.py).
+# Local 15 GiB --disk_cache is retired (--disk_cache= explicitly disables any fallback);
+# compile artifacts use K3s shared zen-bazel-cache while test results are never cached.
 resolved_repo_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository_cache"])' "$cache_gov_json")
-resolved_disk_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["disk_cache"])' "$cache_gov_json")
+build_options+=("--disk_cache=")
+test_options+=("--disk_cache=")
 if [[ -n $resolved_repo_cache ]]; then
   build_options+=("--repository_cache=${resolved_repo_cache}")
   test_options+=("--repository_cache=${resolved_repo_cache}")
   log "layered cache: repository_cache=${resolved_repo_cache}"
 fi
-if [[ -n $resolved_disk_cache ]]; then
-  build_options+=("--disk_cache=${resolved_disk_cache}")
-  test_options+=("--disk_cache=${resolved_disk_cache}")
-  log "layered cache: disk_cache=${resolved_disk_cache}"
+
+remote_cache_rc=$scratch/bazel-remote-cache.rc
+remote_cache_status=$results/remote-cache-status.json
+python3 "$control/bazel_remote_cache.py" configure \
+  --workspace "$workspace" \
+  --scratch "$scratch" \
+  --bazelrc-out "$remote_cache_rc" \
+  --status-out "$remote_cache_status" >/dev/null
+
+# Strip Forgejo / OIDC minting tokens from the environment before spawning Bazel
+# or any unit test subprocesses.
+unset FORGEJO_FETCH_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64
+
+read -r rc_enabled rc_mode rc_upload rc_probe rc_host rc_endpoint rc_abi rc_reason < <(
+  python3 - "$remote_cache_status" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1], encoding="utf-8"))
+print(
+    str(bool(s.get("enabled"))).lower(),
+    s.get("mode") or "none",
+    str(bool(s.get("upload"))).lower(),
+    str(bool(s.get("readonly_probe_403"))).lower(),
+    s.get("host") or "-",
+    s.get("endpoint") or "-",
+    s.get("cxx_abi_sha256") or "-",
+    (s.get("reason") or "-").replace(" ", "_"),
+)
+PY
+)
+if [[ $rc_enabled == "true" ]]; then
+  for proxy_var in NO_PROXY no_proxy; do
+    cur_np=${!proxy_var:-}
+    export "$proxy_var=${cur_np:+${cur_np},}${rc_host},127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
+  done
+  log "remote cache: enabled mode=$rc_mode upload=$rc_upload probe_403=$rc_probe abi=$rc_abi endpoint=$rc_endpoint ($rc_reason)"
+else
+  log "remote cache: disabled ($rc_reason); using private container scratch output tree"
 fi
 
-bazel_cmd=(bazel "${startup[@]}" "--output_user_root=$scratch/bazel" "--bazelrc=$proxy_rc")
+capture_exec_log=0
+if [[ $rc_enabled == "true" || ${CI_ZEN_CACHE_CAPTURE:-0} == "1" ]]; then
+  capture_exec_log=1
+fi
+
+bazel_cmd=(bazel "${startup[@]}" "--output_user_root=$scratch/bazel" "--bazelrc=$proxy_rc" "--bazelrc=$remote_cache_rc")
 
 run_build() {
   local bep=$results/build.bep.jsonl
+  local exec_log=$scratch/build-execution.json
+  local cache_report=$results/build-cache-report.json
+  local extra_opts=()
+  if (( capture_exec_log )); then
+    rm -f "$exec_log"
+    extra_opts+=("--execution_log_json_file=$exec_log" "--noexecution_log_sort")
+  fi
   local started d_b m_b step_status="ok"
   started=$(date -u +%s)
   d_b=$(free_gib)
   m_b=$(avail_mem_mib)
   log "build: //agentflow/... (${d_b}GiB free, ${m_b}MiB MemAvailable)"
-  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build //agentflow/... "${build_options[@]}" \
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build //agentflow/... "${build_options[@]}" "${extra_opts[@]}" \
       "--build_event_json_file=$bep" ); then
     status=1
     step_status="failed"
   fi
   record_metric "build" "$started" "$step_status" "$d_b" "$(free_gib)" "$m_b" "$(avail_mem_mib)"
+
+  if (( capture_exec_log )) && [[ -f $exec_log ]]; then
+    if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$exec_log" --phase build --output "$cache_report"); then
+      log "remote cache summary (build): $summary_json"
+    else
+      status=1
+    fi
+  fi
 
   local v_started v_d_b v_m_b v_status="ok"
   v_started=$(date -u +%s)
@@ -265,17 +319,32 @@ run_build() {
 
 run_test() {
   local bep=$results/test.bep.jsonl
+  local exec_log=$scratch/test-execution.json
+  local cache_report=$results/test-cache-report.json
+  local extra_opts=()
+  if (( capture_exec_log )); then
+    rm -f "$exec_log"
+    extra_opts+=("--execution_log_json_file=$exec_log" "--noexecution_log_sort")
+  fi
   local started d_b m_b step_status="ok"
   started=$(date -u +%s)
   d_b=$(free_gib)
   m_b=$(avail_mem_mib)
   log "test: //tests/unit/... (${d_b}GiB free, ${m_b}MiB MemAvailable)"
-  if ! ( cd "$workspace" && "${bazel_cmd[@]}" test //tests/unit/... "${test_options[@]}" \
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" test //tests/unit/... "${test_options[@]}" "${extra_opts[@]}" \
       "--build_event_json_file=$bep" ); then
     status=1
     step_status="failed"
   fi
   record_metric "test" "$started" "$step_status" "$d_b" "$(free_gib)" "$m_b" "$(avail_mem_mib)"
+
+  if (( capture_exec_log )) && [[ -f $exec_log ]]; then
+    if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$exec_log" --phase test --output "$cache_report"); then
+      log "remote cache summary (test): $summary_json"
+    else
+      status=1
+    fi
+  fi
 
   local v_started v_d_b v_m_b v_status="ok"
   v_started=$(date -u +%s)

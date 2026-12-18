@@ -68,11 +68,19 @@ if [[ ${1:-} == --probe ]]; then
   exit 1
 fi
 
-[[ ${CI_CONTAINER:-0} == 1 ]] || die 'CI_CONTAINER=1 is not set; run inside the Forgejo job container'
 [[ -f /run/.containerenv || -f /.dockerenv ]] || die 'no container marker; host execution is forbidden'
+# Unified K3s C++ toolchain image (zen-ci-toolchain:ubuntu24-bazel8.4.2) bakes
+# /opt/zen-ci-toolchain/cxx-abi.sha256 + CI_BAZEL_VERSION without CI_CONTAINER.
+if [[ ${CI_CONTAINER:-0} != 1 && -s ${CI_ZEN_TOOLCHAIN_DIR:-/opt/zen-ci-toolchain}/cxx-abi.sha256 ]]; then
+  export CI_CONTAINER=1
+fi
+[[ ${CI_CONTAINER:-0} == 1 ]] || die 'CI_CONTAINER=1 is not set; run inside the Forgejo job container'
 if [[ ${CI_ALLOW_LITE_CONTAINER:-0} == 1 && ${CI_IMAGE_ROLE:-} == lite ]]; then
   [[ -n ${CI_IMAGE:-} ]] || die 'CI_IMAGE image marker is missing'
 else
+  if [[ -z ${CI_IMAGE:-} && -s ${CI_ZEN_TOOLCHAIN_DIR:-/opt/zen-ci-toolchain}/cxx-abi.sha256 && -n ${CI_BAZEL_VERSION:-} ]]; then
+    export CI_IMAGE="zen-ci-toolchain:ubuntu24-bazel${CI_BAZEL_VERSION}"
+  fi
   [[ -n ${CI_IMAGE:-} && -n ${CI_BAZEL_VERSION:-} ]] || die 'CI_IMAGE / CI_BAZEL_VERSION image markers are missing'
 fi
 

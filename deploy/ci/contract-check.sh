@@ -43,9 +43,13 @@ for key in ('startup_options', 'build_options', 'test_options'):
     value = config.get(key)
     if not isinstance(value, list) or not all(isinstance(item, str) and item.startswith('-') for item in value):
         raise SystemExit(f'ci contract: bazel-ci-config {key} must be a list of options')
-for required in ('--nocache_test_results', '--test_output=errors'):
+for required in ('--nocache_test_results', '--modify_execution_info=^TestRunner$=+no-cache', '--test_output=errors'):
     if required not in config['test_options']:
         raise SystemExit(f'ci contract: test options must keep {required}')
+if any(opt.startswith('--disk_cache') and opt != '--disk_cache=' for opt in (*config['build_options'], *config['test_options'])):
+    raise SystemExit('ci contract: persistent local --disk_cache is retired; use K3s shared zen-bazel-cache')
+if 'disk_cache_max_mib' in config:
+    raise SystemExit('ci contract: disk_cache_max_mib is retired; use repo_cache_max_mib')
 min_disk = config.get('min_disk_gib')
 if not isinstance(min_disk, int) or min_disk < 6:
     raise SystemExit('ci contract: bazel-ci-config min_disk_gib must be an integer >= 6')
@@ -56,14 +60,14 @@ warn_pct = config.get('disk_warn_percent')
 hard_pct = config.get('disk_hard_limit_percent')
 if not isinstance(warn_pct, int) or not isinstance(hard_pct, int) or not (50 <= warn_pct < hard_pct <= 90):
     raise SystemExit('ci contract: bazel-ci-config disk_warn_percent/disk_hard_limit_percent must satisfy 50 <= warn < hard <= 90')
-cache_max = config.get('disk_cache_max_mib')
-if not isinstance(cache_max, int) or cache_max < 1024:
-    raise SystemExit('ci contract: bazel-ci-config disk_cache_max_mib must be an integer >= 1024')
+repo_cache_max = config.get('repo_cache_max_mib')
+if not isinstance(repo_cache_max, int) or not (256 <= repo_cache_max <= 4096):
+    raise SystemExit('ci contract: bazel-ci-config repo_cache_max_mib must be an integer in [256, 4096]')
 dl_conn = config.get('download_connect_timeout_ms')
 dl_read = config.get('download_read_timeout_ms')
 if not isinstance(dl_conn, int) or dl_conn < 1000 or not isinstance(dl_read, int) or dl_read < 5000:
     raise SystemExit('ci contract: bazel-ci-config download timeout fields are invalid')
-print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}, disk_watermark {warn_pct}%/{hard_pct}%, cache_max {cache_max}MiB')
+print(f'ci contract: min_disk_gib {min_disk}, min_memory_mib {min_mem}, disk_watermark {warn_pct}%/{hard_pct}%, repo_cache_max {repo_cache_max}MiB')
 PY
 
 # The workflow used to pin its own CI_MIN_DISK_GIB, which silently overrode the
