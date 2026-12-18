@@ -16,19 +16,19 @@ Most agent frameworks assume a cloud LLM and a server runtime. AgentFlow targets
 
 - **Inference & decision backends** — an `IChatBackend` seam with two implementations: LiteRT-LM (C ABI) for on-device prefill/decode, conversation management and abort hook; and an OpenAI-compatible HTTPS client for remote models (with lossless mid-conversation text model switching via `IConversation::SetModel`, single-turn `SendOptions`, synthetic tool exchange injection, and multi-family tool-history adaptation). Paired with a vendor-agnostic System 1 `IDecisionBackend` + `ModelCatalog` for low-latency Fail-Open routing and warmups. `core/` and `nodes/` depend on no concrete provider.
 - **Runtime & acceleration** — a simplified GMP-style `ActorScheduler` + bounded `SessionMailbox` / `SessionPipeline` on standalone Asio 1.30 (per-session `ActorStrand`, structured concurrency via `FanOutGather`/`GatherTuple`), plus a declarative `PreTurnAccelerator` (`ModelRouteRule` + `ToolWarmupRule`) and `EventTriageRule`.
-- **Tools & skills** — MCP client (stdio/SSE/WS/TCP) for ecosystem tools, in-process native tools (register a C++ or Kotlin lambda directly), and Agent Skills (`SKILL.md` discovery + read-only `load_skill` / `read_skill_file` tools).
+- **Tools & skills** — MCP client (stdio/SSE/WS/TCP) for ecosystem tools, in-process native tools (register a C++ or Kotlin lambda directly), and Agent Skills (`SKILL.md` discovery + read-only `find_skill` / `load_skill` / `read_skill_file` tools).
 - **Workflow & multi-agent** — explicit DAG with `activation_group`s so cyclic edges don't deadlock (autogen #6711-style grouping), JSON workflow loader/registry/runner with sub-agent delegation and task graphs (`workflow/`), and dynamic multi-agent scheduling in `TeamNode`.
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────┐
+┌───────────────────────────────────────────────────────────┐
 │  Kotlin DSL (Android)  —  workflow{} / agent{} / tool{}   │
 │  Flow<TraceEvent> for streaming; zero business logic      │
-└─────────────────────────┬────────────────────────────────┘
+└─────────────────────────┬─────────────────────────────────┘
                           │  JNI (jni/ & agentflow/jni/: thin protobuf marshal)
                           ▼
-┌──────────────────────────────────────────────────────────┐
+┌───────────────────────────────────────────────────────────┐
 │  C++ Public API (libagentflow) — source of truth          │
 │  core/          Graph, Node, Edge, Runner, State,         │
 │                 Token/Stream/Cancellation                 │
@@ -51,7 +51,7 @@ Most agent frameworks assume a cloud LLM and a server runtime. AgentFlow targets
 │  dynamic/       SchemaRegistry & dynamic_state (protobuf) │
 │  observability/ TraceEvent emitters (JSONL / callback)    │
 │  persist/       Checkpoint reader/writer (explicit resume)│
-└──────┬──────────────────┬──────────────────┬─────────────┘
+└──────┬──────────────────┬──────────────────┬──────────────┘
        ▼                  ▼                  ▼
 ┌──────────────┐  ┌────────────────┐  ┌──────────────────┐
 │  LiteRT-LM   │  │ OpenAI-compat  │  │  MCP (gopher-mcp)│
@@ -127,7 +127,7 @@ an agent to a remote endpoint end to end.
 `//agentflow/skills` loads [Agent Skills](https://agentskills.io): directories with a
 `SKILL.md` containing YAML frontmatter and a Markdown body. `SkillLibrary::Load`
 loads prioritized roots. A host chooses the skills visible to each agent, registers
-the read-only `load_skill` and `read_skill_file` tools from `MakeSkillTools`
+the read-only `find_skill`, `load_skill`, and `read_skill_file` tools from `MakeSkillTools`
 (checking its `StatusOr` before registering), and
 appends `RenderSkillCatalog(...)` after its rendered system prompt. `allowed-tools`
 is parsed but not enforced. Bundled `scripts/` files can be read, but are never
@@ -147,7 +147,7 @@ use skills do not link yaml-cpp.
 | `agentflow/inference/openai/` | OpenAI-compatible backend: message mapping, SSE accumulation, retry, multi-family `tool_history` adaptation |
 | `agentflow/net/` | HTTPS client (asio + BoringSSL) and pure HTTP/1.1 + SSE parsers |
 | `agentflow/tools/` | Tool registry, native-fn tools, MCP client + adapter |
-| `agentflow/skills/` | Agent Skills (`SKILL.md`) parser, `SkillLibrary`, read-only `load_skill` / `read_skill_file` tools |
+| `agentflow/skills/` | Agent Skills (`SKILL.md`) parser, `SkillLibrary`, read-only `find_skill` / `load_skill` / `read_skill_file` tools |
 | `agentflow/dynamic/` | `SchemaRegistry` and dynamic protobuf state helpers (`MakeResumeTarget`, `ParseStateBytes`) |
 | `agentflow/observability/` | Trace-event emitters (JSONL, callback, multi) |
 | `agentflow/persist/` | Checkpoint reader/writer hooks (explicit resume only) |
