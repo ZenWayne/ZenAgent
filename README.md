@@ -39,8 +39,8 @@ Most agent frameworks assume a cloud LLM and a server runtime. AgentFlow targets
 │                 ToolWarmupRule), EventTriageRule          │
 │  nodes/         LlmNode, AgentNode, TeamNode,             │
 │                 RouterNode, AggregatorNode                │
-│  workflow/      WorkflowLoader/Registry/Runner, template  │
-│                 engine, SubAgentRuntime, TaskGraph        │
+│  workflow/      WorkflowLoader, WorkflowRegistry,         │
+│                 BuildAgentNode, SubAgentRuntime, TaskGraph│
 │  inference/     IChatBackend, IDecisionBackend,           │
 │                 ModelCatalog, LiteRtLmChatBackend         │
 │                 openai/  OpenAiChatBackend, SSE,          │
@@ -48,7 +48,7 @@ Most agent frameworks assume a cloud LLM and a server runtime. AgentFlow targets
 │  net/           HTTPS client (asio+BoringSSL), HTTP/SSE   │
 │  tools/         ToolRegistry, McpToolAdapter, NativeFn    │
 │  skills/        SkillLibrary (SKILL.md) + read-only tools │
-│  dynamic/       DynamicState & SchemaRegistry (protobuf)  │
+│  dynamic/       SchemaRegistry & dynamic_state (protobuf) │
 │  observability/ TraceEvent emitters (JSONL / callback)    │
 │  persist/       Checkpoint reader/writer (explicit resume)│
 └──────┬──────────────────┬──────────────────┬─────────────┘
@@ -108,7 +108,7 @@ GLM, MiniMax, OpenRouter, and local Ollama / vLLM / LiteLLM gateways.
 
 ### Inference, runtime & acceleration capabilities
 
-- **System 1 decisions & model arbitration (`IDecisionBackend` + `ModelCatalog`)** — `IDecisionBackend` provides a vendor-agnostic Fail-Open structured decision seam (`kNoul` / `kChoice` / `kScore`, including `GeminiDecisionBackend` with a hard latency budget). `ModelCatalog::ResolveEffectiveModel` enforces deterministic model priority (`user_locked_model > turn_model_override > default_model`) with same-family multimodal vision fallback when images are present.
+- **System 1 decisions & model arbitration (`IDecisionBackend` + `ModelCatalog`)** — `IDecisionBackend` provides a vendor-agnostic Fail-Open structured decision seam (`kNoul` / `kChoice` / `kScore`, including `GeminiDecisionBackend` with a hard latency budget). `ModelCatalog` + `ResolveEffectiveModel` enforces deterministic model priority (`user_locked_model > turn_model_override > default_model`) with same-family multimodal vision fallback when images are present.
 - **Lossless model switching & synthetic tool exchanges** — `IConversation::SetModel(...)` switches the active text model between turns without losing conversation history; `SendOptions` supports single-turn `model_override` and `allow_tools` suppression without mutating sticky defaults. `InjectSyntheticToolExchange(...)` and `AppendToolExchange(...)` / `AppendToolResults(...)` record preloaded or externally executed tool exchanges directly into history while keeping `system_prompt` byte-identical for cloud Prefix KV Cache hits.
 - **Multi-family tool-history adaptation** — `agentflow/inference/openai/tool_history.*` and `message_map.*` handle provider-specific quirks across model families in shared sessions, including DeepSeek `strict_tools` schema handling (scoped to DeepSeek models and cross-family tool-result continuation) and Gemini `thought_signature` round-tripping / cross-family fallback.
 - **Asio 1.30 actor runtime & declarative acceleration** — `agentflow/runtime/` provides a simplified GMP `ActorScheduler` (shared IO worker pool + dedicated `BlockingPool` for synchronous/CPU offload + per-session `ActorStrand`), bounded `SessionMailbox` / `SessionPipeline` with batch draining and backpressure, and `FanOutGather` / `GatherTuple` structured concurrency. Built on top, `agentflow/accelerator/` runs `PreTurnAccelerator` (`ModelRouteRule` + `ToolWarmupRule`, strict Fail-Open) and `EventTriageRule` (`kRunWithTools` / `kRunTextOnly` / `kDefer` with continuation-policy enforcement).
@@ -142,13 +142,13 @@ use skills do not link yaml-cpp.
 | `agentflow/runtime/` | Asio 1.30 simplified GMP `ActorScheduler`, bounded `SessionMailbox` / `SessionPipeline`, `FanOutGather` / `GatherTuple` |
 | `agentflow/accelerator/` | `PreTurnAccelerator` (`ModelRouteRule`, `ToolWarmupRule`) and `EventTriageRule` |
 | `agentflow/nodes/` | Agent / LLM / Team / Router / Aggregator nodes |
-| `agentflow/workflow/` | JSON workflow loader, registry, runner, template engine, `SubAgentRuntime`, `DelegateTool`, `TaskGraph` |
+| `agentflow/workflow/` | JSON workflow loader, registry, `BuildAgentNode` runner, template engine, `SubAgentRuntime`, `MakeDelegateTool`, `TaskGraph` |
 | `agentflow/inference/` | `IChatBackend`, `IDecisionBackend`, `ModelCatalog`, canonical message helpers, LiteRT-LM engine + session + conversation wrappers |
 | `agentflow/inference/openai/` | OpenAI-compatible backend: message mapping, SSE accumulation, retry, multi-family `tool_history` adaptation |
 | `agentflow/net/` | HTTPS client (asio + BoringSSL) and pure HTTP/1.1 + SSE parsers |
 | `agentflow/tools/` | Tool registry, native-fn tools, MCP client + adapter |
 | `agentflow/skills/` | Agent Skills (`SKILL.md`) parser, `SkillLibrary`, read-only `load_skill` / `read_skill_file` tools |
-| `agentflow/dynamic/` | Dynamic protobuf state (`DynamicState`) and `SchemaRegistry` |
+| `agentflow/dynamic/` | `SchemaRegistry` and dynamic protobuf state helpers (`MakeResumeTarget`, `ParseStateBytes`) |
 | `agentflow/observability/` | Trace-event emitters (JSONL, callback, multi) |
 | `agentflow/persist/` | Checkpoint reader/writer hooks (explicit resume only) |
 | `agentflow/jni/` | `SchemaRegistryJni` bridge (C++ + Kotlin) for dynamic protobuf schemas |
@@ -222,7 +222,7 @@ val wf = workflow {
 val reply = wf.run("Say hello.")
 ```
 
-Native build helper: `kotlin/scripts/build_native.sh` runs Bazel and copies `libagentflow_jni.so` into `kotlin/build/libs/native/`.
+Native build helper: `kotlin/scripts/build_native.sh` runs Bazel and copies `libagentflow_jni.so` into `kotlin/build/libs/native/` (for containerized/isolated JNI builds only — do not run directly on a host checkout; see [`docs/dev-rules/build.md`](docs/dev-rules/build.md)).
 
 ## Design decisions
 
