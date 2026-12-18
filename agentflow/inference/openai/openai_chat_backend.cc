@@ -85,6 +85,19 @@ absl::Status ValidateForkableHistory(const std::vector<json>& messages) {
   return absl::OkStatus();
 }
 
+bool ContainsImageUrl(const std::vector<json>& messages) {
+  for (const auto& message : messages) {
+    auto content = message.find("content");
+    if (content == message.end() || !content->is_array()) continue;
+    for (const auto& part : *content) {
+      if (part.is_object() && part.contains("type") && part["type"] == "image_url") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 class OpenAiConversation : public IConversation {
  public:
   OpenAiConversation(OpenAiOptions opts, net::IHttpClient& http,
@@ -155,7 +168,6 @@ class OpenAiConversation : public IConversation {
 
       // image_ref 只存 key；每次发请求前现解析成 URL，只改发出去的副本。
       std::vector<json> wire_storage;
-      const std::vector<json>* wire = &messages_;
       if (auto keys = CollectImageRefKeys(messages_); !keys.empty()) {
         absl::Status fail;
         std::vector<std::string> missing;
@@ -167,7 +179,6 @@ class OpenAiConversation : public IConversation {
             fail = urls.status();
           } else {
             wire_storage = SubstituteImageRefs(messages_, *urls, &missing);
-            wire = &wire_storage;
           }
         }
         if (fail.ok() && !missing.empty()) {
@@ -184,11 +195,27 @@ class OpenAiConversation : public IConversation {
         }
       }
 
-      req.body = BuildRequestBody(effective_model, conv_opts_, *wire,
-                                  /*stream=*/true, opts_.strict_tools,
+      if (wire_storage.empty()) wire_storage = messages_;
+      const bool has_override = !send_opts.model_override.empty();
+      const bool vision = !has_override && !opts_.vision_model.empty() &&
+                          ContainsImageUrl(wire_storage);
+      const ToolHistoryOrigin origin{
+          vision ? opts_.vision_model_family : opts_.model_family,
+          opts_.history_route.empty() ? opts_.base_url : opts_.history_route,
+          has_override ? effective_model
+                       : (vision ? opts_.vision_model : opts_.model)};
+      if (auto status = AdaptToolHistory(origin, wire_storage); !status.ok()) {
+        co_return status;
+      }
+      const bool effective_strict_tools =
+          opts_.strict_tools &&
+          (!has_override || effective_model == opts_.model ||
+           effective_model.rfind("deepseek", 0) == 0);
+      req.body = BuildRequestBody(origin.model, conv_opts_, wire_storage,
+                                  /*stream=*/true, effective_strict_tools,
                                   send_opts.allow_tools);
 
-      StreamAccumulator acc(opts_.provider);
+      StreamAccumulator acc(opts_.provider, origin.family);
       bool emitted = false;
       auto status = co_await http_.PostSse(
           req,
@@ -208,7 +235,10 @@ class OpenAiConversation : public IConversation {
         // HTTP is stateless, unlike the on-device engine.
         auto assistant = ToOpenAiMessages(canonical);
         if (assistant.ok()) {
-          for (auto& m : *assistant) messages_.push_back(std::move(m));
+          for (auto& m : *assistant) {
+            acc.SaveToolHistory(origin, m);
+            messages_.push_back(std::move(m));
+          }
         }
         co_return canonical;
       }
@@ -328,6 +358,41 @@ class OpenAiConversation : public IConversation {
   }
 
   bool SupportsHistoryFork() const override { return true; }
+
+  bool SupportsToolExchange() const override { return true; }
+
+  absl::Status AppendToolExchange(std::string_view call_id, std::string_view name,
+                                  std::string_view arguments_json,
+                                  std::string_view result) override {
+    if (call_id.empty() || name.empty() ||
+        !json::parse(arguments_json, nullptr, false).is_object()) {
+      return absl::InvalidArgumentError("invalid external tool call");
+    }
+    json call = {{"id", std::string(call_id)}, {"type", "function"},
+                 {"function", {{"name", std::string(name)},
+                               {"arguments", std::string(arguments_json)}}}};
+    json reply = {{"role", "tool"}, {"tool_call_id", std::string(call_id)},
+                  {"content", std::string(result)}};
+    for (size_t i = 0; i < messages_.size(); ++i) {
+      const auto& message = messages_[i];
+      if (!message.contains("tool_calls") || !message["tool_calls"].is_array()) continue;
+      for (const auto& existing : message["tool_calls"]) {
+        if (!existing.is_object() || existing.value("id", "") != call_id) continue;
+        if (existing == call && i + 1 < messages_.size() && messages_[i + 1] == reply)
+          return absl::OkStatus();
+        return absl::AlreadyExistsError("tool call id has a different result");
+      }
+    }
+    auto history = messages_;
+    DropDanglingToolCalls(&history);
+    history.push_back({{"role", "assistant"}, {"content", nullptr},
+                       {"tool_calls", json::array({std::move(call)})}});
+    history.push_back(std::move(reply));
+    if (auto status = ValidateForkableHistory(history); !status.ok()) return status;
+    messages_ = std::move(history);
+    sent_ = true;
+    return absl::OkStatus();
+  }
 
   absl::StatusOr<std::string> ExportHistory() const override {
     std::vector<json> out = messages_;
