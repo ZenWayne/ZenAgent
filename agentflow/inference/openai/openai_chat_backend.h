@@ -10,6 +10,7 @@
 #include "agentflow/inference/chat_backend.h"
 #include "agentflow/net/http_client.h"
 #include "agentflow/inference/openai/token_usage.h"
+#include "agentflow/inference/openai/tool_history.h"
 
 namespace agentflow::openai {
 
@@ -25,16 +26,20 @@ struct OpenAiOptions {
   std::string api_key;
   std::string model;
   UsageProvider provider = UsageProvider::kOpenAi;
+  ModelFamily model_family = ModelFamily::kGeneric;
+  std::string vision_model;
+  ModelFamily vision_model_family = ModelFamily::kGeneric;
+  // Logical route identity, so signatures stay within a compatible endpoint/model.
+  // When omitted, the base URL identifies the route.
+  std::string history_route;
 
   // Total attempts, not retries-after-the-first. 1 disables retrying.
   int max_retries = 3;
   std::chrono::milliseconds retry_base_delay{100};
 
-  // DeepSeek strict-mode tool calling (Beta): base_url must point at
-  // ".../beta"; every function in `tools` is emitted with strict:true and a
-  // normalized JSON Schema (all properties required, additionalProperties:
-  // false) so the model emits standard OpenAI tool_calls instead of the
-  // inline-<tool_calls> fallback. No effect on other providers.
+  // Apply DeepSeek beta strict-mode schema rules to compatible tools.
+  // The caller enables this for a compatible endpoint and model, including
+  // the vision override when configured.
   bool strict_tools = false;
 };
 

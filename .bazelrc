@@ -1,5 +1,7 @@
 # .bazelrc
-build --cxxopt=-std=c++20 --host_cxxopt=-std=c++20
+build --cxxopt=-std=c++20
+build --host_cxxopt=-std=c++20
+build --incompatible_strict_action_env
 build --features=layering_check
 
 # ── Module registries ────────────────────────────────────────────────

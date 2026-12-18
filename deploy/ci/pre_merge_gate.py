@@ -808,9 +808,11 @@ def execute_gate(
 
             sleep_fn(cfg.poll_interval_sec)
 
-        # 7. Passed: publish verified tree marker only when full verify ran,
-        # so refs/ci-verified/ci/<tree_sha> strictly certifies full build+test.
-        if classification.run_verify:
+        # 7. Passed: publish verified tree marker only when full verify ran AND
+        # the workflow definition itself was unchanged (`pre_merge` dispatches
+        # `--ref master`, so a modified `.forgejo/workflows/quality.yml` must
+        # still execute once after landing on `master`).
+        if classification.run_verify and ".forgejo/workflows/quality.yml" not in changed_files:
             push_verified_tree_marker(cfg, tree_sha=tree_sha, suite=DEFAULT_SUITE, run_cmd=run_cmd)
         report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
 

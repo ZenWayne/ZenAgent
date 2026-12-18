@@ -26,13 +26,13 @@ class CacheGovernanceTest(unittest.TestCase):
             key2 = cg.compute_cache_key(ws, bazel_version="8.4.2", os_name="linux", arch="x86_64")
             self.assertNotEqual(key1, key2)
 
-    def test_in_workspace_cache_dirs_are_rejected(self) -> None:
+    def test_in_workspace_or_symlinked_repo_cache_rejected_and_disk_cache_retired(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
             scratch = Path(tmp) / "scratch"
             inside_repo = ws / "repo_cache"
-            inside_disk = ws / "disk_cache"
-            for d in (ws, scratch, inside_repo, inside_disk):
+            outside_disk = Path(tmp) / "legacy_disk_cache"
+            for d in (ws, scratch, inside_repo, outside_disk):
                 d.mkdir(parents=True, exist_ok=True)
 
             with mock.patch.object(cg, "disk_usage_stats", return_value=(40, 50)):
@@ -41,12 +41,53 @@ class CacheGovernanceTest(unittest.TestCase):
                     scratch=scratch,
                     bazel_version="8.4.2",
                     repo_cache_dir=str(inside_repo),
-                    disk_cache_dir=str(inside_disk),
+                    disk_cache_dir=str(outside_disk),
                 )
             self.assertTrue(res["preflight_ok"])
             self.assertEqual(res["repository_cache"], "")
             self.assertEqual(res["disk_cache"], "")
-            self.assertEqual(len(res["warnings"]), 2)
+            self.assertTrue(any("retired" in w for w in res["warnings"]))
+            self.assertTrue(any("CI_BAZEL_REPO_CACHE_DIR" in w for w in res["warnings"]))
+
+    def test_repo_cache_auto_created_and_lru_pruned_at_warn_watermark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            scratch = Path(tmp) / "scratch"
+            repo_cache = Path(tmp) / "mount" / "bazel-repo-cache"
+            ws.mkdir()
+            scratch.mkdir()
+
+            with mock.patch.object(cg, "disk_usage_stats", return_value=(86, 32)):
+                res_init = cg.evaluate_cache_and_watermark(
+                    workspace=ws,
+                    scratch=scratch,
+                    bazel_version="8.4.2",
+                    repo_cache_dir=str(repo_cache),
+                    repo_cache_max_mib=2,
+                )
+            self.assertTrue(res_init["preflight_ok"])
+            self.assertEqual(res_init["repository_cache"], str(repo_cache.resolve()))
+            self.assertEqual(res_init["disk_cache"], "")
+
+            old_f = repo_cache / "old.tar.gz"
+            new_f = repo_cache / "new.tar.gz"
+            old_f.write_bytes(b"a" * (800 * 1024))
+            new_f.write_bytes(b"b" * (800 * 1024))
+            os.utime(old_f, (1000, 1000))
+            os.utime(new_f, (2000, 2000))
+
+            # At 86% >= 80% warn_percent, 2 MiB quota halves to 1 MiB -> old_f evicted.
+            with mock.patch.object(cg, "disk_usage_stats", return_value=(86, 32)):
+                res_pruned = cg.evaluate_cache_and_watermark(
+                    workspace=ws,
+                    scratch=scratch,
+                    bazel_version="8.4.2",
+                    repo_cache_dir=str(repo_cache),
+                    repo_cache_max_mib=2,
+                )
+            self.assertEqual(res_pruned["pruned_files"], 1)
+            self.assertFalse(old_f.exists())
+            self.assertTrue(new_f.exists())
 
     def test_lru_pruning_evicts_oldest_files_first(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -68,27 +109,13 @@ class CacheGovernanceTest(unittest.TestCase):
             self.assertFalse(mid_f.exists())
             self.assertTrue(new_f.exists())
 
-    def test_hard_watermark_disables_persistent_disk_cache_and_fails_when_free_low(self) -> None:
+    def test_hard_watermark_fails_closed_when_free_space_below_safety_floor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
             scratch = Path(tmp) / "scratch"
-            disk_cache = Path(tmp) / "disk_cache"
-            for d in (ws, scratch, disk_cache):
-                d.mkdir()
+            ws.mkdir()
+            scratch.mkdir()
 
-            # 85% used with ample free space (40 GiB): preflight passes with warning, disk cache disabled.
-            with mock.patch.object(cg, "disk_usage_stats", return_value=(85, 40)):
-                res_ample = cg.evaluate_cache_and_watermark(
-                    workspace=ws,
-                    scratch=scratch,
-                    bazel_version="8.4.2",
-                    disk_cache_dir=str(disk_cache),
-                )
-            self.assertTrue(res_ample["preflight_ok"])
-            self.assertEqual(res_ample["disk_cache"], "")
-            self.assertTrue(any("85%" in w for w in res_ample["warnings"]))
-
-            # 85% used with critically low free space (8 GiB < 12 GiB): fails closed.
             with mock.patch.object(cg, "disk_usage_stats", return_value=(85, 8)):
                 res_low = cg.evaluate_cache_and_watermark(
                     workspace=ws,
@@ -97,31 +124,7 @@ class CacheGovernanceTest(unittest.TestCase):
                     min_disk_gib=6,
                 )
             self.assertFalse(res_low["preflight_ok"])
-            self.assertIn("85%", res_low["fail_reason"])
-
-    def test_separate_cache_pvc_watermark_triggers_prune_and_disable(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp) / "ws"
-            scratch = Path(tmp) / "scratch"
-            disk_cache = Path(tmp) / "disk_cache"
-            for d in (ws, scratch, disk_cache):
-                d.mkdir()
-
-            def fake_stats(path: Path) -> tuple[int, int]:
-                if path.resolve() == disk_cache.resolve():
-                    return (90, 5)
-                return (40, 50)
-
-            with mock.patch.object(cg, "disk_usage_stats", side_effect=fake_stats):
-                res = cg.evaluate_cache_and_watermark(
-                    workspace=ws,
-                    scratch=scratch,
-                    bazel_version="8.4.2",
-                    disk_cache_dir=str(disk_cache),
-                )
-            self.assertTrue(res["preflight_ok"])
-            self.assertEqual(res["disk_cache"], "")
-            self.assertTrue(any("cache=90%" in w for w in res["warnings"]))
+            self.assertIn("85%", str(res_low["fail_reason"]))
 
 
 if __name__ == "__main__":

@@ -44,11 +44,11 @@ Bazel 的运行预算必须装进 3 GiB：`--jobs=2`、`--local_resources=memory
 
 ## 任务镜像
 
-`deploy/ci/Containerfile` → `localhost/zen-ci:ubuntu24.04-bazel8.4.2`。
+主构建镜像使用 K3s 本机 Registry 预烘焙的三仓统一 C++ 工具链镜像 `127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2`（集群内地址 `registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2`；本地回退构建定义见 `deploy/ci/Containerfile`）：
 
-- 基础：`docker.io/library/ubuntu:24.04`。
-- 工具链：`g++`/`make`/`patch`（`.bazelrc` 与 rules_cc 的宿主 C++20 工具链）、`git`（`git_override` protobuf、子模块相关 checkout）、`zlib1g-dev`（protobuf）、`python3`（配置与结果核验）、`openjdk-21-jdk-headless`（`//agentflow/jni` 的 Kotlin 目标需要 `@local_jdk`）。
-- Node 24.22.3（官方 tarball + sha256）：Forgejo 用 `node` 执行 `actions/checkout@v4` 与 `actions/upload-artifact@v3`，镜像里没有 `node` 会让 job 在 checkout 阶段以 exit 127 立刻失败。
+- 基础：Ubuntu 24.04 + 确定性 `/opt/zen-ci-toolchain/{packages.txt,cxx-abi-inputs.txt,cxx-abi.sha256}`。
+- 工具链：`g++`/`gcc`/`libc6-dev`/`binutils`/`make`/`patch`（`.bazelrc` 与 `rules_cc 0.2.18` 的宿主 C++20 工具链）、`git`、`zlib1g-dev`、`python3`、`lcov`、`tini`、`openjdk-21-jdk-headless`（`@local_jdk` 与 `keytool`）。
+- Node 24：供 Forgejo Actions 执行 `actions/upload-artifact@v3`。
 
 工作流不用 `actions/checkout`，改用普通 `git clone` + `git fetch`（见下）。原因：仓库里的 `edge-agent-workspace`、`rig` 是 gitlink，长期没有对应 `.gitmodules` 条目，`actions/checkout` 收尾时无条件执行 `git submodule foreach --recursive`，会以 `fatal: No url found for submodule path` 退出 128，job 在第一步就失败。
 
@@ -112,12 +112,17 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 
 ## 缓存策略
 
-默认不共享 Bazel 编译缓存、不复用 `bazel-out`：每次运行使用容器内私有 `--output_user_root`，测试强制 `--nocache_test_results`；`proxy-bazelrc.sh` 统一注入 JVM 下载连接/读取超时（来源 `bazel-ci-config.json`）。
+每次运行仍使用容器内私有 `--output_user_root`，单测始终强制 `--nocache_test_results` 与 `--modify_execution_info=^TestRunner$=+no-cache`（绝不缓存或从远端读取测试运行结果）；15 GiB 本地 `--disk_cache` 已彻底退役（`checks.sh` 显式传 `--disk_cache=`）。
 
-**分层缓存与磁盘水位治理（`deploy/ci/cache_governance.py`，默认关闭，显式开关控制，禁止污染工作区）**：
-- 依赖下载缓存（长生命周期）：配置工作区外目录 `CI_BAZEL_REPO_CACHE_DIR` 时，`checks.sh` 自动附加 `--repository_cache`，仅加速外部依赖下载；
-- 构建产物缓存（可重建，四要素键隔离）：配置工作区外可写目录 `CI_BAZEL_DISK_CACHE_DIR` 时，按 `zen-<os>-<arch>-bazel<version>-<lockfile_sha12>` 隔离 `--disk_cache`，测试阶段仍强制 `--nocache_test_results` 与真实 GTest XML 核验；
-- 磁盘 80%/85% 水位裁剪：达到 `disk_warn_percent`（80%）或超出 `disk_cache_max_mib`（15360 MiB）时自动按 mtime LRU 淘汰旧缓存文件；达到 `disk_hard_limit_percent`（85%）红线时停止向持久构建缓存写入，若同时低于双倍最低可用空间安全线（`min_disk_gib * 2`）则预检直接 Fail-Closed。
+1. **三仓 Action Key 对齐**：
+   - `MODULE.bazel` 固定 `rules_cc 0.2.18`，`.bazelversion` 固定 `8.4.2`；
+   - `.bazelrc` 固定 `build --cxxopt=-std=c++20 --host_cxxopt=-std=c++20 --incompatible_strict_action_env --features=layering_check`，确保 `@com_google_protobuf`、`@abseil-cpp`、`@boringssl`、`@googletest` 与 `//agentflow/...` 在三仓之间产出一致的 Action Hash。
+2. **K3s `vm-local-infra/zen-bazel-cache` 共享远端编译缓存（`deploy/ci/bazel_remote_cache.py`）**：
+   - 校验运行时 `dpkg-query` 清单与 `/opt/zen-ci-toolchain/packages.txt` 一致后，读取 `/opt/zen-ci-toolchain/cxx-abi.sha256` 构建 `/zen-linux-amd64-<cxx_abi_sha256>` 缓存端点；
+   - **CI 读写分离**：`quality.yml` 的 `verify` 启用 `enable-openid-connect: true` 连接 `https://host.containers.internal:30843`（K3s Pod 内默认 `:8443`）；仅受保护 `master`/`main` push 与经 `refs/pre-merge/pr-*` 校验的 Merge Queue `pre_merge` 队头启用 `--remote_upload_local_results=true`，其余 PR/分支运行锁定只读并发送无效字节 `PUT` 探针断言 Envoy 返回 `HTTP 403`；
+   - **本地容器只读复用**：`deploy/ci/reproduce.py` 检测到宿主机 `~/.config/zen-cache/{ca.pem,readonly.header}` 时只读挂入 `/run/zen-cache` 连接 `https://127.0.0.1:30843`（强制只读 + `403` 探针），零投毒风险。
+3. **共享 `--repository_cache`（`deploy/ci/cache_governance.py`）**：
+   - 工作流默认挂载受管命名卷 `baton-ci-bazel-repo-cache:/ci-repo-cache`（`CI_BAZEL_REPO_CACHE_DIR=/ci-repo-cache/bazel-repo-cache`），仅缓存外部依赖源码压缩包，配额上限 2048 MiB（磁盘达 80% 警戒线时自动按 mtime LRU 裁剪至 1024 MiB）。
 
 ## 不做的检查
 

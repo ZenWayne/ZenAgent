@@ -46,7 +46,7 @@ port=${BASH_REMATCH[2]}
     printf 'startup --host_jvm_args=-D%s.proxyHost=%s\n' "$scheme" "$host"
     printf 'startup --host_jvm_args=-D%s.proxyPort=%s\n' "$scheme" "$port"
   done
-  printf 'startup --host_jvm_args=-Dhttp.nonProxyHosts=localhost|127.0.0.1|[::1]\n'
+  printf 'startup --host_jvm_args=-Dhttp.nonProxyHosts=localhost|127.0.0.1|[::1]|host.containers.internal|zen-bazel-cache|*.vm-local-infra|*.svc|*.cluster.local\n'
 } >>"$output"
 
 echo "ci proxy: Bazel JVM uses $host:$port (timeouts=${connect_timeout_ms}/${read_timeout_ms}ms)"
