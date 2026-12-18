@@ -7,6 +7,7 @@
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/as_tuple.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -36,6 +37,8 @@ class FakeHttpClient : public net::IHttpClient {
   std::vector<net::HttpRequest> seen;
   std::vector<Canned> canned;
   std::size_t next = 0;
+  std::chrono::milliseconds post_delay{0};
+  std::size_t delay_on_request_index = static_cast<std::size_t>(-1);
   std::vector<net::HttpRequest> gets;
   std::function<asio::awaitable<absl::Status>(const net::SseEventHandler&,
       const CancelToken&, net::HttpResponseHead*)> on_get;
@@ -55,7 +58,13 @@ class FakeHttpClient : public net::IHttpClient {
   asio::awaitable<absl::StatusOr<std::string>> Post(
       net::HttpRequest req, const CancelToken& cancel,
       net::HttpResponseHead* out_head) override {
+    const std::size_t req_index = seen.size();
     seen.push_back(req);
+    if (post_delay.count() > 0 && req_index == delay_on_request_index) {
+      asio::steady_timer timer(co_await asio::this_coro::executor, post_delay);
+      auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+      if (ec) co_return absl::UnavailableError("fake: post aborted");
+    }
     if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
     if (next >= canned.size()) {
       co_return absl::InternalError("fake: no canned response left");
@@ -734,6 +743,70 @@ TEST(McpHttpClient, ToolsCallPropagatesTraceHeadersAndLogsFailure) {
   EXPECT_EQ(it->at("turn_id"), "turn_mcp_1");
   EXPECT_EQ(it->at("trace_id"), "0123456789abcdef0123456789abcdef");
   EXPECT_EQ(it->at("timed_out"), false);
+}
+
+TEST(McpHttpClient, AdapterTimeoutOverRealMcpClientEmitsSingleTimedOutLog) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_TO"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+  fake->post_delay = std::chrono::milliseconds(200);
+  fake->delay_on_request_index = 2;  // tools/call request
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  McpCallContext ctx;
+  ctx.session_id = "sess_to_real";
+  ctx.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  ctx.trace_context.req_id = "req_to_real";
+  ctx.trace_context.turn_id = "turn_to_real";
+
+  ToolSchema schema{.name = "slow_render", .description = "d", .params_json_schema = "{}"};
+  auto adapter =
+      std::make_shared<McpToolAdapter>(client, "slow_render", schema,
+                                       std::chrono::milliseconds(20))
+          ->WithCallContext(ctx);
+
+  std::string out;
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        out = co_await adapter->Invoke("{}", "call_to_real_1", CancelToken{});
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  const json parsed_out = json::parse(out);
+  EXPECT_TRUE(parsed_out.value("isError", false));
+
+  std::vector<json> call_failed_logs;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "mcp.call_failed") {
+      call_failed_logs.push_back(j);
+    }
+  }
+  ASSERT_EQ(call_failed_logs.size(), 1u);
+  EXPECT_EQ(call_failed_logs[0].at("level"), "error");
+  EXPECT_EQ(call_failed_logs[0].at("tool"), "slow_render");
+  EXPECT_EQ(call_failed_logs[0].at("tool_call_id"), "call_to_real_1");
+  EXPECT_EQ(call_failed_logs[0].at("timed_out"), true);
+  EXPECT_EQ(call_failed_logs[0].at("timeout_ms"), 20);
+  EXPECT_EQ(call_failed_logs[0].at("status_code"), "DEADLINE_EXCEEDED");
 }
 
 }  // namespace

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <asio/as_tuple.hpp>
+#include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/experimental/channel.hpp>
@@ -30,6 +31,7 @@
 #include <asio/read_until.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <nlohmann/json.hpp>
@@ -188,7 +190,12 @@ class McpClient::Impl
     };
 
     if (auto s = co_await EnsureReady(); !s.ok()) {
-      log_call_failed(s);
+      const bool coro_cancelled =
+          (co_await asio::this_coro::cancellation_state).cancelled() !=
+          asio::cancellation_type::none;
+      if (!coro_cancelled || cancel.IsCancelled()) {
+        log_call_failed(s);
+      }
       co_return s;
     }
 
@@ -208,7 +215,12 @@ class McpClient::Impl
     auto result = co_await SendRequest("tools/call", std::move(params), cancel,
                                        context);
     if (!result.ok()) {
-      log_call_failed(result.status());
+      const bool coro_cancelled =
+          (co_await asio::this_coro::cancellation_state).cancelled() !=
+          asio::cancellation_type::none;
+      if (!coro_cancelled || cancel.IsCancelled()) {
+        log_call_failed(result.status());
+      }
       co_return result.status();
     }
     co_return result->dump();
