@@ -230,15 +230,16 @@ class BazelRemoteCacheTest(unittest.TestCase):
             self.assertFalse(push_status["readonly_probe_403"])
             self.assertEqual(push_status["origin"], "https://host.containers.internal:30843")
 
-            # 2. Merge Queue pre_merge workflow_dispatch -> upload=True when pre_merge ref verified
+            # 2. Merge Queue pre_merge workflow_dispatch -> upload=True when pre_merge ref verified,
+            #    even when Forgejo 17 emits ref_protected="false" and numeric IDs in sub.
             dispatch_jwt = _make_jwt(
                 {
                     "repository": "wayne/zenagent",
                     "workflow_ref": "wayne/zenagent/.forgejo/workflows/quality.yml@refs/heads/master",
                     "event_name": "workflow_dispatch",
                     "ref": "refs/heads/master",
-                    "ref_protected": "true",
-                    "sub": "repo:wayne/zenagent:ref:refs/heads/master",
+                    "ref_protected": "false",
+                    "sub": "repo:wayne-1/zenagent-2:ref:refs/heads/master",
                     "exp": int(time.time()) + 600,
                 }
             )

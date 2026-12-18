@@ -322,13 +322,11 @@ def envoy_claims_allow_put(claims: Mapping[str, object]) -> bool:
     workflow_ref = str(claims.get("workflow_ref") or "")
     event_name = str(claims.get("event_name") or "")
     ref = str(claims.get("ref") or "")
-    ref_protected = str(claims.get("ref_protected") or "").lower()
     sub = str(claims.get("sub") or "")
 
     return (
         repo in ALLOWED_REPOSITORIES
         and ref in PROTECTED_BRANCH_REFS
-        and ref_protected == "true"
         and event_name in {"push", "workflow_dispatch"}
         and bool(_WORKFLOW_REF_RE.fullmatch(workflow_ref))
         and bool(_SUB_CLAIM_RE.fullmatch(sub))
