@@ -38,8 +38,10 @@ class StreamAccumulator {
   void SaveToolHistory(const ToolHistoryOrigin& origin,
                        nlohmann::json& assistant) const;
 
-  long long input_tokens() const { return input_tokens_; }
-  long long output_tokens() const { return output_tokens_; }
+  long long input_tokens() const { return usage_.input_tokens; }
+  long long output_tokens() const { return usage_.output_tokens; }
+  long long cached_input_tokens() const { return usage_.cached_input_tokens; }
+  const TokenUsage& usage() const { return usage_; }
   const std::string& finish_reason() const { return finish_reason_; }
   const std::string& served_model() const { return model_; }
 
@@ -68,11 +70,11 @@ class StreamAccumulator {
   std::string reasoning_;
   // Keyed by the stream's `index` so parallel calls stay separate and ordered.
   std::map<int, PartialCall> calls_;
-  // Token usage for billing. With stream_options.include_usage the provider
-  // sends it on the last frame (whose choices array is empty). 0/0 means none
-  // was received, and Canonical() then omits the usage key.
-  long long input_tokens_ = 0;
-  long long output_tokens_ = 0;
+  // Token usage for billing and prompt-cache observability. With
+  // stream_options.include_usage the provider sends it on the last frame
+  // (whose choices array is empty). All zeros means none was received, and
+  // Canonical() then omits the usage key.
+  TokenUsage usage_;
   // The model the provider says it served (top-level "model" of the frames),
   // which can differ from the requested one; empty when none was sent.
   std::string model_;

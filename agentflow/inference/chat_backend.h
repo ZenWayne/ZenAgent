@@ -70,6 +70,11 @@ struct ChatConversationOptions {
   // Optional conversation-level trace context (e.g. session_id, user_id).
   // Per-turn SendOptions::trace_context overrides any overlapping fields.
   observability::RequestTraceContext trace_context;
+
+  // Optional stable session key for Prompt Cache affinity (header /
+  // prompt_cache_key). When empty, remote backends fall back to
+  // trace_context.session_id if available. Never injected into prompt prefix.
+  std::string prompt_cache_key;
 };
 
 // Single-turn request overrides applied ONLY to one SendAsync invocation.

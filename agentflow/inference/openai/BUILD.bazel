@@ -42,10 +42,25 @@ cc_library(
 )
 
 cc_library(
+    name = "context_compactor",
+    srcs = ["context_compactor.cc"],
+    hdrs = ["context_compactor.h"],
+    deps = [
+        ":message_map",
+        "//agentflow/observability:json_log",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "openai_chat_backend",
     srcs = ["openai_chat_backend.cc"],
     hdrs = ["openai_chat_backend.h"],
     deps = [
+        ":context_compactor",
         ":message_map",
         ":stream_accumulator",
         ":token_usage",

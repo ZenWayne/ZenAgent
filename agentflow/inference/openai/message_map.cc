@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <unordered_set>
 
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
@@ -278,6 +279,49 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
   }
 }
 
+absl::Status ValidateForkableHistory(const std::vector<nlohmann::json>& messages) {
+  std::unordered_set<std::string> open_calls;
+  bool first = true;
+  for (const auto& m : messages) {
+    if (!m.is_object()) {
+      return absl::InvalidArgumentError("history message is not an object");
+    }
+    const std::string role = m.value("role", std::string());
+    if (first && role == "tool") {
+      return absl::InvalidArgumentError("history starts with a tool result");
+    }
+    if (role == "assistant") {
+      // A new assistant turn may only start after every earlier call was
+      // answered; providers reject anything else.
+      if (!open_calls.empty()) {
+        return absl::InvalidArgumentError("history has an unanswered tool call");
+      }
+      if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+        for (const auto& c : m["tool_calls"]) {
+          if (!c.is_object() || !c.contains("id") || !c["id"].is_string()) {
+            continue;
+          }
+          const auto& id = c["id"].get_ref<const std::string&>();
+          if (!id.empty()) open_calls.insert(id);
+        }
+      }
+    } else if (role == "tool") {
+      const std::string id = m.value("tool_call_id", std::string());
+      if (open_calls.erase(id) == 0) {
+        return absl::InvalidArgumentError(
+            "history has a tool result with no matching call");
+      }
+    } else if (role == "user" && !open_calls.empty()) {
+      return absl::InvalidArgumentError("history has an unanswered tool call");
+    }
+    first = false;
+  }
+  if (!open_calls.empty()) {
+    return absl::InvalidArgumentError("history has an unanswered tool call");
+  }
+  return absl::OkStatus();
+}
+
 // DeepSeek strict-mode normalization — family-specialized tool passing.
 // Per https://api-docs.deepseek.com/zh-cn/guides/tool_calls#strict-模式beta:
 //   every object's properties must ALL be `required` and `additionalProperties
@@ -361,7 +405,8 @@ std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
                               bool stream, bool strict_tools,
-                              bool allow_tools) {
+                              bool allow_tools,
+                              std::string_view prompt_cache_key) {
   json body;
   body["model"] = std::string(model);
   body["messages"] = messages;
@@ -370,6 +415,9 @@ std::string BuildRequestBody(std::string_view model,
   // carries it; a stream only does when asked via include_usage.
   if (stream) body["stream_options"] = {{"include_usage", true}};
   if (opts.max_output_tokens > 0) body["max_tokens"] = opts.max_output_tokens;
+  if (!prompt_cache_key.empty()) {
+    body["prompt_cache_key"] = std::string(prompt_cache_key);
+  }
 
   if (allow_tools) {
     json tools = json::parse(opts.tools_json, nullptr, false);
@@ -430,14 +478,14 @@ absl::StatusOr<std::string> ResponseToCanonical(
   }
   // Same canonical usage shape as StreamAccumulator, for billing.
   if (resp.contains("usage") && resp["usage"].is_object()) {
-    const json& u = resp["usage"];
-    long long in = 0, out_tokens = 0;
-    if (u.contains("prompt_tokens") && ValidTokenCount(u["prompt_tokens"])) {
-      in = u["prompt_tokens"].get<long long>();
-    }
-    if (auto output = OutputTokenCount(u, provider)) out_tokens = *output;
-    if (in > 0 || out_tokens > 0) {
-      out["usage"] = {{"input_tokens", in}, {"output_tokens", out_tokens}};
+    const TokenUsage parsed = ParseTokenUsage(resp["usage"], provider);
+    if (!parsed.empty()) {
+      json u = {{"input_tokens", parsed.input_tokens},
+                {"output_tokens", parsed.output_tokens}};
+      if (parsed.cached_input_tokens > 0) {
+        u["cached_input_tokens"] = parsed.cached_input_tokens;
+      }
+      out["usage"] = std::move(u);
     }
   }
   return out.dump();

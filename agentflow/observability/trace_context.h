@@ -166,29 +166,40 @@ struct RequestTraceContext {
     if (!tool_call_id.empty()) out["tool_call_id"] = tool_call_id;
   }
 
+  static bool IsValidHeaderName(std::string_view name) {
+    if (name.empty()) return false;
+    for (unsigned char c : name) {
+      if (c <= 0x20 || c >= 0x7f || c == ':') return false;
+    }
+    return true;
+  }
+
+  // Appends a single HTTP header when `name` is a valid header token, `value`
+  // is header-safe, and no case-insensitive duplicate already exists.
+  static void AppendHeaderIfAbsent(
+      std::vector<std::pair<std::string, std::string>>& headers,
+      std::string_view name, std::string_view value) {
+    if (!IsValidHeaderName(name) || !IsSafeHeaderValue(value)) return;
+    const std::string want = ToLowerAscii(name);
+    const bool exists = std::any_of(
+        headers.begin(), headers.end(),
+        [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
+    if (!exists) {
+      headers.emplace_back(std::string(name), std::string(value));
+    }
+  }
+
   // Appends non-empty outbound HTTP trace headers (`X-Request-Id`,
   // `traceparent`, `X-Turn-Id`, and optionally `X-Tool-Call-Id`) without
   // duplicating headers already present (case-insensitive).
   void AppendHttpHeaders(
       std::vector<std::pair<std::string, std::string>>& headers,
       bool include_tool_call_id = false) const {
-    auto append_if_absent = [&](std::string_view name,
-                                std::string_view value) {
-      if (!IsSafeHeaderValue(value)) return;
-      const std::string want = ToLowerAscii(name);
-      const bool exists = std::any_of(
-          headers.begin(), headers.end(),
-          [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
-      if (!exists) {
-        headers.emplace_back(std::string(name), std::string(value));
-      }
-    };
-
-    append_if_absent("X-Request-Id", req_id);
-    append_if_absent("traceparent", EffectiveTraceparent());
-    append_if_absent("X-Turn-Id", turn_id);
+    AppendHeaderIfAbsent(headers, "X-Request-Id", req_id);
+    AppendHeaderIfAbsent(headers, "traceparent", EffectiveTraceparent());
+    AppendHeaderIfAbsent(headers, "X-Turn-Id", turn_id);
     if (include_tool_call_id) {
-      append_if_absent("X-Tool-Call-Id", tool_call_id);
+      AppendHeaderIfAbsent(headers, "X-Tool-Call-Id", tool_call_id);
     }
   }
 };

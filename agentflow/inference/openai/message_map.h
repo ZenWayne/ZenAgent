@@ -58,14 +58,23 @@ void RepairToolCallPairing(std::vector<nlohmann::json>* messages);
 // message. Earlier complete pairs are kept.
 void DropDanglingToolCalls(std::vector<nlohmann::json>* messages);
 
+// Validates that `messages` is a legal OpenAI conversation prefix: every tool
+// result answers an open tool call, no call is left unanswered, and history
+// never starts with a tool result.
+absl::Status ValidateForkableHistory(
+    const std::vector<nlohmann::json>& messages);
+
 // Builds the request body. `opts.tools_json` is already the OpenAI tools shape
 // (AgentNode::BuildToolsJson emits it), so it is passed through verbatim; an
-// empty array (or `allow_tools == false`) omits `tools` entirely.
+// empty array (or `allow_tools == false`) omits `tools` entirely. When
+// `prompt_cache_key` is non-empty, sets top-level `"prompt_cache_key"` without
+// mutating the prefix messages.
 std::string BuildRequestBody(std::string_view model,
                               const ChatConversationOptions& opts,
                               const std::vector<nlohmann::json>& messages,
                               bool stream, bool strict_tools = false,
-                              bool allow_tools = true);
+                              bool allow_tools = true,
+                              std::string_view prompt_cache_key = {});
 
 // Converts a NON-streaming /v1/chat/completions response body into canonical
 // assistant JSON. (The streaming path uses StreamAccumulator instead.)

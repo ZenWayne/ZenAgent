@@ -8,11 +8,26 @@
 #include <string_view>
 
 #include "agentflow/inference/chat_backend.h"
+#include "agentflow/inference/openai/context_compactor.h"
 #include "agentflow/net/http_client.h"
 #include "agentflow/inference/openai/token_usage.h"
 #include "agentflow/inference/openai/tool_history.h"
 
 namespace agentflow::openai {
+
+// Per-provider/model capability switches for Prompt Cache session affinity.
+// Both flags default to false so endpoints that reject unknown headers or
+// top-level body fields remain unaffected.
+struct PromptCacheOptions {
+  // Propagate the stable session key via an HTTP header (default:
+  // "x-session-affinity"), reusing RequestTraceContext header validation.
+  bool send_affinity_header = false;
+  std::string affinity_header_name = "x-session-affinity";
+
+  // Propagate the stable session key in the JSON request body as top-level
+  // `"prompt_cache_key"` without altering prefix messages.
+  bool send_prompt_cache_key = false;
+};
 
 struct OpenAiOptions {
   // Without a trailing slash; "/chat/completions" is appended.
@@ -41,6 +56,15 @@ struct OpenAiOptions {
   // The caller enables this for a compatible endpoint and model, including
   // the vision override when configured.
   bool strict_tools = false;
+
+  // Prompt Cache session affinity propagation options.
+  PromptCacheOptions prompt_cache;
+
+  // Soft-threshold context compaction configuration (disabled by default when
+  // max_context_tokens == 0).
+  ContextCompactionConfig context_compaction;
+  HistoryArchiveCallback history_archive_callback;
+  SummaryGenerator summary_generator;
 };
 
 // IChatBackend over an OpenAI-compatible /v1/chat/completions endpoint.
