@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/tools/mcp_client_pool.h
 #ifndef AGENTFLOW_TOOLS_MCP_CLIENT_POOL_H_
 #define AGENTFLOW_TOOLS_MCP_CLIENT_POOL_H_

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/remote-llm/main.cc
 //
 // Runs one agent against an OpenAI-compatible endpoint. The workflow

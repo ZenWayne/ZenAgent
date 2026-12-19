@@ -1,3 +1,6 @@
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 # cmake/Dependencies.cmake
 include(FetchContent)
 set(FETCHCONTENT_QUIET OFF)

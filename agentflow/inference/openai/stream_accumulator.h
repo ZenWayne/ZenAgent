@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/openai/stream_accumulator.h
 #ifndef AGENTFLOW_INFERENCE_OPENAI_STREAM_ACCUMULATOR_H_
 #define AGENTFLOW_INFERENCE_OPENAI_STREAM_ACCUMULATOR_H_

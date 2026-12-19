@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/deep-search/tavily_tools.h
 #ifndef EXAMPLES_DEEP_SEARCH_TAVILY_TOOLS_H_
 #define EXAMPLES_DEEP_SEARCH_TAVILY_TOOLS_H_

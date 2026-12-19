@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/nodes/llm_node_test.cc
 //
 // Ctor-validation only in this file. A real-LLM smoke would need MODEL_PATH

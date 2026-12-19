@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // Loads skills from ordered roots. Later roots have higher priority.
 #ifndef AGENTFLOW_SKILLS_SKILL_LIBRARY_H_
 #define AGENTFLOW_SKILLS_SKILL_LIBRARY_H_

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/observability/callback_event_emitter_test.cc
 #include "agentflow/observability/callback_event_emitter.h"
 

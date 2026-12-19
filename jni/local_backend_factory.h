@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // jni/local_backend_factory.h
 //
 // Factory seam isolating on-device LiteRT-LM engine creation from JNI glue.

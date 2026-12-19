@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/core/state.h
 #ifndef AGENTFLOW_CORE_STATE_H_
 #define AGENTFLOW_CORE_STATE_H_

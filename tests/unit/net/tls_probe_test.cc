@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/net/tls_probe_test.cc
 //
 // Decides how HttpsClient talks TLS (design spec §4.1).

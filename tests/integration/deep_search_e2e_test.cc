@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/integration/deep_search_e2e_test.cc
 //
 // Opt-in end-to-end check: the deep-search workflow against a real cloud

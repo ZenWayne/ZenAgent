@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 package com.google.ai.edge.agentflow.schema
 
 import com.squareup.wire.schema.Location

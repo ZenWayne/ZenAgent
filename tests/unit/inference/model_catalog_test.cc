@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/model_catalog_test.cc
 #include "agentflow/inference/model_catalog.h"
 

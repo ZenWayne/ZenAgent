@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/tools/mcp_client_pool.cc
 #include "agentflow/tools/mcp_client_pool.h"
 

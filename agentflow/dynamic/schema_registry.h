@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/dynamic/schema_registry.h
 #ifndef AGENTFLOW_DYNAMIC_SCHEMA_REGISTRY_H_
 #define AGENTFLOW_DYNAMIC_SCHEMA_REGISTRY_H_

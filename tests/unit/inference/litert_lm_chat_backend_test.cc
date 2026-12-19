@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/litert_lm_chat_backend_test.cc
 //
 // End-to-end decode needs a real engine, so that case requires MODEL_PATH and

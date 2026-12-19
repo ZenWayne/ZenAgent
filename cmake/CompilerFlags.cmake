@@ -1,3 +1,6 @@
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 # cmake/CompilerFlags.cmake
 #
 # Sets the C++ standard and warning flags on a target. Despite the historical

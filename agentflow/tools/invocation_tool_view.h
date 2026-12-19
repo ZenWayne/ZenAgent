@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef AGENTFLOW_TOOLS_INVOCATION_TOOL_VIEW_H_
 #define AGENTFLOW_TOOLS_INVOCATION_TOOL_VIEW_H_
 

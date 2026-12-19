@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 #
 # build_jni_arm64.sh — Build the agentflow JNI shared library for Android
 # arm64-v8a via Bazel, optionally strip static symbols in release mode, verify

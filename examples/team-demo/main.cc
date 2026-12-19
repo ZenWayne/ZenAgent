@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/team-demo/main.cc
 //
 // P4 demo: a two-step graph that shows TeamNode's StateRouter and

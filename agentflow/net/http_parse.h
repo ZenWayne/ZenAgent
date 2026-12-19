@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/net/http_parse.h
 //
 // Pure HTTP/1.1 and SSE parsing. No sockets, no TLS, no io_context — every

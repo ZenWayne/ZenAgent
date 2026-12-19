@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/chat_backend_test.cc
 #include "agentflow/inference/chat_backend.h"
 

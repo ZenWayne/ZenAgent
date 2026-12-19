@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/chat_backend.h
 #ifndef AGENTFLOW_INFERENCE_CHAT_BACKEND_H_
 #define AGENTFLOW_INFERENCE_CHAT_BACKEND_H_

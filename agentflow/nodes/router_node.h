@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/nodes/router_node.h
 #ifndef AGENTFLOW_NODES_ROUTER_NODE_H_
 #define AGENTFLOW_NODES_ROUTER_NODE_H_

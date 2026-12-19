@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 """Minimal MCP streamable-HTTP server for the smoke test. Stdlib only.
 
 Mirrors what FastMCP actually does (verified against video-maker-mcp):

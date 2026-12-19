@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // jni/device_load_check.cc
 //
 // Proves libagentflow_jni.so actually loads on a real Android device and

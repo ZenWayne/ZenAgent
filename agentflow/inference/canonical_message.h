@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/canonical_message.h
 //
 // Pure helpers over the canonical assistant-message shape. No engine, no

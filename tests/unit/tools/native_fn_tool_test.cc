@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/tools/native_fn_tool_test.cc
 #include "agentflow/tools/native_fn_tool.h"
 

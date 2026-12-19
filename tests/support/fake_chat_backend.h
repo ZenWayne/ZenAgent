@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/support/fake_chat_backend.h
 //
 // A scripted IChatBackend for tests: no engine, no network. Each SendAsync

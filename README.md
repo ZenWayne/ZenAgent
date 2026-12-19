@@ -245,4 +245,4 @@ A few load-bearing choices (full rationale in [`docs/superpowers/specs/`](docs/s
 
 ## License
 
-See the upstream licenses of the vendored components (LiteRT-LM and others). A project license has not yet been declared.
+Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`). See [NOTICE](NOTICE) for copyright and third-party attribution details (including vendored components such as LiteRT-LM).

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/core/stub_node.h
 #ifndef AGENTFLOW_TESTS_STUB_NODE_H_
 #define AGENTFLOW_TESTS_STUB_NODE_H_

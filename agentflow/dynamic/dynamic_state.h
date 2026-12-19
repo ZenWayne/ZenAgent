@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/dynamic/dynamic_state.h
 #ifndef AGENTFLOW_DYNAMIC_DYNAMIC_STATE_H_
 #define AGENTFLOW_DYNAMIC_DYNAMIC_STATE_H_

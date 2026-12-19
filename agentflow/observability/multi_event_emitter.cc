@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/observability/multi_event_emitter.cc
 #include "agentflow/observability/multi_event_emitter.h"
 

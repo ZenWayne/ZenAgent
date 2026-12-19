@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/nodes/aggregator_node_test.cc
 #include "agentflow/nodes/aggregator_node.h"
 

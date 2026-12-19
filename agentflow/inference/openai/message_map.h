@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/openai/message_map.h
 //
 // Pure conversion between agentflow's canonical message shape (which is

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/litert_lm_engine.cc
 #include "agentflow/inference/litert_lm_engine.h"
 

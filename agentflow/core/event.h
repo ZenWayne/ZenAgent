@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/core/event.h
 #ifndef AGENTFLOW_CORE_EVENT_H_
 #define AGENTFLOW_CORE_EVENT_H_

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/special_token_probe.h
 //
 // Generic discovery of a LiteRT-LM model's registered special tokens, so the

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/tools/tool_registry_test.cc
 #include "agentflow/tools/tool_registry.h"
 

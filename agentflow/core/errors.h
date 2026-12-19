@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/core/errors.h
 #ifndef AGENTFLOW_CORE_ERRORS_H_
 #define AGENTFLOW_CORE_ERRORS_H_

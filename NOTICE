@@ -1,0 +1,8 @@
+AgentFlow (ZenAgent)
+Copyright 2026 ZenWayne
+
+This product includes software developed by ZenWayne (https://github.com/ZenWayne/ZenAgent).
+
+Third-party components:
+- LiteRT-LM (third_party/litert_lm) — Copyright The ODML Authors, licensed under the Apache License, Version 2.0.
+- Abseil C++ (.bcr-override/modules/abseil-cpp) — Copyright The Abseil Authors, licensed under the Apache License, Version 2.0.

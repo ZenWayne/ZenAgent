@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/integration/tools/live_mcp_manual_test.cc
 //
 // Manual acceptance test against the REAL video-maker MCP server (not the

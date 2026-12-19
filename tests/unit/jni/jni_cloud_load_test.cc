@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/jni/jni_cloud_load_test.cc
 #include <dlfcn.h>
 

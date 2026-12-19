@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/smoke/litert_lm_header_test.cc
 // Verifies the LiteRT-LM C API headers compile against the real engine.h /
 // conversation.h (90f42140 line) AND that the prebuilt archives export the
