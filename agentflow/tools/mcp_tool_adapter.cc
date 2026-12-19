@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/tools/mcp_tool_adapter.cc
 #include "agentflow/tools/mcp_tool_adapter.h"
 

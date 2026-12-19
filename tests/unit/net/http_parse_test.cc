@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/net/http_parse_test.cc
 #include "agentflow/net/http_parse.h"
 

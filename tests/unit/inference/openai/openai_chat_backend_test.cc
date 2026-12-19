@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/openai/openai_chat_backend_test.cc
 #include "agentflow/inference/openai/openai_chat_backend.h"
 

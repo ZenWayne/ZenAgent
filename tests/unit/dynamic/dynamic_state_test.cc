@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/dynamic/dynamic_state_test.cc
 #include "agentflow/dynamic/dynamic_state.h"
 

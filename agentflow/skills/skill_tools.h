@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // Skill tools and prompt catalog. Hosts register these per session using the
 // agent's visible skill subset and a load hook that owns tool registration.
 #ifndef AGENTFLOW_SKILLS_SKILL_TOOLS_H_

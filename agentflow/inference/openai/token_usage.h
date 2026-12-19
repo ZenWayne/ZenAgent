@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef AGENTFLOW_INFERENCE_OPENAI_TOKEN_USAGE_H_
 #define AGENTFLOW_INFERENCE_OPENAI_TOKEN_USAGE_H_
 

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/model_name.h
 #ifndef AGENTFLOW_INFERENCE_MODEL_NAME_H_
 #define AGENTFLOW_INFERENCE_MODEL_NAME_H_

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/core-stub-graph/main.cc
 //
 // Demo for P1: a 5-node graph with stub nodes that simulate work via short

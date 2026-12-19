@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef AGENTFLOW_WORKFLOW_TEMPLATE_ENGINE_H_
 #define AGENTFLOW_WORKFLOW_TEMPLATE_ENGINE_H_
 

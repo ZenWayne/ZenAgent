@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/integration/tools/http_mcp_smoke_test.cc
 //
 // Drives the real McpClient over MCP streamable-HTTP against a tiny Python

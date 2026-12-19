@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/workflow/backend_selection_test.cc
 //
 // ModelSpec.backend names a logical backend the host registered. Credentials

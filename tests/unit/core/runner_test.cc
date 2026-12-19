@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/core/runner_test.cc
 #include "agentflow/core/runner.h"
 

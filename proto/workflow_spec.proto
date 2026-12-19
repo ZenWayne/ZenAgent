@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // proto/workflow_spec.proto
 syntax = "proto3";
 package agentflow.proto;

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/openai/message_map_test.cc
 #include "agentflow/inference/openai/message_map.h"
 

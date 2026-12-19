@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/observability/callback_event_emitter.h
 #ifndef AGENTFLOW_OBSERVABILITY_CALLBACK_EVENT_EMITTER_H_
 #define AGENTFLOW_OBSERVABILITY_CALLBACK_EVENT_EMITTER_H_

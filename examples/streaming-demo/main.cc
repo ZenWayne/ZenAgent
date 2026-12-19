@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/streaming-demo/main.cc
 // Real token streaming demo: AgentNode drives the engine's async stream and
 // forwards each text delta as a TOKEN trace event, observed here via a

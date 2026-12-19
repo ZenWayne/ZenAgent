@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/tools/mcp_http_codec.cc
 #include "agentflow/tools/mcp_http_codec.h"
 

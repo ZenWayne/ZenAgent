@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 """Trivial MCP server over stdio for integration tests.
 
 Implements the three MCP methods agentflow uses (`initialize`, `tools/list`,

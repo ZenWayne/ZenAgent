@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/inference/special_token_probe_test.cc
 #include "agentflow/inference/special_token_probe.h"
 

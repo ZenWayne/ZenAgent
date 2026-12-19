@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/persist/file_checkpoint_writer.h
 #ifndef AGENTFLOW_PERSIST_FILE_CHECKPOINT_WRITER_H_
 #define AGENTFLOW_PERSIST_FILE_CHECKPOINT_WRITER_H_

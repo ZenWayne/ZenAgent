@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/jni/local_backend_factory_cloud_test.cc
 #include "jni/local_backend_factory.h"
 

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/decision_backend.h
 //
 // Vendor-agnostic System 1 structured decision interface (Noul / Choice / Score

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 # Build libagentflow_jni.so via Bazel and stage it where Gradle's
 # java.library.path expects it.
 set -euo pipefail

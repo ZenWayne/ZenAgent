@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/core/cancel.cc
 #include "agentflow/core/cancel.h"
 

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/deep-search/main.cc
 //
 // Deep-search host. Backend chosen by environment:

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/repro/multi_session_teardown.cc
 //
 // Bisect repro for docs/litert-lm-multi-session-teardown-bug.md.

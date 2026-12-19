@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/support/fake_http_client.h
 //
 // Replays canned SSE frames and canned non-streaming bodies so the OpenAI

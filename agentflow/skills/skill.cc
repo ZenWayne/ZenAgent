@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #include "agentflow/skills/skill.h"
 #include "agentflow/skills/skill_utf8.h"
 

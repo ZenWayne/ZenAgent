@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/net/https_client.h
 #ifndef AGENTFLOW_NET_HTTPS_CLIENT_H_
 #define AGENTFLOW_NET_HTTPS_CLIENT_H_

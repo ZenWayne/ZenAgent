@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/tools/fake_mcp_server.h
 //
 // In-process IMcpClient impl driven by std::function hooks. Lets us exercise

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/agent-demo/main.cc
 // P2 demo: AgentNode + ToolRegistry in a graph, driven by LiteRT-LM.
 //

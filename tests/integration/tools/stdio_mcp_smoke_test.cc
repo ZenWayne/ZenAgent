@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/integration/tools/stdio_mcp_smoke_test.cc
 //
 // Drives the real McpClient over stdio against a tiny Python echo MCP

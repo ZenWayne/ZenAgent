@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/core/json_text_test.cc
 #include "agentflow/core/json_text.h"
 

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 ZenWayne
+# SPDX-License-Identifier: Apache-2.0
+
 # Baton `hooks.pre_merge` standard entry point for ZenAgent (`zen`).
 #
 # Per Baton Pipeline Standard (§2.1 / §7.3) and zen `forgejo-ci-only` policy:

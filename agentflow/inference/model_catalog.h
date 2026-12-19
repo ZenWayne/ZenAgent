@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/inference/model_catalog.h
 //
 // Registry of model capabilities and family metadata, paired with the pure

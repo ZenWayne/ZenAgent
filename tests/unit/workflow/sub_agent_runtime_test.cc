@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #include "agentflow/workflow/sub_agent_runtime.h"
 
 #include <string>

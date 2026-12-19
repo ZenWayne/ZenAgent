@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // tests/unit/net/https_client_integration_test.cc
 //
 // Opt-in. Controlled by four env vars:

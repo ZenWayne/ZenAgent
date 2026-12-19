@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/net/http_client.h
 //
 // The HTTP surface the OpenAI backend consumes. Kept separate from the

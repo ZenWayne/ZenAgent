@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // jni/agentflow_jni.cc
 //
 // JNI entry points for the JVM MVP (P9). The MVP exposes ONE function —

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef AGENTFLOW_CORE_TOKEN_CHANNEL_H_
 #define AGENTFLOW_CORE_TOKEN_CHANNEL_H_
 

@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 #include "agentflow/workflow/agent_report.h"
 
 #include <gtest/gtest.h>

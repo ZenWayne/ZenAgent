@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // examples/checkpoint-demo/main.cc
 //
 // P7 acceptance demo. Linear graph: start → planner → researcher → writer.

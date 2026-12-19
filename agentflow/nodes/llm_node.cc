@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/nodes/llm_node.cc
 #include "agentflow/nodes/llm_node.h"
 

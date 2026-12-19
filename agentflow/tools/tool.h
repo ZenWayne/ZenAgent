@@ -1,3 +1,6 @@
+// Copyright 2026 ZenWayne
+// SPDX-License-Identifier: Apache-2.0
+
 // agentflow/tools/tool.h
 #ifndef AGENTFLOW_TOOLS_TOOL_H_
 #define AGENTFLOW_TOOLS_TOOL_H_
