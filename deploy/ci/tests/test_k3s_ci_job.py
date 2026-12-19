@@ -126,6 +126,61 @@ class K3sCiJobTests(unittest.TestCase):
             with self.assertRaises(kcj.K3sCiJobError):
                 kcj.extract_output_tarball(buf.getvalue(), Path(tmp))
 
+    def test_extract_output_tarball_wraps_corrupt_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(kcj.K3sCiJobError):
+                kcj.extract_output_tarball(b"not-a-tarball", Path(tmp))
+
+    def test_poll_pod_status_detects_init_failure_and_pod_failed(self) -> None:
+        target = kcj.ClusterTarget(kubeconfig="/tmp/fake", context="in-cluster", in_cluster=True)
+
+        def make_pod_runner(pod: dict[str, object]):
+            def _run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"items": [pod]}), stderr="")
+
+            return _run
+
+        pod_init_fail = {
+            "metadata": {"name": "zen-init-fail"},
+            "status": {
+                "initContainerStatuses": [
+                    {
+                        "name": "snapshot-loader",
+                        "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}},
+                    }
+                ]
+            },
+        }
+        name, state = kcj._poll_pod_status(target, "vm-ci", "job1", make_pod_runner(pod_init_fail))
+        self.assertEqual(name, "zen-init-fail")
+        self.assertEqual(state, "blocked:OOMKilled:exitCode=137")
+
+        pod_evicted = {
+            "metadata": {"name": "zen-evicted"},
+            "status": {
+                "phase": "Failed",
+                "reason": "Evicted",
+                "message": "The node was low on resource: ephemeral-storage.",
+            },
+        }
+        name, state = kcj._poll_pod_status(target, "vm-ci", "job2", make_pod_runner(pod_evicted))
+        self.assertEqual(name, "zen-evicted")
+        self.assertTrue(state.startswith("blocked:Evicted:"))
+
+        pod_create_err = {
+            "metadata": {"name": "zen-create-err"},
+            "status": {
+                "containerStatuses": [
+                    {
+                        "name": "ci-task",
+                        "state": {"waiting": {"reason": "CreateContainerError", "message": "bad cmd"}},
+                    }
+                ]
+            },
+        }
+        _, state = kcj._poll_pod_status(target, "vm-ci", "job3", make_pod_runner(pod_create_err))
+        self.assertTrue(state.startswith("blocked:CreateContainerError:"))
+
     def test_run_k3s_ci_job_lifecycle_and_cleanup(self) -> None:
         out_buf = io.BytesIO()
         with tarfile.open(fileobj=out_buf, mode="w:gz") as tf:

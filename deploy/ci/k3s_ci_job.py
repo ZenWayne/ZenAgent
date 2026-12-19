@@ -27,6 +27,7 @@ import argparse
 import atexit
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -66,6 +67,8 @@ _BLOCKED_WAITING_REASONS = frozenset(
         "ErrImageNeverPull",
         "InvalidImageName",
         "CreateContainerConfigError",
+        "CreateContainerError",
+        "RunContainerError",
     }
 )
 
@@ -512,14 +515,18 @@ def extract_output_tarball(archive_bytes: bytes, output_dir: Path) -> None:
     """Safely extract `/ci-output` tarball bytes into `output_dir`."""
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = output_dir.resolve()
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
-        for member in tf.getmembers():
-            if member.issym() or member.islnk():
-                continue
-            target = (resolved_root / member.name).resolve()
-            if target != resolved_root and resolved_root not in target.parents:
-                raise K3sCiJobError(f"unsafe path in CI output archive: {member.name!r}")
-            tf.extract(member, path=resolved_root)
+    extract_kwargs: dict[str, Any] = {"filter": "data"} if sys.version_info >= (3, 12) else {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not (member.isfile() or member.isdir()):
+                    continue
+                target = (resolved_root / member.name).resolve()
+                if target != resolved_root and resolved_root not in target.parents:
+                    raise K3sCiJobError(f"unsafe path in CI output archive: {member.name!r}")
+                tf.extract(member, path=resolved_root, **extract_kwargs)
+    except tarfile.TarError as exc:
+        raise K3sCiJobError(f"invalid CI output archive: {exc}") from exc
 
 
 def _poll_pod_status(
@@ -553,6 +560,12 @@ def _poll_pod_status(
         state = init_st.get("state") or {}
         if "running" in state:
             return pod_name, "load"
+        if "terminated" in state:
+            term = state["terminated"] or {}
+            exit_code = int(term.get("exitCode", 1))
+            if exit_code != 0:
+                reason = str(term.get("reason") or "InitFailed")
+                return pod_name, f"blocked:{reason}:exitCode={exit_code}"
         waiting = state.get("waiting") or {}
         reason = str(waiting.get("reason") or "")
         if reason in _BLOCKED_WAITING_REASONS:
@@ -571,6 +584,11 @@ def _poll_pod_status(
         reason = str(waiting.get("reason") or "")
         if reason in _BLOCKED_WAITING_REASONS:
             return pod_name, f"blocked:{reason}:{waiting.get('message', '')}"
+
+    if status.get("phase") == "Failed":
+        reason = str(status.get("reason") or "PodFailed")
+        message = str(status.get("message") or "")
+        return pod_name, f"blocked:{reason}:{message}"
 
     return pod_name, "pending"
 
@@ -681,18 +699,20 @@ def run_k3s_ci_job(
         size_kib = max(1, archive_path.stat().st_size // 1024)
         print(f"k3s-ci: created source snapshot ({size_kib} KiB) for job {namespace}/{job_name}", flush=True)
 
+        job_created = True
         create_res = runner(
             build_kubectl_cmd(cluster_target, ["create", "-f", "-"]),
             input_text=json.dumps(manifest),
         )
         if create_res.returncode != 0:
             raise K3sCiJobError(f"failed to create K3s Job {job_name}: {(create_res.stderr or '').strip()}")
-        job_created = True
 
         deadline = time.monotonic() + timeout_seconds
         transferred = False
         fallback_log_name = "ci.log" if mode == "quality" else "nightly-coverage.log"
         streamed_log_lines: list[str] = []
+        logs_attached_once = False
+        last_log_utc: str | None = None
 
         while time.monotonic() < deadline:
             if cancelled_signal:
@@ -731,11 +751,14 @@ def run_k3s_ci_job(
                 continue
 
             if state == "running" and pod_name and log_proc_holder[0] is None:
-                logs_cmd = build_kubectl_cmd(
-                    cluster_target,
-                    ["logs", "-f", pod_name, "-n", namespace, "-c", "ci-task"],
-                    request_timeout="0s",
-                )
+                log_args = ["logs", "-f", pod_name, "-n", namespace, "-c", "ci-task"]
+                if logs_attached_once:
+                    if last_log_utc:
+                        log_args.append(f"--since-time={last_log_utc}")
+                    else:
+                        log_args.append("--tail=0")
+                logs_attached_once = True
+                logs_cmd = build_kubectl_cmd(cluster_target, log_args, request_timeout="0s")
                 proc = subprocess.Popen(
                     logs_cmd,
                     stdout=subprocess.PIPE,
@@ -749,8 +772,11 @@ def run_k3s_ci_job(
                     sys.stdout.write(line)
                     sys.stdout.flush()
                     streamed_log_lines.append(line)
+                    last_log_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 proc.wait()
+                last_log_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 log_proc_holder[0] = None
+                time.sleep(1.0)
                 continue
 
             if state.startswith("exit:"):
@@ -768,8 +794,11 @@ def run_k3s_ci_job(
                                 ["logs", pod_name, "-n", namespace, "-c", "ci-task"],
                             )
                         )
-                        if logs_res.returncode == 0:
-                            log_path.write_text(logs_res.stdout or "", encoding="utf-8")
+                        if logs_res.returncode == 0 and logs_res.stdout:
+                            log_path.write_text(logs_res.stdout, encoding="utf-8")
+                if not streamed_log_lines and log_path.exists():
+                    sys.stdout.write(log_path.read_text(encoding="utf-8", errors="replace"))
+                    sys.stdout.flush()
                 return exit_code
 
             time.sleep(1.0)
