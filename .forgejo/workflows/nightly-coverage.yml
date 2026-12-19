@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Forgejo Actions runner label'
+        description: 'Forgejo Actions runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
         type: string
         default: k3s-local
       source_ref:
@@ -37,15 +37,10 @@ jobs:
     name: Nightly full Bazel coverage
     enable-openid-connect: true
     runs-on: ${{ inputs.runner || 'k3s-local' }}
-    container:
-      image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
-      volumes:
-        - ${{ vars.CI_BAZEL_REPO_CACHE_VOLUME || 'baton-ci-bazel-repo-cache:/ci-repo-cache' }}
     timeout-minutes: 60
     env:
-      CI_CONTAINER: '1'
-      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
-      CI_BAZEL_REPO_CACHE_DIR: ${{ vars.CI_BAZEL_REPO_CACHE_DIR || '/ci-repo-cache/bazel-repo-cache' }}
+      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || 'registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      CI_DEPS_CACHE_PVC: ${{ vars.CI_DEPS_CACHE_PVC || 'vm-ci-deps-cache' }}
       CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
       CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
       CI_COVERAGE_HISTORY_BRANCH: ${{ vars.CI_COVERAGE_HISTORY_BRANCH || 'coverage-history' }}
@@ -69,45 +64,19 @@ jobs:
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
 
-      - name: Run full Bazel LCOV coverage
+      - name: Run full Bazel LCOV coverage in isolated K3s Job
+        env:
+          FORGEJO_FETCH_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
-          cd source
-          export CI_WORKSPACE="$PWD"
-          export CI_SCRATCH=/workspace/.ci
-          export CI_RESULTS=/workspace/results
-          mkdir -p "$CI_SCRATCH" "$CI_RESULTS"
-          source deploy/ci/container-guard.sh
-          bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
-          python3 deploy/ci/cache_governance.py \
-            --workspace "$CI_WORKSPACE" \
-            --scratch "$CI_SCRATCH" \
-            --bazel-version "${CI_BAZEL_VERSION:-8.4.2}" \
-            --repo-cache-dir "${CI_BAZEL_REPO_CACHE_DIR:-}" > "$CI_SCRATCH/cache-gov.json"
-          repo_cache=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["repository_cache"])' "$CI_SCRATCH/cache-gov.json")
-          repo_cache_args=()
-          [[ -n "$repo_cache" ]] && repo_cache_args=("--repository_cache=$repo_cache")
-          python3 deploy/ci/bazel_remote_cache.py configure \
-            --workspace "$CI_WORKSPACE" \
-            --scratch "$CI_SCRATCH" \
-            --bazelrc-out "$CI_SCRATCH/remote-cache.bazelrc" \
-            --status-out "$CI_RESULTS/remote-cache-status.json" >/dev/null
-          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64
-          export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
-          export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
-          bazel --batch --nosystem_rc --nohome_rc \
-            --host_jvm_args=-Xmx1g --host_jvm_args=-XX:ActiveProcessorCount=4 \
-            --output_user_root="$CI_SCRATCH/bazel-root" \
-            --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
-            --bazelrc="$CI_SCRATCH/remote-cache.bazelrc" \
-            coverage //tests/unit/... \
-            --combined_report=lcov \
-            --disk_cache= \
-            "${repo_cache_args[@]}" \
-            --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
-            --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache --test_output=errors \
-            2>&1 | tee "$CI_RESULTS/nightly-coverage.log"
-          cp bazel-out/_coverage/_coverage_report.dat "$CI_RESULTS/nightly.lcov"
+          mkdir -p results
+          python3 source/deploy/ci/k3s_ci_job.py \
+            --mode nightly-coverage \
+            --source source \
+            --output results \
+            --image "$CI_IMAGE" \
+            --timeout-seconds 3600
 
       - name: Archive coverage trend and check regression
         env:
@@ -129,16 +98,16 @@ jobs:
           source_sha=$(git -C source rev-parse HEAD)
           args=(
             --repo-root source
-            --lcov /workspace/results/nightly.lcov
+            --lcov results/nightly.lcov
             --sha "$source_sha"
             --branch "$TARGET_BRANCH"
             --run-id "$RUN_ID"
             --run-url "$RUN_URL"
             --history-branch "$CI_COVERAGE_HISTORY_BRANCH"
             --regression-threshold "$CI_COVERAGE_REGRESSION_THRESHOLD"
-            --summary-json /workspace/results/nightly-summary.json
-            --summary-md /workspace/results/nightly-summary.md
-            --alert-md /workspace/results/nightly-alert.md
+            --summary-json results/nightly-summary.json
+            --summary-md results/nightly-summary.md
+            --alert-md results/nightly-alert.md
           )
           if [[ "$EVENT_NAME" == "schedule" || "$INPUT_PUSH_HISTORY" == "true" ]]; then
             args+=(--push-history)
@@ -146,7 +115,7 @@ jobs:
           if [[ "$EVENT_NAME" == "schedule" || "$INPUT_SEND_ALERT" == "true" ]]; then
             args+=(--send-alert)
           fi
-          python3 source/deploy/ci/coverage_nightly.py "${args[@]}" 2>&1 | tee -a /workspace/results/nightly-coverage.log
+          python3 source/deploy/ci/coverage_nightly.py "${args[@]}" 2>&1 | tee -a results/nightly-coverage.log
 
       - name: Retain nightly coverage report artifact (30 days)
         if: always()
@@ -154,10 +123,10 @@ jobs:
         with:
           name: nightly-coverage-report
           path: |
-            /workspace/results/nightly-coverage.log
-            /workspace/results/nightly-summary.json
-            /workspace/results/nightly-summary.md
-            /workspace/results/nightly-alert.md
-            /workspace/results/nightly.lcov
+            results/nightly-coverage.log
+            results/nightly-summary.json
+            results/nightly-summary.md
+            results/nightly-alert.md
+            results/nightly.lcov
           retention-days: 30
           if-no-files-found: warn

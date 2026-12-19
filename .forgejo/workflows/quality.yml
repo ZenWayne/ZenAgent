@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Prepared ordinary-CI runner label; must expose the local zen-ci images'
+        description: 'Prepared ordinary-CI runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
         type: string
         default: k3s-local
       source_ref:
@@ -46,8 +46,6 @@ jobs:
   classify:
     name: CI contracts & classification
     runs-on: ${{ inputs.runner || 'k3s-local' }}
-    container:
-      image: localhost/zen-ci:lite-v1
     timeout-minutes: 10
     outputs:
       premerge_verified: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
@@ -103,14 +101,14 @@ jobs:
           FORGEJO_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
-          mkdir -p /workspace/results
+          mkdir -p results
           python3 source/deploy/ci/check_premerge_verified.py \
             --suite quality \
             --source source \
             --event-name "${{ github.event_name }}" \
             --ref "${{ github.ref }}" \
             --github-output "$GITHUB_OUTPUT" \
-            --skip-log /workspace/results/ci.log
+            --skip-log results/ci.log
 
       - name: Classify changes for CI gate
         id: classify
@@ -121,7 +119,7 @@ jobs:
           CI_ALLOW_DISPATCH_CLASSIFICATION: ${{ inputs.classification_mode == 'scoped' && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          mkdir -p /workspace/results
+          mkdir -p results
           python3 source/deploy/ci/change_classifier.py \
             --source source \
             --base-sha "$CI_COMPARISON_BASE" \
@@ -129,29 +127,30 @@ jobs:
             --forced "$CI_EVENT_FORCED" \
             --allow-dispatch-classification "$CI_ALLOW_DISPATCH_CLASSIFICATION" \
             --github-output "$GITHUB_OUTPUT" \
-            --skip-log /workspace/results/ci.log
+            --skip-log results/ci.log
 
       - name: Run lightweight doc & whitespace checks on short-circuit
         if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all == 'true'
         run: |
           set -euo pipefail
-          mkdir -p /workspace/results
+          mkdir -p results
           python3 source/deploy/ci/doc_checks.py \
             --source source \
             --base-sha "$CI_COMPARISON_BASE" \
-            --log-path /workspace/results/ci.log
+            --log-path results/ci.log
 
-      - name: Static CI contract and Python unit tests (lite container, no compiler)
+      - name: Static CI contract and Python unit tests (no compiler)
         if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true'
         run: |
           set -euo pipefail
-          mkdir -p /workspace/results
+          mkdir -p results
+          RESULTS_DIR="$PWD/results"
           cd source
-          export CI_WORKSPACE="$PWD" CI_SCRATCH=/workspace/.ci
+          export CI_WORKSPACE="$PWD"
           {
             bash deploy/ci/contract-check.sh --lite
             python3 -m unittest discover -s deploy/ci/tests -p 'test_*.py' -v
-          } 2>&1 | tee /workspace/results/ci.log
+          } 2>&1 | tee "$RESULTS_DIR/ci.log"
 
       - name: Write identity for short-circuited or quality-only run
         if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
@@ -162,10 +161,10 @@ jobs:
           REASON: ${{ steps.premerge.outputs.premerge_verified == 'true' && steps.premerge.outputs.reason || steps.classify.outputs.reason || '' }}
         run: |
           set -euo pipefail
-          mkdir -p /workspace/results
+          mkdir -p results
           source_sha=$(git -C source rev-parse HEAD 2>/dev/null || echo unknown)
           args=(
-            --output /workspace/results/identity.json
+            --output results/identity.json
             --source-sha "$source_sha"
             --configuration-sha "$source_sha"
           )
@@ -182,7 +181,7 @@ jobs:
         uses: actions/upload-artifact@v3
         with:
           name: ci-log
-          path: /workspace/results/ci.log
+          path: results/ci.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -191,7 +190,7 @@ jobs:
         uses: actions/upload-artifact@v3
         with:
           name: ci-source-identity
-          path: /workspace/results/identity.json
+          path: results/identity.json
           retention-days: 7
           if-no-files-found: warn
 
@@ -201,16 +200,11 @@ jobs:
     needs: classify
     if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_all != 'true' && needs.classify.outputs.run_verify == 'true'
     runs-on: ${{ inputs.runner || 'k3s-local' }}
-    container:
-      image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
-      volumes:
-        - ${{ vars.CI_BAZEL_REPO_CACHE_VOLUME || 'baton-ci-bazel-repo-cache:/ci-repo-cache' }}
     timeout-minutes: 45
     env:
       CI: 'true'
-      CI_CONTAINER: '1'
-      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
-      CI_BAZEL_REPO_CACHE_DIR: ${{ vars.CI_BAZEL_REPO_CACHE_DIR || '/ci-repo-cache/bazel-repo-cache' }}
+      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || 'registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      CI_DEPS_CACHE_PVC: ${{ vars.CI_DEPS_CACHE_PVC || 'vm-ci-deps-cache' }}
       CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
       CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
       CI_ZEN_CACHE_CAPTURE: ${{ vars.CI_ZEN_CACHE_CAPTURE || '1' }}
@@ -220,9 +214,9 @@ jobs:
       CI_DIFF_COVERAGE_MODE: ${{ vars.CI_DIFF_COVERAGE_MODE || 'warn' }}
       CI_DIFF_COVERAGE_THRESHOLD: ${{ vars.CI_DIFF_COVERAGE_THRESHOLD || '70.0' }}
       CI_WITH_DIFF_COVERAGE: ${{ (inputs.with_diff_coverage == true || vars.CI_ENABLE_DIFF_COVERAGE == 'true') && 'true' || 'false' }}
-      # Compilation happens only here: inside the throwaway job container. The
-      # disk and memory floors live in deploy/ci/bazel-ci-config.json so there
-      # is one place to change them; nothing here overrides them.
+      # Compilation happens only inside an isolated, disposable K3s Job
+      # launched by deploy/ci/k3s_ci_job.py using CI_IMAGE. Disk and memory
+      # floors live in deploy/ci/bazel-ci-config.json.
     steps:
       - name: Clone source at the requested revision
         env:
@@ -242,20 +236,7 @@ jobs:
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
 
-      - name: Locked Bazel build and unit tests
-        env:
-          FORGEJO_FETCH_TOKEN: ${{ github.token }}
-          FORGEJO_SERVER_URL: ${{ github.server_url }}
-        run: |
-          set -euo pipefail
-          cd source
-          export CI_WORKSPACE="$PWD"
-          export CI_SCRATCH=/workspace/.ci
-          export CI_RESULTS=/workspace/results
-          mkdir -p "$CI_RESULTS"
-          bash deploy/ci/checks.sh "$SCOPE" 2>&1 | tee "$CI_RESULTS/ci.log"
-
-      - name: Optional Diff coverage report (pipeline-standard §4.1)
+      - name: Fetch comparison base commit for diff coverage
         if: env.CI_WITH_DIFF_COVERAGE == 'true' && env.CI_DIFF_COVERAGE_MODE != 'off' && (env.SCOPE == 'all' || env.SCOPE == 'test') && env.CI_COMPARISON_BASE != '' && env.CI_COMPARISON_BASE != '0000000000000000000000000000000000000000'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -265,46 +246,27 @@ jobs:
           echo "::add-mask::${AUTH_B64}"
           timeout 60 git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
             fetch --quiet --no-tags --depth=1 -- origin "$CI_COMPARISON_BASE" || true
-          cd source
-          export CI_WORKSPACE="$PWD"
-          export CI_SCRATCH=/workspace/.ci
-          export CI_RESULTS=/workspace/results
-          bash deploy/ci/proxy-bazelrc.sh "$CI_SCRATCH/proxy.bazelrc"
-          rc_extra=()
-          if [[ -f "$CI_SCRATCH/bazel-remote-cache.rc" ]]; then
-            rc_extra=("--bazelrc=$CI_SCRATCH/bazel-remote-cache.rc")
-            export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
-            export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
-          fi
-          unset GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64
-          bazel --batch --nosystem_rc --nohome_rc \
-            --output_user_root="$CI_SCRATCH/bazel" \
-            --bazelrc="$CI_SCRATCH/proxy.bazelrc" \
-            "${rc_extra[@]}" \
-            coverage //tests/unit/... \
-            --combined_report=lcov \
-            --disk_cache= \
-            --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \
-            --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache 2>&1 | tee -a "$CI_RESULTS/ci.log"
-          lcov_file="bazel-out/_coverage/_coverage_report.dat"
-          if [[ -f "$lcov_file" ]]; then
-            cp "$lcov_file" "$CI_RESULTS/coverage.lcov"
-            python3 deploy/ci/coverage_diff.py \
-              --repo-root "$PWD" \
-              --base-ref "$CI_COMPARISON_BASE" \
-              --lcov "$CI_RESULTS/coverage.lcov" \
-              --mode "$CI_DIFF_COVERAGE_MODE" \
-              --threshold "$CI_DIFF_COVERAGE_THRESHOLD" \
-              --summary-json "$CI_RESULTS/diff-coverage.json" \
-              --summary-md "$CI_RESULTS/diff-coverage.md" 2>&1 | tee -a "$CI_RESULTS/ci.log"
-          fi
+
+      - name: Locked Bazel build and unit tests in isolated K3s Job
+        env:
+          FORGEJO_FETCH_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          python3 source/deploy/ci/k3s_ci_job.py \
+            --mode quality \
+            --scope "$SCOPE" \
+            --source source \
+            --output results \
+            --image "$CI_IMAGE"
 
       - name: Retain check log
         if: always()
         uses: actions/upload-artifact@v3
         with:
           name: ci-log
-          path: /workspace/results/ci.log
+          path: results/ci.log
           retention-days: 7
           if-no-files-found: warn
       - name: Retain resolved source identity
@@ -312,7 +274,7 @@ jobs:
         uses: actions/upload-artifact@v3
         with:
           name: ci-source-identity
-          path: /workspace/results/identity.json
+          path: results/identity.json
           retention-days: 7
           if-no-files-found: warn
       - name: Retain Bazel evidence
@@ -321,16 +283,16 @@ jobs:
         with:
           name: ci-bazel-evidence
           path: |
-            /workspace/results/build.bep.jsonl
-            /workspace/results/test.bep.jsonl
-            /workspace/results/remote-cache-status.json
-            /workspace/results/build-cache-report.json
-            /workspace/results/test-cache-report.json
-            /workspace/results/test-report.json
-            /workspace/results/phase-metrics.jsonl
-            /workspace/results/testlogs/
-            /workspace/results/diff-coverage.json
-            /workspace/results/diff-coverage.md
+            results/build.bep.jsonl
+            results/test.bep.jsonl
+            results/remote-cache-status.json
+            results/build-cache-report.json
+            results/test-cache-report.json
+            results/test-report.json
+            results/phase-metrics.jsonl
+            results/testlogs/
+            results/diff-coverage.json
+            results/diff-coverage.md
           retention-days: 7
           if-no-files-found: warn
 
@@ -339,8 +301,6 @@ jobs:
     needs: [classify, verify]
     if: always() && !cancelled() && needs.classify.result != 'cancelled' && needs.verify.result != 'cancelled'
     runs-on: ${{ inputs.runner || 'k3s-local' }}
-    container:
-      image: localhost/zen-ci:lite-v1
     timeout-minutes: 5
     env:
       CI: 'true'
@@ -374,8 +334,6 @@ jobs:
     needs: [classify, verify, quality]
     if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ${{ inputs.runner || 'k3s-local' }}
-    container:
-      image: localhost/zen-ci:lite-v1
     timeout-minutes: 5
     continue-on-error: true
     env:
@@ -404,7 +362,7 @@ jobs:
         uses: actions/download-artifact@v3
         with:
           name: ci-log
-          path: /workspace/downloaded-log
+          path: downloaded-log
       - name: Report master CI status to GitHub Issue
         env:
           GH_ISSUE_TOKEN: ${{ secrets.GH_ISSUE_TOKEN }}
@@ -428,8 +386,8 @@ jobs:
             overall="skipped"
           fi
           log_args=()
-          if [[ -f /workspace/downloaded-log/ci.log ]]; then
-            log_args=(--log-path /workspace/downloaded-log/ci.log)
+          if [[ -f downloaded-log/ci.log ]]; then
+            log_args=(--log-path downloaded-log/ci.log)
           fi
           python3 source/deploy/ci/report_ci_issue.py \
             --workflow quality \

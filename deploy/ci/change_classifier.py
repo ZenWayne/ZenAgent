@@ -39,6 +39,7 @@ BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
         "deploy/ci/container-guard.sh",
         "deploy/ci/contract-check.sh",
         "deploy/ci/doc_checks.py",
+        "deploy/ci/k3s_ci_job.py",
         "deploy/ci/proxy-bazelrc.sh",
         "deploy/ci/reproduce.py",
         "deploy/ci/reproduce.sh",

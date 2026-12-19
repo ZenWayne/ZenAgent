@@ -27,12 +27,12 @@
 ## Runner 与任务容器
 
 - Forgejo：`http://100.121.231.24:3001/`（本机回环入口 `http://127.0.0.1:3001/`），仓库 `wayne/zenagent`。
-- Runner：`forgejo-runner` 13.1.0 容器，通过本机 rootless Podman socket 创建任务容器；默认标签 `k3s-local`；并发 3。
-- 任务容器上限（Runner 配置，不由工作流放宽）：内存 3 GiB、`--memory-swap` 3 GiB、4 CPU、512 进程；任务超时 45 分钟。
-- Runner 注入代理 `host.containers.internal:10809`（宿主代理的容器侧地址），并设置 `NO_PROXY`。
-- Runner 把 `GITHUB_WORKSPACE`（`/workspace/<owner>/<repo>`）本身挂进任务容器，这是 act 的固定行为，也是工作流 clone 源码的位置；工作流没有其它挂载，也不使用共享协调卷。因此 `container-guard.sh` 允许工作区位于**这个**挂载之下，但拒绝两种情形：工作区自己就是挂载点，或工作区位于其它挂载之下。`GITHUB_WORKSPACE` 缺失时一律拒绝（fail closed）。
-- 并发组按事件隔离：`zenagent-ci-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || 'push' }}`，且保持 `cancel-in-progress: false`。`master`/`main` push 在 `zenagent-ci-push` 串行排队不取消（防止增量 diff 漏检及 Baton 将 `cancelled` 判红）；`workflow_dispatch` 按 `source_ref` 隔离，与主干队列和其他 PR 解耦。
-- 跨仓 `compile.lock` 资源准入：`checks.sh` 支持可选 `CI_COORDINATION_DIR`（需由 Runner 显式挂载到 `CI_WORKSPACE` 之外的可写目录，如 `/run/ci-coord`），配置后自动对 `$CI_COORDINATION_DIR/compile.lock` 加独占 `flock` 与 `video_maker` 串行化 C++ 编译；未挂载时（如默认 `k3s-local` 未配置该卷或 `reproduce.sh`）平滑降级为单仓并发组 + 容器内存/磁盘预检，不破坏 `container-guard.sh` 的工作区隔离边界。
+- Runner：K3s `vm-ci` 命名空间内的 `forgejo-runner`（标签 `k3s-local`，无 `docker.sock`）。轻量静态检查/分类/聚合步骤在 runner Pod 内直接运行（不接触编译器）；所有 Bazel 编译、单测与覆盖率统一经 `deploy/ci/k3s_ci_job.py` 派发为 `vm-ci` 命名空间内的一次性隔离 K3s Job（镜像 `registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2`，通过 `initContainer` 上传源码快照到 `emptyDir`、通过 `output-collector` sidecar 回收 `/ci-output` 并在退出/中断时清理 Job）。
+- 任务容器上限（由 `deploy/ci/k3s_ci_job.py` 的 K3s Job `resources.limits` 固定）：内存 3 GiB、4 CPU；任务超时 45 分钟（`nightly-coverage` 60 分钟）。
+- Runner 代理透传：`k3s_ci_job.py` 仅透传非回环代理地址至 K3s Job 容器（过滤 `127.0.0.1`/`localhost` 避免指向 Pod 自身），并设置 `NO_PROXY`。
+- 工作区隔离：K3s Job 将 `emptyDir` 挂在 `/workspace`（设置 `GITHUB_WORKSPACE=/workspace`），源码解压到 `/workspace/source`（`CI_WORKSPACE=/workspace/source`），`CI_SCRATCH=/workspace/.ci`、`CI_RESULTS=/ci-output`。`container-guard.sh` 允许 `/workspace/source` 位于 `/workspace` 之下，拒绝工作区本身成为挂载点或落入其它宿主机挂载之下，且校验 `/opt/zen-ci-toolchain/cxx-abi.sha256` 等容器标记。
+- 并发组按事件隔离：`zenagent-quality-${{ ... }}`，`master`/`main` push 保持 `cancel-in-progress: false` 串行排队不取消（防止增量 diff 漏检及 Baton 将 `cancelled` 判红）；`workflow_dispatch` 按 `source_ref` 隔离，与主干队列和其他 PR 解耦。
+- 跨仓 `compile.lock` 资源准入与共享仓库缓存：K3s Job 默认挂载 `vm-ci-deps-cache` PVC 至 `/ci-coordination`（设置 `CI_COORDINATION_DIR=/ci-coordination` 与 `CI_BAZEL_REPO_CACHE_DIR=/ci-coordination/bazel-repo-cache`），`checks.sh` 自动对 `/ci-coordination/compile.lock` 加独占 `flock` 与 `video_maker` 串行化 C++ 编译；未挂载时（如本地 `reproduce.sh`）平滑降级为单仓并发组 + 容器内存/磁盘预检，不破坏 `container-guard.sh` 的工作区隔离边界。
 
 Bazel 的运行预算必须装进 3 GiB：`--jobs=2`、`--local_resources=memory=2048`、`--local_test_jobs=1`、JVM `-Xmx1g`。调大任何一个之前先按 [排障](#排障) 复现一次峰值，不要把"能跑完一次"当作余量证明。
 
