@@ -20,9 +20,14 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
   if (f.is_object() && f.contains("usage") && f["usage"].is_object()) {
     const json& u = f["usage"];
     if (u.contains("prompt_tokens") && ValidTokenCount(u["prompt_tokens"])) {
-      input_tokens_ = u["prompt_tokens"].get<long long>();
+      usage_.input_tokens = u["prompt_tokens"].get<long long>();
     }
-    if (auto output = OutputTokenCount(u, provider_)) output_tokens_ = *output;
+    if (auto output = OutputTokenCount(u, provider_)) {
+      usage_.output_tokens = *output;
+    }
+    if (auto cached = CachedInputTokenCount(u, provider_)) {
+      usage_.cached_input_tokens = *cached;
+    }
   }
   if (!f.contains("choices") || !f["choices"].is_array() ||
       f["choices"].empty()) {
@@ -117,9 +122,13 @@ std::string StreamAccumulator::Canonical() const {
   out["content"] = json::array({{{"type", "text"}, {"text", text_}}});
   if (!reasoning_.empty()) out["reasoning_content"] = reasoning_;
   if (!finish_reason_.empty()) out["finish_reason"] = finish_reason_;
-  if (input_tokens_ > 0 || output_tokens_ > 0) {
-    out["usage"] = {{"input_tokens", input_tokens_},
-                    {"output_tokens", output_tokens_}};
+  if (!usage_.empty()) {
+    json u = {{"input_tokens", usage_.input_tokens},
+              {"output_tokens", usage_.output_tokens}};
+    if (usage_.cached_input_tokens > 0) {
+      u["cached_input_tokens"] = usage_.cached_input_tokens;
+    }
+    out["usage"] = std::move(u);
   }
   if (!model_.empty()) out["model"] = model_;
 

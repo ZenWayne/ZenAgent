@@ -574,5 +574,50 @@ TEST(DropDanglingToolCallsTest, DropsATrailingToolResultWithNoCallAtAll) {
   EXPECT_EQ(messages[0]["role"], "user");
 }
 
+TEST(BuildRequestBodyTest, IncludesPromptCacheKeyWithoutMutatingMessages) {
+  ChatConversationOptions opts;
+  const std::vector<json> msgs = {
+      {{"role", "system"}, {"content", "Static prefix."}},
+      {{"role", "user"}, {"content", "hello"}},
+  };
+
+  const json without_key = json::parse(
+      BuildRequestBody("m", opts, msgs, /*stream=*/true));
+  EXPECT_FALSE(without_key.contains("prompt_cache_key"));
+  EXPECT_EQ(without_key["messages"], json(msgs));
+
+  const json with_key = json::parse(
+      BuildRequestBody("m", opts, msgs, /*stream=*/true,
+                       /*strict_tools=*/false, /*allow_tools=*/true,
+                       /*prompt_cache_key=*/"sess_cache_1"));
+  EXPECT_EQ(with_key["prompt_cache_key"], "sess_cache_1");
+  EXPECT_EQ(with_key["messages"], json(msgs));
+}
+
+TEST(ResponseToCanonicalTest, ParsesCachedInputTokensForOpenAiAndDeepSeek) {
+  {
+    const auto r = ResponseToCanonical(
+        R"({"choices":[{"message":{"content":"ok"}}],)"
+        R"("usage":{"prompt_tokens":200,"completion_tokens":15,)"
+        R"("prompt_tokens_details":{"cached_tokens":150}}})",
+        UsageProvider::kOpenAi);
+    ASSERT_TRUE(r.ok()) << r.status();
+    const json got = json::parse(*r);
+    EXPECT_EQ(got["usage"]["input_tokens"], 200);
+    EXPECT_EQ(got["usage"]["output_tokens"], 15);
+    EXPECT_EQ(got["usage"]["cached_input_tokens"], 150);
+  }
+  {
+    const auto r = ResponseToCanonical(
+        R"({"choices":[{"message":{"content":"ok"}}],)"
+        R"("usage":{"prompt_tokens":200,"completion_tokens":15,)"
+        R"("prompt_cache_hit_tokens":180,"prompt_cache_miss_tokens":20}})",
+        UsageProvider::kDeepSeek);
+    ASSERT_TRUE(r.ok()) << r.status();
+    const json got = json::parse(*r);
+    EXPECT_EQ(got["usage"]["cached_input_tokens"], 180);
+  }
+}
+
 }  // namespace
 }  // namespace agentflow::openai

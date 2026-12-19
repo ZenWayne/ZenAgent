@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstddef>
 #include <optional>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +20,7 @@
 
 #include "agentflow/core/json_text.h"
 #include "agentflow/inference/model_name.h"
+#include "agentflow/inference/openai/context_compactor.h"
 #include "agentflow/inference/openai/message_map.h"
 #include "agentflow/inference/openai/stream_accumulator.h"
 #include "agentflow/observability/json_log.h"
@@ -49,52 +49,6 @@ std::string SanitizeUtf8(std::string_view text) {
   const std::string dumped = DumpJsonLenient(json(std::string(text)));
   const json parsed = json::parse(dumped, nullptr, false);
   return parsed.is_string() ? parsed.get<std::string>() : std::string{};
-}
-
-// A forkable history must be a valid OpenAI conversation prefix: every tool
-// result answers a call that asked for it, and no call is left unanswered.
-// Export returns InvalidArgument instead of a half-valid history.
-absl::Status ValidateForkableHistory(const std::vector<json>& messages) {
-  std::unordered_set<std::string> open_calls;
-  bool first = true;
-  for (const auto& m : messages) {
-    if (!m.is_object()) {
-      return absl::InvalidArgumentError("history message is not an object");
-    }
-    const std::string role = m.value("role", std::string());
-    if (first && role == "tool") {
-      return absl::InvalidArgumentError("history starts with a tool result");
-    }
-    if (role == "assistant") {
-      // A new assistant turn may only start after every earlier call was
-      // answered; providers reject anything else.
-      if (!open_calls.empty()) {
-        return absl::InvalidArgumentError("history has an unanswered tool call");
-      }
-      if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-        for (const auto& c : m["tool_calls"]) {
-          if (!c.is_object() || !c.contains("id") || !c["id"].is_string()) {
-            continue;
-          }
-          const auto& id = c["id"].get_ref<const std::string&>();
-          if (!id.empty()) open_calls.insert(id);
-        }
-      }
-    } else if (role == "tool") {
-      const std::string id = m.value("tool_call_id", std::string());
-      if (open_calls.erase(id) == 0) {
-        return absl::InvalidArgumentError(
-            "history has a tool result with no matching call");
-      }
-    } else if (role == "user" && !open_calls.empty()) {
-      return absl::InvalidArgumentError("history has an unanswered tool call");
-    }
-    first = false;
-  }
-  if (!open_calls.empty()) {
-    return absl::InvalidArgumentError("history has an unanswered tool call");
-  }
-  return absl::OkStatus();
 }
 
 bool ContainsImageUrl(const std::vector<json>& messages) {
@@ -142,6 +96,27 @@ class OpenAiConversation : public IConversation {
                                             ? opts_.model
                                             : send_opts.model_override;
 
+    const auto effective_trace =
+        conv_opts_.trace_context.MergedWith(send_opts.trace_context);
+    const auto send_start = std::chrono::steady_clock::now();
+    std::string last_model = effective_model;
+    std::string last_route =
+        !send_opts.model_override.empty() ? "override" : "default";
+
+    // Reject an already-cancelled call before mutating conversation history or
+    // triggering compaction/archiving side effects.
+    if (cancel.IsCancelled()) {
+      observability::LogWarn(
+          "llm.failed", "LLM request cancelled before attempt",
+          effective_trace,
+          {{"model", last_model},
+           {"model_route", last_route},
+           {"duration_ms", ElapsedMs(send_start)},
+           {"retries", 0},
+           {"status_code", "CANCELLED"}});
+      co_return absl::CancelledError("cancelled");
+    }
+
     // ImportHistory is only legal before the conversation has anything of its
     // own; once a turn starts, the messages array is this conversation's
     // history and seeding it would corrupt the exchange.
@@ -162,8 +137,9 @@ class OpenAiConversation : public IConversation {
       co_return absl::InvalidArgumentError("too many images in session (max 20)");
     }
 
-    const auto effective_trace =
-        conv_opts_.trace_context.MergedWith(send_opts.trace_context);
+    const std::string affinity_key = !conv_opts_.prompt_cache_key.empty()
+                                         ? conv_opts_.prompt_cache_key
+                                         : effective_trace.session_id;
 
     net::HttpRequest req;
     req.url = absl::StrCat(opts_.base_url, "/chat/completions");
@@ -177,14 +153,19 @@ class OpenAiConversation : public IConversation {
           {"Authorization", absl::StrCat("Bearer ", opts_.api_key)});
     }
     effective_trace.AppendHttpHeaders(req.headers);
+    if (opts_.prompt_cache.send_affinity_header && !affinity_key.empty()) {
+      const std::string_view header_name =
+          opts_.prompt_cache.affinity_header_name.empty()
+              ? std::string_view("x-session-affinity")
+              : std::string_view(opts_.prompt_cache.affinity_header_name);
+      observability::RequestTraceContext::AppendHeaderIfAbsent(
+          req.headers, header_name, affinity_key);
+    }
     req.trace_context = effective_trace;
 
-    const auto send_start = std::chrono::steady_clock::now();
-    std::string last_model = effective_model;
-    std::string last_route =
-        !send_opts.model_override.empty() ? "override" : "default";
     std::optional<double> last_ttft_ms;
     int last_attempt = 0;
+    bool compaction_checked = false;
 
     absl::Status last = absl::UnknownError("no attempt made");
     for (int attempt = 0; attempt < opts_.max_retries; ++attempt) {
@@ -203,6 +184,7 @@ class OpenAiConversation : public IConversation {
 
       // image_ref 只存 key；每次发请求前现解析成 URL，只改发出去的副本。
       std::vector<json> wire_storage;
+      std::map<std::string, std::string> resolved_urls;
       if (auto keys = CollectImageRefKeys(messages_); !keys.empty()) {
         absl::Status fail;
         std::vector<std::string> missing;
@@ -213,7 +195,8 @@ class OpenAiConversation : public IConversation {
           if (!urls.ok()) {
             fail = urls.status();
           } else {
-            wire_storage = SubstituteImageRefs(messages_, *urls, &missing);
+            resolved_urls = *std::move(urls);
+            wire_storage = SubstituteImageRefs(messages_, resolved_urls, &missing);
           }
         }
         if (fail.ok() && !missing.empty()) {
@@ -227,6 +210,47 @@ class OpenAiConversation : public IConversation {
           messages_ = std::move(previous);
           MarkImageRefsExpired(&messages_, missing);
           co_return fail;
+        }
+      }
+
+      // Soft-threshold context compaction (e.g. 0.6 L_max): run once per send
+      // AFTER cancellation and image_ref validation succeed, and always keep
+      // at least the active turn (keep_recent_turns >= 1) verbatim.
+      if (!compaction_checked &&
+          opts_.context_compaction.max_context_tokens > 0) {
+        compaction_checked = true;
+        ContextCompactionConfig effective_compaction = opts_.context_compaction;
+        effective_compaction.keep_recent_turns =
+            std::max<std::size_t>(1, effective_compaction.keep_recent_turns);
+        const std::optional<long long> observed =
+            last_prompt_tokens_ > 0
+                ? std::optional<long long>(last_prompt_tokens_)
+                : std::nullopt;
+        auto compacted = CompactContext(messages_, effective_compaction,
+                                        opts_.history_archive_callback,
+                                        opts_.summary_generator, observed);
+        if (compacted.ok() && compacted->compacted) {
+          messages_ = std::move(compacted->messages);
+          last_prompt_tokens_ = 0;
+          if (!resolved_urls.empty()) {
+            wire_storage =
+                SubstituteImageRefs(messages_, resolved_urls, nullptr);
+          } else {
+            wire_storage.clear();
+          }
+          json compact_fields = {
+              {"estimated_tokens_before", compacted->estimated_tokens_before},
+              {"estimated_tokens_after", compacted->estimated_tokens_after},
+              {"compacted_messages", compacted->compacted_message_count},
+              {"preserved_recent_turns", compacted->preserved_recent_turns},
+          };
+          if (!compacted->archive_ref.empty()) {
+            compact_fields["archive_ref"] = compacted->archive_ref;
+          }
+          observability::LogInfo(
+              "llm.context_compacted",
+              "Compacted conversation context at soft threshold",
+              effective_trace, compact_fields);
         }
       }
 
@@ -251,9 +275,13 @@ class OpenAiConversation : public IConversation {
           opts_.strict_tools &&
           (!has_override || effective_model == opts_.model ||
            effective_model.rfind("deepseek", 0) == 0);
+      const std::string_view body_cache_key =
+          (opts_.prompt_cache.send_prompt_cache_key && !affinity_key.empty())
+              ? std::string_view(affinity_key)
+              : std::string_view{};
       req.body = BuildRequestBody(origin.model, conv_opts_, wire_storage,
                                   /*stream=*/true, effective_strict_tools,
-                                  send_opts.allow_tools);
+                                  send_opts.allow_tools, body_cache_key);
 
       StreamAccumulator acc(opts_.provider, origin.family);
       bool emitted = false;
@@ -276,11 +304,15 @@ class OpenAiConversation : public IConversation {
       last_ttft_ms = ttft_ms;
 
       if (status.ok()) {
+        if (acc.input_tokens() > 0) {
+          last_prompt_tokens_ = acc.input_tokens();
+        }
         json telemetry = {
             {"model", origin.model},
             {"model_route", model_route},
             {"duration_ms", ElapsedMs(send_start)},
             {"prompt_tokens", acc.input_tokens()},
+            {"cached_input_tokens", acc.cached_input_tokens()},
             {"completion_tokens", acc.output_tokens()},
             {"retries", attempt},
         };
@@ -601,6 +633,7 @@ class OpenAiConversation : public IConversation {
   std::vector<json> messages_;
   bool has_system_ = false;
   bool sent_ = false;
+  long long last_prompt_tokens_ = 0;
 };
 
 }  // namespace

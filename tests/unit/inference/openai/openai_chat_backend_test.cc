@@ -1544,5 +1544,307 @@ TEST(OpenAiChatBackendTest, LogsWarnLlmRetryOn429And5xxThenCompletes) {
   EXPECT_EQ(complete->at("retries"), 2);
 }
 
+TEST(OpenAiChatBackendTest, PromptCacheAffinityHeaderAndKeySwitchesRespectDefaultsAndPrefixStability) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame("off")}},
+      {.frames = {TextFrame("on_header_and_key")}},
+      {.frames = {TextFrame("custom_explicit_key")}},
+  });
+
+  auto find_header = [](const net::HttpRequest& req,
+                        std::string_view name) -> std::string {
+    for (const auto& [k, v] : req.headers) {
+      if (k == name) return v;
+    }
+    return {};
+  };
+
+  // 1. Default off: neither x-session-affinity nor prompt_cache_key is sent.
+  {
+    auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+    ChatConversationOptions conv_opts;
+    conv_opts.system_message_json =
+        R"([{"type":"text","text":"Static system prompt."}])";
+    conv_opts.trace_context.session_id = "sess_default_off";
+    auto conv = backend->CreateConversation(std::move(conv_opts));
+
+    CancelSource cancel;
+    const auto res = Send(*conv, kUserMessage, io, cancel.Token());
+    ASSERT_TRUE(res.response.ok()) << res.response.status();
+    ASSERT_EQ(http.requests().size(), 1u);
+    EXPECT_TRUE(find_header(http.requests()[0], "x-session-affinity").empty());
+    const json body = json::parse(http.requests()[0].body);
+    EXPECT_FALSE(body.contains("prompt_cache_key"));
+    EXPECT_EQ(body["messages"][0]["content"], "Static system prompt.");
+  }
+
+  // 2. Both switches enabled: falls back to trace_context.session_id and keeps
+  // prefix messages byte-for-byte unchanged.
+  {
+    auto opts = TestOptions();
+    opts.prompt_cache.send_affinity_header = true;
+    opts.prompt_cache.send_prompt_cache_key = true;
+    auto backend = OpenAiChatBackend::Create(opts, http);
+
+    ChatConversationOptions conv_opts;
+    conv_opts.system_message_json =
+        R"([{"type":"text","text":"Static system prompt."}])";
+    conv_opts.trace_context.session_id = "sess_affinity_42";
+    auto conv = backend->CreateConversation(std::move(conv_opts));
+
+    CancelSource cancel;
+    const auto res = Send(*conv, kUserMessage, io, cancel.Token());
+    ASSERT_TRUE(res.response.ok()) << res.response.status();
+    ASSERT_EQ(http.requests().size(), 2u);
+    EXPECT_EQ(find_header(http.requests()[1], "x-session-affinity"),
+              "sess_affinity_42");
+    const json body = json::parse(http.requests()[1].body);
+    EXPECT_EQ(body["prompt_cache_key"], "sess_affinity_42");
+    EXPECT_EQ(body["messages"][0]["content"], "Static system prompt.");
+  }
+
+  // 3. Explicit prompt_cache_key and custom header name; unsafe CRLF value is
+  // rejected for headers by RequestTraceContext::IsSafeHeaderValue.
+  {
+    auto opts = TestOptions();
+    opts.prompt_cache.send_affinity_header = true;
+    opts.prompt_cache.affinity_header_name = "X-Custom-Cache-Key";
+    opts.prompt_cache.send_prompt_cache_key = true;
+    auto backend = OpenAiChatBackend::Create(opts, http);
+
+    ChatConversationOptions conv_opts;
+    conv_opts.trace_context.session_id = "sess_ignored";
+    conv_opts.prompt_cache_key = "explicit_cache_key_99";
+    auto conv = backend->CreateConversation(std::move(conv_opts));
+
+    CancelSource cancel;
+    const auto res = Send(*conv, kUserMessage, io, cancel.Token());
+    ASSERT_TRUE(res.response.ok()) << res.response.status();
+    ASSERT_EQ(http.requests().size(), 3u);
+    EXPECT_EQ(find_header(http.requests()[2], "X-Custom-Cache-Key"),
+              "explicit_cache_key_99");
+    const json body = json::parse(http.requests()[2].body);
+    EXPECT_EQ(body["prompt_cache_key"], "explicit_cache_key_99");
+  }
+}
+
+TEST(OpenAiChatBackendTest, EmitsCachedInputTokensInCanonicalAndTelemetryForBothFormats) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {
+           TextFrame("openai_ok"),
+           R"({"choices":[],"usage":{"prompt_tokens":400,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":320}}})",
+       }},
+      {.frames = {
+           TextFrame("deepseek_ok"),
+           R"({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":30,"prompt_cache_hit_tokens":450,"prompt_cache_miss_tokens":50}})",
+       }},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  {
+    auto opts = TestOptions();
+    opts.provider = UsageProvider::kOpenAi;
+    auto backend = OpenAiChatBackend::Create(opts, http);
+    auto conv = backend->CreateConversation(ChatConversationOptions{});
+    CancelSource cancel;
+    const auto res = Send(*conv, kUserMessage, io, cancel.Token());
+    ASSERT_TRUE(res.response.ok()) << res.response.status();
+    const json canonical = json::parse(*res.response);
+    EXPECT_EQ(canonical["usage"]["cached_input_tokens"], 320);
+  }
+  {
+    auto opts = TestOptions();
+    opts.provider = UsageProvider::kDeepSeek;
+    auto backend = OpenAiChatBackend::Create(opts, http);
+    auto conv = backend->CreateConversation(ChatConversationOptions{});
+    CancelSource cancel;
+    const auto res = Send(*conv, kUserMessage, io, cancel.Token());
+    ASSERT_TRUE(res.response.ok()) << res.response.status();
+    const json canonical = json::parse(*res.response);
+    EXPECT_EQ(canonical["usage"]["cached_input_tokens"], 450);
+  }
+
+  std::vector<json> completes;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "llm.complete") completes.push_back(j);
+  }
+  ASSERT_EQ(completes.size(), 2u);
+  EXPECT_EQ(completes[0].at("cached_input_tokens"), 320);
+  EXPECT_EQ(completes[1].at("cached_input_tokens"), 450);
+}
+
+TEST(OpenAiChatBackendTest, SoftThresholdCompactionPreservesPrefixArchivesOldTurnsAndKeepsHistoryForkable) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame(std::string(200, 'r'))}},
+      {.frames = {TextFrame(std::string(200, 's'))}},
+      {.frames = {TextFrame("final_after_compaction")}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  std::vector<std::vector<json>> archived_batches;
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 250;  // soft threshold = 150
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 1;
+  opts.context_compaction.key_constraints = {"Preserve API compatibility"};
+  opts.history_archive_callback = [&](const std::vector<json>& archived) {
+    archived_batches.push_back(archived);
+    return "archive://batch-" + std::to_string(archived_batches.size());
+  };
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conv_opts;
+  conv_opts.system_message_json =
+      R"([{"type":"text","text":"Immutable system prompt."}])";
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  CancelSource cancel;
+  const std::string long_user_1 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'x') + R"("}]})";
+  const std::string long_user_2 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'y') + R"("}]})";
+  const std::string user_3 =
+      R"({"role":"user","content":[{"type":"text","text":"turn 3 question"}]})";
+
+  ASSERT_TRUE(Send(*conv, long_user_1, io, cancel.Token()).response.ok());
+  ASSERT_TRUE(Send(*conv, long_user_2, io, cancel.Token()).response.ok());
+  ASSERT_TRUE(Send(*conv, user_3, io, cancel.Token()).response.ok());
+
+  ASSERT_FALSE(archived_batches.empty());
+
+  // The 3rd request should carry the untouched system prompt at index 0,
+  // followed by the compacted summary containing key constraints & archive ref,
+  // followed by the recent turn.
+  ASSERT_EQ(http.requests().size(), 3u);
+  const json req3 = json::parse(http.requests()[2].body);
+  ASSERT_GE(req3["messages"].size(), 3u);
+  EXPECT_EQ(req3["messages"][0]["role"], "system");
+  EXPECT_EQ(req3["messages"][0]["content"], "Immutable system prompt.");
+  EXPECT_EQ(req3["messages"][1]["role"], "user");
+  const std::string summary = req3["messages"][1]["content"].get<std::string>();
+  EXPECT_NE(summary.find("[Compacted Conversation Summary]"), std::string::npos);
+  EXPECT_NE(summary.find("Preserve API compatibility"), std::string::npos);
+  EXPECT_NE(summary.find("Archive Ref: archive://batch-"), std::string::npos);
+  EXPECT_EQ(req3["messages"].back()["content"], "turn 3 question");
+
+  // ExportHistory runs ValidateForkableHistory internally and must succeed.
+  const auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+
+  const bool logged_compaction = std::any_of(
+      logs.begin(), logs.end(), [](const json& j) {
+        return j.value("event", "") == "llm.context_compacted";
+      });
+  EXPECT_TRUE(logged_compaction);
+}
+
+TEST(OpenAiChatBackendTest, CompactionClampsKeepRecentTurnsToPreserveActiveTurn) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame(std::string(200, 'a'))}},
+      {.frames = {TextFrame("ok_turn_2")}},
+  });
+
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 150;
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 0;  // Must be clamped to >= 1.
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+
+  CancelSource cancel;
+  const std::string user_1 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'u') + R"("}]})";
+  const std::string active_turn_text = "active turn must survive compaction";
+  const std::string user_2 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      active_turn_text + R"("}]})";
+
+  ASSERT_TRUE(Send(*conv, user_1, io, cancel.Token()).response.ok());
+  ASSERT_TRUE(Send(*conv, user_2, io, cancel.Token()).response.ok());
+
+  ASSERT_EQ(http.requests().size(), 2u);
+  const json req2 = json::parse(http.requests()[1].body);
+  ASSERT_GE(req2["messages"].size(), 2u);
+  EXPECT_EQ(req2["messages"].back()["role"], "user");
+  EXPECT_EQ(req2["messages"].back()["content"], active_turn_text);
+}
+
+TEST(OpenAiChatBackendTest, CancelledOrImageRefRejectedSendDoesNotInvokeArchiveOrCompaction) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame(std::string(200, 'a'))}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  int archive_calls = 0;
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 150;
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 1;
+  opts.history_archive_callback = [&](const std::vector<json>&) {
+    ++archive_calls;
+    return std::string("archive://should-not-run");
+  };
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conv_opts;
+  conv_opts.image_ref_resolver =
+      [](std::vector<std::string>)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    co_return absl::UnavailableError("storage down");
+  };
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  // Turn 1 succeeds and fills context past soft threshold.
+  CancelSource active_cancel;
+  const std::string long_user_1 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'x') + R"("}]})";
+  ASSERT_TRUE(Send(*conv, long_user_1, io, active_cancel.Token()).response.ok());
+  EXPECT_EQ(archive_calls, 0);
+
+  // Pre-cancelled turn 2 must NOT archive or mutate history.
+  CancelSource pre_cancelled;
+  pre_cancelled.Cancel();
+  const auto cancelled_res =
+      Send(*conv, kUserMessage, io, pre_cancelled.Token());
+  EXPECT_EQ(cancelled_res.response.status().code(), absl::StatusCode::kCancelled);
+  EXPECT_EQ(archive_calls, 0);
+
+  // Turn 2 with failing image_ref_resolver must NOT archive or log compaction.
+  const auto rejected_res = Send(
+      *conv,
+      R"({"role":"user","content":[{"type":"text","text":"see"},{"type":"image_ref","key":"missing_img"}]})",
+      io, active_cancel.Token());
+  EXPECT_FALSE(rejected_res.response.ok());
+  EXPECT_EQ(archive_calls, 0);
+
+  const bool logged_compaction = std::any_of(
+      logs.begin(), logs.end(), [](const json& j) {
+        return j.value("event", "") == "llm.context_compacted";
+      });
+  EXPECT_FALSE(logged_compaction);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

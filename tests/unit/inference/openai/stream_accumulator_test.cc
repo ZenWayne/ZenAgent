@@ -296,5 +296,84 @@ TEST(StreamAccumulatorTest, MalformedUsageIsIgnoredNotACrash) {
   EXPECT_EQ(out["content"][0]["text"], "x");
 }
 
+TEST(StreamAccumulatorTest, ParsesOpenAiAndGeminiCachedTokens) {
+  for (UsageProvider provider :
+       {UsageProvider::kOpenAi, UsageProvider::kGoogle}) {
+    StreamAccumulator acc(provider);
+    acc.Feed(
+        R"({"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":80,)"
+        R"("prompt_tokens_details":{"cached_tokens":960}}})");
+    EXPECT_EQ(acc.input_tokens(), 1200);
+    EXPECT_EQ(acc.output_tokens(), 80);
+    EXPECT_EQ(acc.cached_input_tokens(), 960);
+    EXPECT_EQ(acc.usage().cached_input_tokens, 960);
+
+    const json out = json::parse(acc.Canonical());
+    ASSERT_TRUE(out.contains("usage"));
+    EXPECT_EQ(out["usage"]["input_tokens"], 1200);
+    EXPECT_EQ(out["usage"]["output_tokens"], 80);
+    EXPECT_EQ(out["usage"]["cached_input_tokens"], 960);
+  }
+}
+
+TEST(StreamAccumulatorTest, ParsesDeepSeekPromptCacheHitTokens) {
+  StreamAccumulator acc(UsageProvider::kDeepSeek);
+  acc.Feed(
+      R"({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,)"
+      R"("prompt_cache_hit_tokens":768,"prompt_cache_miss_tokens":232}})");
+  EXPECT_EQ(acc.cached_input_tokens(), 768);
+  const json out = json::parse(acc.Canonical());
+  EXPECT_EQ(out["usage"]["cached_input_tokens"], 768);
+}
+
+TEST(StreamAccumulatorTest, DualCachedTokenFieldsPreferProviderNativeWithoutDoubleCounting) {
+  {
+    StreamAccumulator openai_acc(UsageProvider::kOpenAi);
+    openai_acc.Feed(
+        R"({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,)"
+        R"("prompt_tokens_details":{"cached_tokens":400},)"
+        R"("prompt_cache_hit_tokens":350}})");
+    EXPECT_EQ(openai_acc.cached_input_tokens(), 400);
+  }
+  {
+    StreamAccumulator deepseek_acc(UsageProvider::kDeepSeek);
+    deepseek_acc.Feed(
+        R"({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,)"
+        R"("prompt_tokens_details":{"cached_tokens":400},)"
+        R"("prompt_cache_hit_tokens":350}})");
+    EXPECT_EQ(deepseek_acc.cached_input_tokens(), 350);
+  }
+  {
+    // Generic OpenAI gateway fronting DeepSeek still parses prompt_cache_hit_tokens.
+    StreamAccumulator fallback_acc(UsageProvider::kOpenAi);
+    fallback_acc.Feed(
+        R"({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,)"
+        R"("prompt_cache_hit_tokens":350}})");
+    EXPECT_EQ(fallback_acc.cached_input_tokens(), 350);
+  }
+}
+
+TEST(StreamAccumulatorTest, InvalidCachedTokensIgnoredAndZeroOmittedFromCanonical) {
+  StreamAccumulator acc;
+  acc.Feed(
+      R"({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,)"
+      R"("prompt_tokens_details":{"cached_tokens":0}}})");
+  EXPECT_EQ(acc.cached_input_tokens(), 0);
+  const json out_zero = json::parse(acc.Canonical());
+  EXPECT_FALSE(out_zero["usage"].contains("cached_input_tokens"));
+
+  acc.Feed(
+      R"({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,)"
+      R"("prompt_tokens_details":{"cached_tokens":64}}})");
+  EXPECT_EQ(acc.cached_input_tokens(), 64);
+
+  for (const auto& bad : {"-1", "9223372036854775808", "\"64\"", "null", "12.5"}) {
+    acc.Feed(std::string(
+                 R"({"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":)") +
+             bad + "}}}");
+    EXPECT_EQ(acc.cached_input_tokens(), 64);
+  }
+}
+
 }  // namespace
 }  // namespace agentflow::openai

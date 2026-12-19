@@ -26,6 +26,19 @@ cc_test(
 )
 
 cc_test(
+    name = "context_compactor_test",
+    size = "small",
+    srcs = ["context_compactor_test.cc"],
+    deps = [
+        "//agentflow/inference/openai:context_compactor",
+        "//agentflow/inference/openai:message_map",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
     name = "openai_chat_backend_test",
     size = "small",
     srcs = ["openai_chat_backend_test.cc"],
