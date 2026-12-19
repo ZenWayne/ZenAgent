@@ -9,7 +9,7 @@ GitHub `origin` 是代码与 PR 主仓库；私有 Forgejo `wayne/zenagent` 保�
 - Forgejo 页面：<http://100.121.231.24:3001/wayne/zenagent>
 - 本机 API / CLI 入口：`http://127.0.0.1:3001`
 - Git remote：`forgejo`（`git remote -v` 核对，不覆盖已有 remote）
-- 运行标签：`linux-small`
+- 运行标签：`k3s-local`
 
 日常查询、派发、等待、下载 artifacts 一律走 `fj`（v0.7.0，认证交给 `fj auth`）：
 

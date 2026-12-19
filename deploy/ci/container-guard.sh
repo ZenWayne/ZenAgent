@@ -68,7 +68,8 @@ if [[ ${1:-} == --probe ]]; then
   exit 1
 fi
 
-[[ -f /run/.containerenv || -f /.dockerenv ]] || die 'no container marker; host execution is forbidden'
+[[ -f /run/.containerenv || -f /.dockerenv || -s ${CI_ZEN_TOOLCHAIN_DIR:-/opt/zen-ci-toolchain}/cxx-abi.sha256 ]] \
+  || die 'no container marker; host execution is forbidden'
 # Unified K3s C++ toolchain image (zen-ci-toolchain:ubuntu24-bazel8.4.2) bakes
 # /opt/zen-ci-toolchain/cxx-abi.sha256 + CI_BAZEL_VERSION without CI_CONTAINER.
 if [[ ${CI_CONTAINER:-0} != 1 && -s ${CI_ZEN_TOOLCHAIN_DIR:-/opt/zen-ci-toolchain}/cxx-abi.sha256 ]]; then
