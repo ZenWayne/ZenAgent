@@ -12,7 +12,7 @@ on:
       runner:
         description: 'Prepared ordinary-CI runner label; must expose the local zen-ci images'
         type: string
-        default: linux-small
+        default: k3s-local
       source_ref:
         description: 'Source ref to verify; use a full SHA already synced to Forgejo'
         type: string
@@ -45,7 +45,7 @@ concurrency:
 jobs:
   classify:
     name: CI contracts & classification
-    runs-on: ${{ inputs.runner || 'linux-small' }}
+    runs-on: ${{ inputs.runner || 'k3s-local' }}
     container:
       image: localhost/zen-ci:lite-v1
     timeout-minutes: 10
@@ -200,7 +200,7 @@ jobs:
     enable-openid-connect: true
     needs: classify
     if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_all != 'true' && needs.classify.outputs.run_verify == 'true'
-    runs-on: ${{ inputs.runner || 'linux-small' }}
+    runs-on: ${{ inputs.runner || 'k3s-local' }}
     container:
       image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
       volumes:
@@ -338,7 +338,7 @@ jobs:
     name: quality
     needs: [classify, verify]
     if: always() && !cancelled() && needs.classify.result != 'cancelled' && needs.verify.result != 'cancelled'
-    runs-on: ${{ inputs.runner || 'linux-small' }}
+    runs-on: ${{ inputs.runner || 'k3s-local' }}
     container:
       image: localhost/zen-ci:lite-v1
     timeout-minutes: 5
@@ -373,7 +373,7 @@ jobs:
     name: Report master CI status
     needs: [classify, verify, quality]
     if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
-    runs-on: ${{ inputs.runner || 'linux-small' }}
+    runs-on: ${{ inputs.runner || 'k3s-local' }}
     container:
       image: localhost/zen-ci:lite-v1
     timeout-minutes: 5

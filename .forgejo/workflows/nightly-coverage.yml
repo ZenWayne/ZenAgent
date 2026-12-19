@@ -10,7 +10,7 @@ on:
       runner:
         description: 'Forgejo Actions runner label'
         type: string
-        default: linux-small
+        default: k3s-local
       source_ref:
         description: 'Optional ref or full commit SHA to measure'
         type: string
@@ -36,7 +36,7 @@ jobs:
   nightly-coverage:
     name: Nightly full Bazel coverage
     enable-openid-connect: true
-    runs-on: ${{ inputs.runner || 'linux-small' }}
+    runs-on: ${{ inputs.runner || 'k3s-local' }}
     container:
       image: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || '127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
       volumes:
