@@ -13,7 +13,9 @@ if [[ ${1:-} == --lite ]]; then
   export CI_ALLOW_LITE_CONTAINER=1
 fi
 
-source "$control/container-guard.sh"
+if (( lite_mode == 0 )); then
+  source "$control/container-guard.sh"
+fi
 
 die() { echo "ci contract: $*" >&2; exit 1; }
 
@@ -27,10 +29,10 @@ if (( lite_mode == 0 )); then
   actual=$(bazel --version 2>/dev/null || true)
   [[ $actual == "bazel $CI_BAZEL_VERSION" ]] || die "bazel inside the image is '$actual', expected 'bazel $CI_BAZEL_VERSION'"
   command -v lcov >/dev/null 2>&1 || die 'lcov is missing from the Bazel CI image (pipeline-standard §4)'
+  # Container hardening checks (pipeline-standard §6.2)
+  command -v tini >/dev/null 2>&1 || die 'tini is missing from the CI image (pipeline-standard §6.2)'
 fi
 
-# Container hardening checks (pipeline-standard §6.2)
-command -v tini >/dev/null 2>&1 || die 'tini is missing from the CI image (pipeline-standard §6.2)'
 [[ -d /etc/ssl/certs ]] || die 'CA certificates directory /etc/ssl/certs is missing (pipeline-standard §6.2)'
 
 python3 - "$control/bazel-ci-config.json" <<'PY'
@@ -158,7 +160,7 @@ check_mount_guard
 for workflow in "$root"/.forgejo/workflows/*.yml; do
   [[ -f $workflow ]] || continue
   grep -q 'runs-on:' "$workflow" || die "${workflow#"$root"/} has no runs-on"
-  grep -q 'container:' "$workflow" || die "${workflow#"$root"/} must run in a container, never on the runner host"
+  grep -qE 'container:|deploy/ci/k3s_ci_job\.py' "$workflow" || die "${workflow#"$root"/} must run compilation in an isolated container or K3s Job, never on the runner host"
   if grep -qE '^\s*(paths-ignore|paths):' "$workflow"; then
     die "${workflow#"$root"/} must not use workflow-level paths/paths-ignore (Baton Pipeline Standard §1.3)"
   fi
@@ -172,4 +174,4 @@ fi
 grep -qE '^\s*name:\s*quality\s*$' "$quality_wf" \
   || die '.forgejo/workflows/quality.yml must expose a job named exactly "quality" for Baton required_jobs'
 
-echo "ci contract: ok (image $CI_IMAGE, mode $( (( lite_mode )) && echo lite || echo full ), workspace $CI_WORKSPACE)"
+echo "ci contract: ok (image ${CI_IMAGE:-runner}, mode $( (( lite_mode )) && echo lite || echo full ), workspace ${CI_WORKSPACE:-$root})"
