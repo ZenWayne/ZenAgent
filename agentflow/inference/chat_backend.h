@@ -15,6 +15,7 @@
 
 #include "agentflow/core/cancel.h"
 #include "agentflow/inference/model_name.h"
+#include "agentflow/observability/trace_context.h"
 
 namespace agentflow {
 
@@ -65,6 +66,10 @@ struct ChatConversationOptions {
   // cannot fork its history ignores this; SubAgentRuntime rejects a fork onto
   // such a backend instead of silently falling back to a clean context.
   std::string initial_history_json;
+
+  // Optional conversation-level trace context (e.g. session_id, user_id).
+  // Per-turn SendOptions::trace_context overrides any overlapping fields.
+  observability::RequestTraceContext trace_context;
 };
 
 // Single-turn request overrides applied ONLY to one SendAsync invocation.
@@ -76,6 +81,9 @@ struct SendOptions {
   // When false, omits tool schemas for this single SendAsync request without
   // mutating the conversation's configured tools_json.
   bool allow_tools = true;
+  // Per-turn request trace context propagated to outbound LLM HTTP headers
+  // (X-Request-Id, traceparent, X-Turn-Id) and structured JSON telemetry logs.
+  observability::RequestTraceContext trace_context;
 };
 
 // One multi-turn conversation. The implementation OWNS history: locally the

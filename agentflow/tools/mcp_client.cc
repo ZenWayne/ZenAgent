@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include <asio/as_tuple.hpp>
+#include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/experimental/channel.hpp>
@@ -28,6 +31,7 @@
 #include <asio/read_until.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <nlohmann/json.hpp>
@@ -35,6 +39,7 @@
 #include "agentflow/net/http_client.h"
 #include "agentflow/net/https_client.h"
 #include "agentflow/net/http_parse.h"
+#include "agentflow/observability/json_log.h"
 #include "agentflow/tools/mcp_http_codec.h"
 
 namespace agentflow::mcp {
@@ -56,6 +61,25 @@ std::string ToLowerAscii(std::string_view s) {
   std::transform(out.begin(), out.end(), out.begin(),
                  [](unsigned char c) { return std::tolower(c); });
   return out;
+}
+
+double ElapsedMs(std::chrono::steady_clock::time_point start) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  return std::round(static_cast<double>(us) / 100.0) / 10.0;
+}
+
+observability::RequestTraceContext EffectiveMcpTrace(
+    const McpCallContext& context) {
+  observability::RequestTraceContext trace = context.trace_context;
+  if (trace.session_id.empty() && !context.session_id.empty()) {
+    trace.session_id = context.session_id;
+  }
+  if (!context.tool_call_id.empty()) {
+    trace.tool_call_id = context.tool_call_id;
+  }
+  return trace;
 }
 
 ToolSchema ToolSchemaFromMcp(const json& tool) {
@@ -149,22 +173,56 @@ class McpClient::Impl
   asio::awaitable<absl::StatusOr<std::string>> CallTool(
       std::string_view name, std::string_view args_json,
       const CancelToken& cancel, const McpCallContext& context) {
-    if (auto s = co_await EnsureReady(); !s.ok()) co_return s;
+    const auto start_tp = std::chrono::steady_clock::now();
+    const auto trace = EffectiveMcpTrace(context);
+    auto log_call_failed = [&](const absl::Status& s) {
+      const auto level = absl::IsCancelled(s)
+                             ? observability::LogLevel::kWarn
+                             : observability::LogLevel::kError;
+      observability::LogJson(
+          level, "mcp.call_failed", "MCP tool call failed", trace,
+          {{"tool", std::string(name)},
+           {"server", spec_.command_or_url()},
+           {"duration_ms", ElapsedMs(start_tp)},
+           {"timed_out", false},
+           {"status_code", absl::StatusCodeToString(s.code())},
+           {"error", observability::TruncateUtf8(s.message(), 512)}});
+    };
+
+    if (auto s = co_await EnsureReady(); !s.ok()) {
+      const bool coro_cancelled =
+          (co_await asio::this_coro::cancellation_state).cancelled() !=
+          asio::cancellation_type::none;
+      if (!coro_cancelled || cancel.IsCancelled()) {
+        log_call_failed(s);
+      }
+      co_return s;
+    }
 
     json arguments = json::object();
     if (!args_json.empty()) {
       try {
         arguments = json::parse(args_json);
       } catch (const json::parse_error& e) {
-        co_return absl::InvalidArgumentError(
+        auto s = absl::InvalidArgumentError(
             std::string("args_json parse error: ") + e.what());
+        log_call_failed(s);
+        co_return s;
       }
     }
     json params = {{"name", std::string(name)}, {"arguments", arguments}};
 
     auto result = co_await SendRequest("tools/call", std::move(params), cancel,
                                        context);
-    if (!result.ok()) co_return result.status();
+    if (!result.ok()) {
+      const bool coro_cancelled =
+          (co_await asio::this_coro::cancellation_state).cancelled() !=
+          asio::cancellation_type::none;
+      if (!coro_cancelled || cancel.IsCancelled()) {
+        log_call_failed(result.status());
+      }
+      co_return result.status();
+    }
     co_return result->dump();
   }
 
@@ -317,9 +375,14 @@ class McpClient::Impl
       argv.push_back(nullptr);
 
       ::execvp(spec_.command_or_url().c_str(), argv.data());
-      // execvp only returns on failure.
-      std::fprintf(stderr, "agentflow MCP stdio exec failed: %s\n",
-                   std::strerror(errno));
+      // execvp only returns on failure. Stay strictly async-signal-safe after
+      // fork() (no heap allocation or mutexes).
+      static constexpr char kExecErrJson[] =
+          "{\"level\":\"error\",\"service\":\"agentflow\","
+          "\"event\":\"mcp.attach\",\"msg\":\"MCP stdio execvp failed\"}\n";
+      const ssize_t ignored =
+          ::write(STDERR_FILENO, kExecErrJson, sizeof(kExecErrJson) - 1);
+      (void)ignored;
       ::_exit(127);
     }
 
@@ -445,15 +508,20 @@ class McpClient::Impl
     // invocation view decides whether a call receives it; this MCP transport
     // deliberately does not know individual tool names.  It never becomes
     // model-visible arguments or an MCP schema field.
-    if (msg["method"] == "tools/call" && !context.session_id.empty()) {
-      req.headers.emplace_back("X-Zen-Chat-Session-Id", context.session_id);
-      // This credential authenticates the otherwise opaque session id as
-      // gateway metadata.  It is intentionally an environment-only value:
-      // MCP tool schemas and model-visible arguments must never contain it.
-      if (const char* token = std::getenv("ZEN_MCP_METADATA_TOKEN");
-          token != nullptr && *token != '\0') {
-        req.headers.emplace_back("X-Zen-Metadata-Token", token);
+    if (msg["method"] == "tools/call") {
+      if (!context.session_id.empty()) {
+        req.headers.emplace_back("X-Zen-Chat-Session-Id", context.session_id);
+        // This credential authenticates the otherwise opaque session id as
+        // gateway metadata.  It is intentionally an environment-only value:
+        // MCP tool schemas and model-visible arguments must never contain it.
+        if (const char* token = std::getenv("ZEN_MCP_METADATA_TOKEN");
+            token != nullptr && *token != '\0') {
+          req.headers.emplace_back("X-Zen-Metadata-Token", token);
+        }
       }
+      const auto trace = EffectiveMcpTrace(context);
+      trace.AppendHttpHeaders(req.headers, /*include_tool_call_id=*/true);
+      req.trace_context = trace;
     }
 
     net::HttpResponseHead head;

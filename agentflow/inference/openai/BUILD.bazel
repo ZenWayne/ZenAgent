@@ -54,6 +54,8 @@ cc_library(
         "//agentflow/inference:chat_backend",
         "//agentflow/inference:model_name",
         "//agentflow/net:http_client",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",

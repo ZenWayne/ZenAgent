@@ -5,7 +5,9 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +25,7 @@
 #include <asio/write.hpp>
 
 #include "agentflow/net/http_parse.h"
+#include "agentflow/observability/json_log.h"
 
 // VARIANT A only:
 #include <asio/ssl.hpp>
@@ -62,6 +65,29 @@ absl::StatusCode MapHttpStatus(int code) {
   return absl::StatusCode::kUnknown;
 }
 
+enum class TimeoutPhase { kNone, kConnect, kWrite, kReadIdle };
+
+std::string_view TimeoutPhaseName(TimeoutPhase phase) {
+  switch (phase) {
+    case TimeoutPhase::kConnect:
+      return "connect";
+    case TimeoutPhase::kWrite:
+      return "write";
+    case TimeoutPhase::kReadIdle:
+      return "read_idle";
+    case TimeoutPhase::kNone:
+      return "none";
+  }
+  return "none";
+}
+
+double ElapsedMs(std::chrono::steady_clock::time_point start) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count();
+  return std::round(static_cast<double>(us) / 100.0) / 10.0;
+}
+
 // One request's connection. Held by shared_ptr so the cancellation hook stays
 // valid for as long as the socket does.
 //
@@ -75,6 +101,15 @@ class Connection : public std::enable_shared_from_this<Connection> {
         ssl_ctx_(asio::ssl::context::tls_client),
         stream_(io, ssl_ctx_),
         deadline_(io) {}
+
+  TimeoutPhase timed_out_phase() const {
+    return timed_out_phase_.load(std::memory_order_relaxed);
+  }
+
+  std::chrono::milliseconds timeout_for(TimeoutPhase phase) const {
+    return phase == TimeoutPhase::kConnect ? opts_.connect_timeout
+                                           : opts_.read_timeout;
+  }
 
   // Idempotent and safe from any thread. Pending async ops then complete with
   // operation_aborted, which is how both cancellation and timeout unblock a
@@ -132,11 +167,16 @@ class Connection : public std::enable_shared_from_this<Connection> {
     auto executor = co_await asio::this_coro::executor;
     asio::ip::tcp::resolver resolver(executor);
 
-    ArmDeadline(opts_.connect_timeout);
+    ArmDeadline(opts_.connect_timeout, TimeoutPhase::kConnect);
     auto [rec, endpoints] = co_await resolver.async_resolve(
         url.host, url.port, asio::as_tuple(asio::use_awaitable));
     if (rec) {
       DisarmDeadline();
+      if (timed_out_phase() == TimeoutPhase::kConnect) {
+        co_return absl::UnavailableError(absl::StrCat(
+            "connect timeout after ", opts_.connect_timeout.count(),
+            "ms resolving ", url.host));
+      }
       co_return absl::UnavailableError(
           absl::StrCat("cannot resolve ", url.host, ": ", rec.message()));
     }
@@ -145,6 +185,11 @@ class Connection : public std::enable_shared_from_this<Connection> {
         stream_.next_layer(), endpoints, asio::as_tuple(asio::use_awaitable));
     if (cec) {
       DisarmDeadline();
+      if (timed_out_phase() == TimeoutPhase::kConnect) {
+        co_return absl::UnavailableError(absl::StrCat(
+            "connect timeout after ", opts_.connect_timeout.count(), "ms to ",
+            url.host, ":", url.port));
+      }
       co_return absl::UnavailableError(
           absl::StrCat("cannot connect to ", url.host, ":", url.port, ": ",
                         cec.message()));
@@ -155,6 +200,11 @@ class Connection : public std::enable_shared_from_this<Connection> {
           asio::ssl::stream_base::client, asio::as_tuple(asio::use_awaitable));
       if (hec) {
         DisarmDeadline();
+        if (timed_out_phase() == TimeoutPhase::kConnect) {
+          co_return absl::UnavailableError(absl::StrCat(
+              "TLS handshake timeout after ", opts_.connect_timeout.count(),
+              "ms with ", url.host));
+        }
         co_return absl::UnavailableError(
             absl::StrCat("TLS handshake with ", url.host, " failed: ",
                           hec.message()));
@@ -165,7 +215,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
   }
 
   asio::awaitable<absl::Status> WriteAll(const std::string& bytes) {
-    ArmDeadline(opts_.read_timeout);
+    ArmDeadline(opts_.read_timeout, TimeoutPhase::kWrite);
     auto buf = asio::buffer(bytes);
     auto [ec, n] =
         tls_ ? co_await asio::async_write(stream_, buf,
@@ -175,6 +225,10 @@ class Connection : public std::enable_shared_from_this<Connection> {
     DisarmDeadline();
     (void)n;
     if (ec) {
+      if (timed_out_phase() == TimeoutPhase::kWrite) {
+        co_return absl::UnavailableError(absl::StrCat(
+            "request write timeout after ", opts_.read_timeout.count(), "ms"));
+      }
       co_return absl::UnavailableError(
           absl::StrCat("request write failed: ", ec.message()));
     }
@@ -186,7 +240,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
   // Connection: close.
   asio::awaitable<absl::StatusOr<std::string>> ReadSome() {
     std::array<char, 8192> buf{};
-    ArmDeadline(opts_.read_timeout);
+    ArmDeadline(opts_.read_timeout, TimeoutPhase::kReadIdle);
     auto asio_buf = asio::buffer(buf);
     auto [ec, n] =
         tls_ ? co_await stream_.async_read_some(
@@ -201,6 +255,11 @@ class Connection : public std::enable_shared_from_this<Connection> {
         ec == asio::ssl::error::stream_truncated) {
       co_return std::string{};
     }
+    if (timed_out_phase() == TimeoutPhase::kReadIdle) {
+      co_return absl::UnavailableError(absl::StrCat(
+          "response read idle timeout after ", opts_.read_timeout.count(),
+          "ms"));
+    }
     co_return absl::UnavailableError(
         absl::StrCat("response read failed: ", ec.message()));
   }
@@ -210,12 +269,16 @@ class Connection : public std::enable_shared_from_this<Connection> {
   // completes with operation_aborted instead of hanging forever. read_timeout
   // is an IDLE timeout — it is re-armed per read, so a model that streams
   // steadily for minutes is never killed mid-answer.
-  void ArmDeadline(std::chrono::milliseconds d) {
+  void ArmDeadline(std::chrono::milliseconds d, TimeoutPhase phase) {
+    timed_out_phase_.store(TimeoutPhase::kNone, std::memory_order_relaxed);
     deadline_.expires_after(d);
     auto self = weak_from_this();
-    deadline_.async_wait([self](const asio::error_code& ec) {
+    deadline_.async_wait([self, phase](const asio::error_code& ec) {
       if (ec) return;  // cancelled, i.e. the operation finished in time
-      if (auto c = self.lock()) c->Close();
+      if (auto c = self.lock()) {
+        c->timed_out_phase_.store(phase, std::memory_order_relaxed);
+        c->Close();
+      }
     });
   }
   void DisarmDeadline() { deadline_.cancel(); }
@@ -224,6 +287,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
   asio::ssl::context ssl_ctx_;                       // declared before stream_
   asio::ssl::stream<asio::ip::tcp::socket> stream_;
   asio::steady_timer deadline_;
+  std::atomic<TimeoutPhase> timed_out_phase_{TimeoutPhase::kNone};
   bool tls_ = false;
 };
 
@@ -244,7 +308,21 @@ class HttpsClient::Impl {
     auto url = ParseUrl(req.url);
     if (!url.ok()) co_return url.status();
 
+    const auto start_tp = std::chrono::steady_clock::now();
+    req.trace_context.AppendHttpHeaders(req.headers);
+
     auto conn = std::make_shared<Connection>(io_, opts_);
+    auto log_timeout = [&](const absl::Status& s) {
+      const TimeoutPhase phase = conn->timed_out_phase();
+      if (phase == TimeoutPhase::kNone || cancel.IsCancelled()) return;
+      observability::LogWarn(
+          "http.timeout", s.message(), req.trace_context,
+          {{"phase", TimeoutPhaseName(phase)},
+           {"host", url->host},
+           {"timeout_ms", conn->timeout_for(phase).count()},
+           {"duration_ms", ElapsedMs(start_tp)}});
+    };
+
     // A cancel closes the socket, so the in-flight co_await returns an error
     // which the checks below convert to Cancelled.
     //
@@ -261,13 +339,17 @@ class HttpsClient::Impl {
     });
 
     if (auto s = co_await conn->Connect(*url); !s.ok()) {
-      co_return cancel.IsCancelled() ? absl::CancelledError("cancelled") : s;
+      if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+      log_timeout(s);
+      co_return s;
     }
     if (auto s = co_await conn->WriteAll(
             BuildRequestBytes(*url, req, /*sse=*/on_event != nullptr || inbound != nullptr,
                               inbound ? "GET" : "POST"));
         !s.ok()) {
-      co_return cancel.IsCancelled() ? absl::CancelledError("cancelled") : s;
+      if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+      log_timeout(s);
+      co_return s;
     }
 
     // Read the response head.
@@ -282,8 +364,9 @@ class HttpsClient::Impl {
       }
       auto chunk = co_await conn->ReadSome();
       if (!chunk.ok()) {
-        co_return cancel.IsCancelled() ? absl::CancelledError("cancelled")
-                                        : chunk.status();
+        if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+        log_timeout(chunk.status());
+        co_return chunk.status();
       }
       if (chunk->empty()) {
         co_return absl::UnavailableError(
@@ -373,8 +456,9 @@ class HttpsClient::Impl {
 
       auto chunk = co_await conn->ReadSome();
       if (!chunk.ok()) {
-        co_return cancel.IsCancelled() ? absl::CancelledError("cancelled")
-                                        : chunk.status();
+        if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
+        log_timeout(chunk.status());
+        co_return chunk.status();
       }
       if (chunk->empty()) break;  // peer closed: end of body
       if (auto s = co_await consume(*chunk); !s.ok()) co_return s;

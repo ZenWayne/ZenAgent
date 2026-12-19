@@ -7,13 +7,17 @@
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/as_tuple.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include "agentflow/net/http_client.h"
 #include "agentflow/net/http_parse.h"
+#include "agentflow/observability/json_log.h"
+#include "agentflow/observability/trace_context.h"
 #include "agentflow/tools/mcp_client.h"
+#include "agentflow/tools/mcp_tool_adapter.h"
 #include "mcp_spec.pb.h"
 
 namespace agentflow::mcp {
@@ -33,6 +37,8 @@ class FakeHttpClient : public net::IHttpClient {
   std::vector<net::HttpRequest> seen;
   std::vector<Canned> canned;
   std::size_t next = 0;
+  std::chrono::milliseconds post_delay{0};
+  std::size_t delay_on_request_index = static_cast<std::size_t>(-1);
   std::vector<net::HttpRequest> gets;
   std::function<asio::awaitable<absl::Status>(const net::SseEventHandler&,
       const CancelToken&, net::HttpResponseHead*)> on_get;
@@ -52,7 +58,13 @@ class FakeHttpClient : public net::IHttpClient {
   asio::awaitable<absl::StatusOr<std::string>> Post(
       net::HttpRequest req, const CancelToken& cancel,
       net::HttpResponseHead* out_head) override {
+    const std::size_t req_index = seen.size();
     seen.push_back(req);
+    if (post_delay.count() > 0 && req_index == delay_on_request_index) {
+      asio::steady_timer timer(co_await asio::this_coro::executor, post_delay);
+      auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+      if (ec) co_return absl::UnavailableError("fake: post aborted");
+    }
     if (cancel.IsCancelled()) co_return absl::CancelledError("cancelled");
     if (next >= canned.size()) {
       co_return absl::InternalError("fake: no canned response left");
@@ -659,6 +671,142 @@ TEST(McpHttpClient, FailedPostBreaksClientAndForcesRehandshake) {
   EXPECT_EQ(json::parse(fake->seen[4].body)["method"],
             "notifications/initialized");
   EXPECT_EQ(HeaderOf(fake->seen[5], "Mcp-Session-Id"), "S11");
+}
+
+TEST(McpHttpClient, ToolsCallPropagatesTraceHeadersAndLogsFailure) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_TRACE"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+      {503, {}, "upstream down"},
+  };
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  McpCallContext base_ctx;
+  base_ctx.session_id = "sess_mcp_1";
+  base_ctx.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  base_ctx.trace_context.traceparent =
+      "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01";
+  base_ctx.trace_context.req_id = "req_mcp_1";
+  base_ctx.trace_context.turn_id = "turn_mcp_1";
+  base_ctx.trace_context.user_id = "user_mcp_1";
+
+  ToolSchema schema{.name = "render", .description = "d", .params_json_schema = "{}"};
+  auto adapter = std::make_shared<McpToolAdapter>(client, "render", schema)
+                     ->WithCallContext(base_ctx);
+
+  std::string ok_res;
+  std::string fail_res;
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        ok_res = co_await adapter->Invoke("{}", "call_abc_1", CancelToken{});
+        fail_res = co_await adapter->Invoke("{}", "call_abc_2", CancelToken{});
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 4u);
+  // Request 2 is the first tools/call.
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Request-Id"), "req_mcp_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "traceparent"),
+            "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Turn-Id"), "turn_mcp_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Tool-Call-Id"), "call_abc_1");
+  EXPECT_EQ(HeaderOf(fake->seen[2], "X-Zen-Chat-Session-Id"), "sess_mcp_1");
+
+  // Request 3 failed with HTTP 503 and must emit ERROR mcp.call_failed.
+  EXPECT_TRUE(json::parse(fail_res).value("isError", false));
+  const auto it = std::find_if(logs.begin(), logs.end(), [](const json& j) {
+    return j.value("event", "") == "mcp.call_failed";
+  });
+  ASSERT_NE(it, logs.end());
+  EXPECT_EQ(it->at("level"), "error");
+  EXPECT_EQ(it->at("tool"), "render");
+  EXPECT_EQ(it->at("tool_call_id"), "call_abc_2");
+  EXPECT_EQ(it->at("req_id"), "req_mcp_1");
+  EXPECT_EQ(it->at("turn_id"), "turn_mcp_1");
+  EXPECT_EQ(it->at("trace_id"), "0123456789abcdef0123456789abcdef");
+  EXPECT_EQ(it->at("timed_out"), false);
+}
+
+TEST(McpHttpClient, AdapterTimeoutOverRealMcpClientEmitsSingleTimedOutLog) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_TO"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+  fake->post_delay = std::chrono::milliseconds(200);
+  fake->delay_on_request_index = 2;  // tools/call request
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  McpCallContext ctx;
+  ctx.session_id = "sess_to_real";
+  ctx.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  ctx.trace_context.req_id = "req_to_real";
+  ctx.trace_context.turn_id = "turn_to_real";
+
+  ToolSchema schema{.name = "slow_render", .description = "d", .params_json_schema = "{}"};
+  auto adapter =
+      std::make_shared<McpToolAdapter>(client, "slow_render", schema,
+                                       std::chrono::milliseconds(20))
+          ->WithCallContext(ctx);
+
+  std::string out;
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        out = co_await adapter->Invoke("{}", "call_to_real_1", CancelToken{});
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  const json parsed_out = json::parse(out);
+  EXPECT_TRUE(parsed_out.value("isError", false));
+
+  std::vector<json> call_failed_logs;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "mcp.call_failed") {
+      call_failed_logs.push_back(j);
+    }
+  }
+  ASSERT_EQ(call_failed_logs.size(), 1u);
+  EXPECT_EQ(call_failed_logs[0].at("level"), "error");
+  EXPECT_EQ(call_failed_logs[0].at("tool"), "slow_render");
+  EXPECT_EQ(call_failed_logs[0].at("tool_call_id"), "call_to_real_1");
+  EXPECT_EQ(call_failed_logs[0].at("timed_out"), true);
+  EXPECT_EQ(call_failed_logs[0].at("timeout_ms"), 20);
+  EXPECT_EQ(call_failed_logs[0].at("status_code"), "DEADLINE_EXCEEDED");
 }
 
 }  // namespace

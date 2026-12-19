@@ -1,7 +1,9 @@
 // tests/unit/inference/openai/openai_chat_backend_test.cc
 #include "agentflow/inference/openai/openai_chat_backend.h"
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,6 +15,8 @@
 #include <nlohmann/json.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/observability/json_log.h"
+#include "agentflow/observability/trace_context.h"
 #include "tests/support/fake_http_client.h"
 
 namespace agentflow::openai {
@@ -1413,6 +1417,131 @@ TEST(OpenAiChatBackendTest,
   auto exported = conv->ExportHistory();
   ASSERT_TRUE(exported.ok()) << exported.status();
   EXPECT_FALSE(json::parse(*exported, nullptr, false).is_discarded());
+}
+
+TEST(OpenAiChatBackendTest, PropagatesTraceHeadersAndEmitsTtftAndUsageTelemetry) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {
+           R"({"model":"served-vision-v1","choices":[{"delta":{"content":"hi"}}]})",
+           R"({"choices":[{"delta":{},"finish_reason":"stop"}]})",
+           R"({"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":15}})",
+       }},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto opts = TestOptions();
+  opts.model = "base-text-model";
+  opts.vision_model = "vision-fallback-model";
+  auto backend = OpenAiChatBackend::Create(opts, http);
+
+  ChatConversationOptions conv_opts;
+  conv_opts.trace_context.session_id = "sess_chat_1";
+  conv_opts.trace_context.user_id = "user_42";
+  conv_opts.image_ref_resolver =
+      [](std::vector<std::string> keys)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    std::map<std::string, std::string> out;
+    for (const auto& k : keys) out[k] = "https://cdn.example.com/" + k;
+    co_return out;
+  };
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  SendOptions send_opts;
+  send_opts.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  send_opts.trace_context.traceparent =
+      "00-0123456789abcdef0123456789abcdef-1122334455667788-01";
+  send_opts.trace_context.req_id = "req_llm_1";
+  send_opts.trace_context.turn_id = "turn_llm_1";
+
+  CancelSource cancel;
+  const auto res = SendWithOptions(
+      *conv,
+      R"({"role":"user","content":[{"type":"text","text":"look"},{"type":"image_ref","key":"img1"}]})",
+      send_opts, io, cancel.Token());
+  ASSERT_TRUE(res.response.ok()) << res.response.status();
+
+  ASSERT_EQ(http.requests().size(), 1u);
+  auto find_header = [&](std::string_view name) -> std::string {
+    for (const auto& [k, v] : http.requests()[0].headers) {
+      if (k == name) return v;
+    }
+    return {};
+  };
+  EXPECT_EQ(find_header("X-Request-Id"), "req_llm_1");
+  EXPECT_EQ(find_header("traceparent"),
+            "00-0123456789abcdef0123456789abcdef-1122334455667788-01");
+  EXPECT_EQ(find_header("X-Turn-Id"), "turn_llm_1");
+
+  ASSERT_FALSE(logs.empty());
+  const auto it = std::find_if(logs.begin(), logs.end(), [](const json& j) {
+    return j.value("event", "") == "llm.complete";
+  });
+  ASSERT_NE(it, logs.end());
+  EXPECT_EQ(it->at("level"), "info");
+  EXPECT_EQ(it->at("trace_id"), "0123456789abcdef0123456789abcdef");
+  EXPECT_EQ(it->at("req_id"), "req_llm_1");
+  EXPECT_EQ(it->at("turn_id"), "turn_llm_1");
+  EXPECT_EQ(it->at("session_id"), "sess_chat_1");
+  EXPECT_EQ(it->at("user_id"), "user_42");
+  EXPECT_EQ(it->at("model"), "vision-fallback-model");
+  EXPECT_EQ(it->at("configured_model"), "base-text-model");
+  EXPECT_EQ(it->at("served_model"), "served-vision-v1");
+  EXPECT_EQ(it->at("model_route"), "vision_fallback");
+  EXPECT_EQ(it->at("prompt_tokens"), 120);
+  EXPECT_EQ(it->at("completion_tokens"), 15);
+  EXPECT_EQ(it->at("finish_reason"), "stop");
+  EXPECT_EQ(it->at("retries"), 0);
+  EXPECT_TRUE(it->contains("ttft_ms"));
+  EXPECT_TRUE(it->contains("duration_ms"));
+}
+
+TEST(OpenAiChatBackendTest, LogsWarnLlmRetryOn429And5xxThenCompletes) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.status = absl::ResourceExhaustedError("HTTP 429: rate limited")},
+      {.status = absl::UnavailableError("HTTP 503: upstream unavailable")},
+      {.frames = {TextFrame("recovered")}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+  SendOptions send_opts;
+  send_opts.trace_context.trace_id = "abcdef0123456789abcdef0123456789";
+  send_opts.trace_context.req_id = "req_retry_1";
+  send_opts.trace_context.turn_id = "turn_retry_1";
+
+  CancelSource cancel;
+  const auto res =
+      SendWithOptions(*conv, R"({"role":"user","content":"retry me"})",
+                      send_opts, io, cancel.Token());
+  ASSERT_TRUE(res.response.ok()) << res.response.status();
+
+  std::vector<json> retries;
+  std::optional<json> complete;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "llm.retry") retries.push_back(j);
+    if (j.value("event", "") == "llm.complete") complete = j;
+  }
+  ASSERT_EQ(retries.size(), 2u);
+  EXPECT_EQ(retries[0].at("level"), "warn");
+  EXPECT_EQ(retries[0].at("attempt"), 1);
+  EXPECT_EQ(retries[0].at("status_code"), "RESOURCE_EXHAUSTED");
+  EXPECT_EQ(retries[0].at("req_id"), "req_retry_1");
+  EXPECT_EQ(retries[1].at("level"), "warn");
+  EXPECT_EQ(retries[1].at("attempt"), 2);
+  EXPECT_EQ(retries[1].at("status_code"), "UNAVAILABLE");
+  ASSERT_TRUE(complete.has_value());
+  EXPECT_EQ(complete->at("retries"), 2);
 }
 
 }  // namespace

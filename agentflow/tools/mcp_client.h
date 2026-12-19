@@ -14,6 +14,7 @@
 #include <asio/io_context.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/observability/trace_context.h"
 #include "agentflow/tools/tool.h"  // ToolSchema
 #include "mcp_spec.pb.h"
 
@@ -26,6 +27,8 @@ namespace agentflow::mcp {
 // session that receives an asynchronous completion callback.
 struct McpCallContext {
   std::string session_id;
+  observability::RequestTraceContext trace_context;
+  std::string tool_call_id;
 };
 
 // Normalized server-initiated JSON-RPC notification. The callback runs on the

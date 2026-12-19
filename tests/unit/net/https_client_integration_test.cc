@@ -29,19 +29,23 @@
 // own one-shot HTTP response on an ephemeral port -- so they always run.
 #include "agentflow/net/https_client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read_until.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/streambuf.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/use_future.hpp>
@@ -50,6 +54,8 @@
 #include <nlohmann/json.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/observability/json_log.h"
+#include "agentflow/observability/trace_context.h"
 
 namespace agentflow::net {
 namespace {
@@ -402,6 +408,86 @@ TEST(HttpsClientLocalTest, DoesNotInventAFrameAfterACleanDoneSignOff) {
   auto frames = CollectSseFrames(response, &status);
   ASSERT_TRUE(status.ok()) << status.message();
   EXPECT_EQ(frames, (std::vector<std::string>{R"({"a":1})"}));
+}
+
+TEST(HttpsClientLocalTest, InjectsTraceHeadersAndLogsReadIdleTimeout) {
+  asio::io_context io;
+  asio::ip::tcp::acceptor acceptor(
+      io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  const unsigned short port = acceptor.local_endpoint().port();
+
+  std::string captured_request;
+  asio::ip::tcp::socket server_sock(io);
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        server_sock = co_await acceptor.async_accept(asio::use_awaitable);
+        asio::streambuf buf;
+        co_await asio::async_read_until(server_sock, buf, "\r\n\r\n",
+                                        asio::use_awaitable);
+        std::istream is(&buf);
+        captured_request.assign(std::istreambuf_iterator<char>(is),
+                                std::istreambuf_iterator<char>());
+        // Deliberately stall without writing a response so the client hits
+        // read_timeout and logs http.timeout.
+        asio::steady_timer hold(io, std::chrono::milliseconds(500));
+        co_await hold.async_wait(asio::as_tuple(asio::use_awaitable));
+      },
+      asio::detached);
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  HttpsClientOptions opts;
+  opts.connect_timeout = std::chrono::milliseconds(1000);
+  opts.read_timeout = std::chrono::milliseconds(60);
+  HttpsClient client(io, opts);
+
+  HttpRequest req;
+  req.url = "http://127.0.0.1:" + std::to_string(port) + "/chat";
+  req.body = "{}";
+  req.trace_context.trace_id = "0123456789abcdef0123456789abcdef";
+  req.trace_context.traceparent =
+      "00-0123456789abcdef0123456789abcdef-1111222233334444-01";
+  req.trace_context.req_id = "req_http_to";
+  req.trace_context.turn_id = "turn_http_to";
+
+  CancelSource cancel;
+  auto fut = asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<absl::StatusOr<std::string>> {
+        co_return co_await client.Post(req, cancel.Token());
+      },
+      asio::use_future);
+  io.run();
+
+  const auto res = fut.get();
+  ASSERT_FALSE(res.ok());
+  EXPECT_EQ(res.status().code(), absl::StatusCode::kUnavailable);
+  EXPECT_NE(std::string(res.status().message()).find("read idle timeout"),
+            std::string::npos);
+
+  EXPECT_NE(captured_request.find("X-Request-Id: req_http_to\r\n"),
+            std::string::npos);
+  EXPECT_NE(captured_request.find(
+                "traceparent: "
+                "00-0123456789abcdef0123456789abcdef-1111222233334444-01\r\n"),
+            std::string::npos);
+  EXPECT_NE(captured_request.find("X-Turn-Id: turn_http_to\r\n"),
+            std::string::npos);
+
+  const auto it = std::find_if(logs.begin(), logs.end(), [](const json& j) {
+    return j.value("event", "") == "http.timeout";
+  });
+  ASSERT_NE(it, logs.end());
+  EXPECT_EQ(it->at("level"), "warn");
+  EXPECT_EQ(it->at("phase"), "read_idle");
+  EXPECT_EQ(it->at("timeout_ms"), 60);
+  EXPECT_EQ(it->at("req_id"), "req_http_to");
+  EXPECT_EQ(it->at("turn_id"), "turn_http_to");
+  EXPECT_EQ(it->at("trace_id"), "0123456789abcdef0123456789abcdef");
 }
 
 }  // namespace

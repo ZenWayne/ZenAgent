@@ -38,6 +38,11 @@ class StreamAccumulator {
   void SaveToolHistory(const ToolHistoryOrigin& origin,
                        nlohmann::json& assistant) const;
 
+  long long input_tokens() const { return input_tokens_; }
+  long long output_tokens() const { return output_tokens_; }
+  const std::string& finish_reason() const { return finish_reason_; }
+  const std::string& served_model() const { return model_; }
+
  private:
   UsageProvider provider_;
   ModelFamily family_;

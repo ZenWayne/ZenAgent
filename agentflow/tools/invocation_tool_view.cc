@@ -17,9 +17,15 @@ namespace {
 // the shared adapter would cross-wire simultaneous sessions.
 std::shared_ptr<Tool> WithInvocationContext(
     const std::shared_ptr<Tool>& tool, const ToolInvocationContext& context) {
-  if (context.session_id.empty()) return tool;
+  if (context.session_id.empty() && context.trace_context.empty()) return tool;
   if (auto mcp = std::dynamic_pointer_cast<mcp::McpToolAdapter>(tool)) {
-    return mcp->WithCallContext(mcp::McpCallContext{context.session_id});
+    mcp::McpCallContext mcp_ctx;
+    mcp_ctx.session_id = context.session_id;
+    mcp_ctx.trace_context = context.trace_context;
+    if (mcp_ctx.trace_context.session_id.empty()) {
+      mcp_ctx.trace_context.session_id = context.session_id;
+    }
+    return mcp->WithCallContext(std::move(mcp_ctx));
   }
   return tool;
 }

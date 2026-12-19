@@ -34,6 +34,8 @@ cc_test(
     deps = [
         "//agentflow/core",
         "//agentflow/net:https_client",
+        "//agentflow/observability:json_log",
+        "//agentflow/observability:trace_context",
         "@abseil-cpp//absl/status:statusor",
         "@asio",
         "@googletest//:gtest",

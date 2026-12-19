@@ -2,13 +2,13 @@
 #include "agentflow/tools/tool_registry.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
 
 #include "agentflow/core/errors.h"
+#include "agentflow/observability/json_log.h"
 #include "agentflow/tools/mcp_client.h"
 #include "agentflow/tools/mcp_client_pool.h"
 #include "agentflow/tools/mcp_tool_adapter.h"
@@ -106,24 +106,30 @@ asio::awaitable<absl::Status> ToolRegistry::AttachMcpServer(
   if (!lazy) {
     auto s = co_await client->Connect();
     if (!s.ok()) {
-      std::fprintf(stderr,
-                   "[ToolRegistry] AttachMcpServer eager Connect failed "
-                   "for '%s': %s\n",
-                   spec.command_or_url().c_str(),
-                   std::string(s.message()).c_str());
+      observability::LogError(
+          "mcp.attach", "MCP eager connect failed", {},
+          {{"phase", "connect"},
+           {"server", spec.command_or_url()},
+           {"ok", false},
+           {"error", observability::TruncateUtf8(s.message(), 512)}});
       co_return s;
     }
   }
 
   auto list = co_await client->ListTools();
   if (!list.ok()) {
-    std::fprintf(stderr,
-                 "[ToolRegistry] tools/list failed for '%s': %s%s\n",
-                 spec.command_or_url().c_str(),
-                 std::string(list.status().message()).c_str(),
-                 lazy ? " (lazy_start=true, returning OK so the graph runs"
-                        " without these tools)"
-                      : "");
+    observability::LogJson(
+        lazy ? observability::LogLevel::kWarn
+             : observability::LogLevel::kError,
+        "mcp.attach",
+        lazy ? "MCP tools/list failed (lazy_start=true, continuing without tools)"
+             : "MCP tools/list failed",
+        {},
+        {{"phase", "list_tools"},
+         {"server", spec.command_or_url()},
+         {"lazy_start", lazy},
+         {"ok", false},
+         {"error", observability::TruncateUtf8(list.status().message(), 512)}});
     if (lazy) co_return absl::OkStatus();
     co_return list.status();
   }
@@ -147,17 +153,23 @@ asio::awaitable<absl::Status> ToolRegistry::AttachMcpServer(
       ++registered;
     } else {
       ++skipped_collision;
-      std::fprintf(stderr,
-                   "[ToolRegistry] skipping MCP tool '%s' from '%s' — name "
-                   "already registered (local/earlier wins)\n",
-                   schema.name.c_str(), spec.command_or_url().c_str());
+      observability::LogWarn(
+          "mcp.attach",
+          "Skipping MCP tool due to name collision (local/earlier wins)", {},
+          {{"phase", "register_tool"},
+           {"server", spec.command_or_url()},
+           {"tool", schema.name},
+           {"reason", "name_collision"}});
     }
   }
-  std::fprintf(stderr,
-               "[ToolRegistry] attached MCP server '%s': registered=%d, "
-               "skipped_collision=%d, skipped_filtered=%d\n",
-               spec.command_or_url().c_str(), registered, skipped_collision,
-               skipped_filtered);
+  observability::LogInfo(
+      "mcp.attach", "Attached MCP server", {},
+      {{"phase", "complete"},
+       {"server", spec.command_or_url()},
+       {"ok", true},
+       {"registered", registered},
+       {"skipped_collision", skipped_collision},
+       {"skipped_filtered", skipped_filtered}});
   co_return absl::OkStatus();
 }
 

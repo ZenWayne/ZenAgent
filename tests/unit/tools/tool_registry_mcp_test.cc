@@ -11,8 +11,10 @@
 #include <asio/io_context.hpp>
 #include <asio/use_future.hpp>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "agentflow/core/cancel.h"
+#include "agentflow/observability/json_log.h"
 #include "agentflow/tools/mcp_client_pool.h"
 #include "agentflow/tools/native_fn_tool.h"
 #include "agentflow/tools/tool.h"
@@ -197,6 +199,37 @@ TEST(ToolRegistryMcpTest, LocalToolWinsOnCollision) {
       asio::use_future);
   io.run();
   EXPECT_EQ(fut.get(), "from-native");
+}
+
+TEST(ToolRegistryMcpTest, AttachEmitsStructuredMcpAttachJsonLogs) {
+  asio::io_context io;
+  auto h = std::make_shared<FakeFactoryHandle>();
+  ToolRegistry reg(io, MakeFactory(h, [](FakeMcpClient& c) {
+    c.on_list_tools = [] {
+      return std::vector<ToolSchema>{MakeRemoteSchema("t")};
+    };
+  }));
+
+  std::vector<nlohmann::json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(nlohmann::json::parse(line));
+  });
+
+  auto fut = asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<absl::Status> {
+        co_return co_await reg.AttachMcpServer(MakeSpec());
+      },
+      asio::use_future);
+  io.run();
+  ASSERT_TRUE(fut.get().ok());
+
+  ASSERT_EQ(logs.size(), 1u);
+  EXPECT_EQ(logs[0].at("level"), "info");
+  EXPECT_EQ(logs[0].at("event"), "mcp.attach");
+  EXPECT_EQ(logs[0].at("phase"), "complete");
+  EXPECT_EQ(logs[0].at("ok"), true);
+  EXPECT_EQ(logs[0].at("registered"), 1);
 }
 
 }  // namespace
