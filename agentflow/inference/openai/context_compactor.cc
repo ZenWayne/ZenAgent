@@ -99,6 +99,21 @@ std::string RoleOf(const json& message) {
   return message["role"].get<std::string>();
 }
 
+bool IsCompactionSummaryMessage(const json& message) {
+  if (RoleOf(message) != "user") return false;
+  const std::string text = ExtractReadableContent(message);
+  return text.rfind(kSummaryHeader, 0) == 0;
+}
+
+// Extracts prior digest entries from an existing compaction summary so repeated
+// compactions carry forward facts without nesting summary headers.
+std::string ExtractPriorDigestLines(std::string_view summary_text) {
+  constexpr std::string_view kDigestMarker = "\nHistory Digest:\n";
+  const std::size_t pos = summary_text.find(kDigestMarker);
+  if (pos == std::string_view::npos) return {};
+  return std::string(summary_text.substr(pos + kDigestMarker.size()));
+}
+
 }  // namespace
 
 long long EstimateMessageTokens(const json& message) {
@@ -212,7 +227,13 @@ std::string BuildStructuredCompactionSummary(
     const std::string text = ExtractReadableContent(m);
 
     if (role == "user") {
-      // Carry forward prior summary lines concisely when compacting repeatedly.
+      if (IsCompactionSummaryMessage(m)) {
+        const std::string prior = ExtractPriorDigestLines(text);
+        if (!prior.empty()) {
+          absl::StrAppend(&out, "\n", prior);
+        }
+        continue;
+      }
       const std::string s = Snippet(text, max_snippet_chars);
       if (!s.empty()) {
         absl::StrAppend(&out, "\n- User: ", s);
@@ -226,6 +247,10 @@ std::string BuildStructuredCompactionSummary(
         absl::StrAppend(&out, "\n- Assistant: ", s);
       }
       if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+        const std::size_t args_limit =
+            max_snippet_chars == 0
+                ? 0
+                : std::max<std::size_t>(1, max_snippet_chars / 2);
         for (const auto& call : m["tool_calls"]) {
           if (!call.is_object()) continue;
           std::string fn_name = "unknown";
@@ -236,8 +261,7 @@ std::string BuildStructuredCompactionSummary(
               fn_name = fn["name"].get<std::string>();
             }
             if (fn.contains("arguments") && fn["arguments"].is_string()) {
-              fn_args = Snippet(fn["arguments"].get<std::string>(),
-                                max_snippet_chars / 2);
+              fn_args = Snippet(fn["arguments"].get<std::string>(), args_limit);
             }
           }
           absl::StrAppend(&out, "\n- ToolCall(", fn_name, "): ", fn_args);
@@ -292,10 +316,20 @@ absl::StatusOr<CompactionResult> CompactContext(
                          messages.end());
   RepairToolCallPairing(&body);
 
+  // Do not count a leading prior compaction summary as a real user turn, so
+  // repeated compaction only runs when at least one real turn outside the
+  // keep_recent_turns window can be folded into the summary.
+  const bool has_prior_summary =
+      !body.empty() && IsCompactionSummaryMessage(body[0]);
+  const std::size_t scan_start = has_prior_summary ? 1 : 0;
+  if (scan_start >= body.size()) {
+    return result;
+  }
+
   // Identify safe turn boundaries: a `user` message where no tool_call is open.
   std::vector<std::size_t> turn_starts;
   std::unordered_set<std::string> open_calls;
-  for (std::size_t i = 0; i < body.size(); ++i) {
+  for (std::size_t i = scan_start; i < body.size(); ++i) {
     const std::string role = RoleOf(body[i]);
     if (role == "user" && open_calls.empty()) {
       turn_starts.push_back(i);
@@ -315,8 +349,8 @@ absl::StatusOr<CompactionResult> CompactContext(
       }
     }
   }
-  if (turn_starts.empty() || turn_starts[0] != 0) {
-    turn_starts.insert(turn_starts.begin(), 0);
+  if (turn_starts.empty() || turn_starts[0] != scan_start) {
+    turn_starts.insert(turn_starts.begin(), scan_start);
   }
 
   if (turn_starts.size() <= config.keep_recent_turns) {
@@ -331,7 +365,7 @@ absl::StatusOr<CompactionResult> CompactContext(
     split_index = turn_starts[split_turn];
     preserved_turns = config.keep_recent_turns;
   }
-  if (split_index == 0) {
+  if (split_index <= scan_start) {
     return result;
   }
 

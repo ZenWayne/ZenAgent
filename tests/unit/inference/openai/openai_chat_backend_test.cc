@@ -1751,5 +1751,100 @@ TEST(OpenAiChatBackendTest, SoftThresholdCompactionPreservesPrefixArchivesOldTur
   EXPECT_TRUE(logged_compaction);
 }
 
+TEST(OpenAiChatBackendTest, CompactionClampsKeepRecentTurnsToPreserveActiveTurn) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame(std::string(200, 'a'))}},
+      {.frames = {TextFrame("ok_turn_2")}},
+  });
+
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 150;
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 0;  // Must be clamped to >= 1.
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+
+  CancelSource cancel;
+  const std::string user_1 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'u') + R"("}]})";
+  const std::string active_turn_text = "active turn must survive compaction";
+  const std::string user_2 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      active_turn_text + R"("}]})";
+
+  ASSERT_TRUE(Send(*conv, user_1, io, cancel.Token()).response.ok());
+  ASSERT_TRUE(Send(*conv, user_2, io, cancel.Token()).response.ok());
+
+  ASSERT_EQ(http.requests().size(), 2u);
+  const json req2 = json::parse(http.requests()[1].body);
+  ASSERT_GE(req2["messages"].size(), 2u);
+  EXPECT_EQ(req2["messages"].back()["role"], "user");
+  EXPECT_EQ(req2["messages"].back()["content"], active_turn_text);
+}
+
+TEST(OpenAiChatBackendTest, CancelledOrImageRefRejectedSendDoesNotInvokeArchiveOrCompaction) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame(std::string(200, 'a'))}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  int archive_calls = 0;
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 150;
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 1;
+  opts.history_archive_callback = [&](const std::vector<json>&) {
+    ++archive_calls;
+    return std::string("archive://should-not-run");
+  };
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conv_opts;
+  conv_opts.image_ref_resolver =
+      [](std::vector<std::string>)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    co_return absl::UnavailableError("storage down");
+  };
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  // Turn 1 succeeds and fills context past soft threshold.
+  CancelSource active_cancel;
+  const std::string long_user_1 =
+      R"({"role":"user","content":[{"type":"text","text":")" +
+      std::string(240, 'x') + R"("}]})";
+  ASSERT_TRUE(Send(*conv, long_user_1, io, active_cancel.Token()).response.ok());
+  EXPECT_EQ(archive_calls, 0);
+
+  // Pre-cancelled turn 2 must NOT archive or mutate history.
+  CancelSource pre_cancelled;
+  pre_cancelled.Cancel();
+  const auto cancelled_res =
+      Send(*conv, kUserMessage, io, pre_cancelled.Token());
+  EXPECT_EQ(cancelled_res.response.status().code(), absl::StatusCode::kCancelled);
+  EXPECT_EQ(archive_calls, 0);
+
+  // Turn 2 with failing image_ref_resolver must NOT archive or log compaction.
+  const auto rejected_res = Send(
+      *conv,
+      R"({"role":"user","content":[{"type":"text","text":"see"},{"type":"image_ref","key":"missing_img"}]})",
+      io, active_cancel.Token());
+  EXPECT_FALSE(rejected_res.response.ok());
+  EXPECT_EQ(archive_calls, 0);
+
+  const bool logged_compaction = std::any_of(
+      logs.begin(), logs.end(), [](const json& j) {
+        return j.value("event", "") == "llm.context_compacted";
+      });
+  EXPECT_FALSE(logged_compaction);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

@@ -236,5 +236,79 @@ TEST(ContextCompactorTest, RejectsOrphanToolInPreservedRecentTurnsWithoutArchivi
   EXPECT_FALSE(archive_called);
 }
 
+TEST(ContextCompactorTest, RepeatedCompactionDoesNotSelfCompactSummaryOrNestHeaders) {
+  std::vector<json> history = {
+      {{"role", "system"}, {"content", "Static prefix."}},
+      {{"role", "user"}, {"content", "early requirement alpha"}},
+      {{"role", "assistant"}, {"content", "acknowledged alpha"}},
+      {{"role", "user"}, {"content", "turn 2 beta"}},
+      {{"role", "assistant"}, {"content", "reply 2 beta"}},
+      {{"role", "user"}, {"content", "turn 3 gamma"}},
+      {{"role", "assistant"}, {"content", "reply 3 gamma"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 100;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+
+  int archive_calls = 0;
+  auto archive_cb = [&](const std::vector<json>&) {
+    ++archive_calls;
+    return "archive://" + std::to_string(archive_calls);
+  };
+
+  // First compaction folds turn 1 into summary and preserves turns 2 & 3.
+  auto r1 = CompactContext(history, cfg, archive_cb, nullptr,
+                           /*observed_prompt_tokens=*/90);
+  ASSERT_TRUE(r1.ok()) << r1.status();
+  ASSERT_TRUE(r1->compacted);
+  EXPECT_EQ(archive_calls, 1);
+
+  // Re-running compaction with no additional real turns MUST be a no-op so we
+  // do not self-compact the summary message or invalidate the prefix cache.
+  auto r2 = CompactContext(r1->messages, cfg, archive_cb, nullptr,
+                           /*observed_prompt_tokens=*/95);
+  ASSERT_TRUE(r2.ok()) << r2.status();
+  EXPECT_FALSE(r2->compacted);
+  EXPECT_EQ(archive_calls, 1);
+  EXPECT_EQ(r2->messages, r1->messages);
+
+  // Adding a 4th real turn allows a 2nd compaction that flattens prior digest
+  // lines without nesting "- User: [Compacted Conversation Summary]".
+  auto extended = r1->messages;
+  extended.push_back({{"role", "user"}, {"content", "turn 4 delta"}});
+  extended.push_back({{"role", "assistant"}, {"content", "reply 4 delta"}});
+  auto r3 = CompactContext(extended, cfg, archive_cb, nullptr,
+                           /*observed_prompt_tokens=*/95);
+  ASSERT_TRUE(r3.ok()) << r3.status();
+  ASSERT_TRUE(r3->compacted);
+  EXPECT_EQ(archive_calls, 2);
+
+  const std::string summary = r3->messages[1]["content"].get<std::string>();
+  EXPECT_EQ(summary.find("- User: [Compacted Conversation Summary]"),
+            std::string::npos);
+  EXPECT_NE(summary.find("early requirement alpha"), std::string::npos);
+  EXPECT_NE(summary.find("turn 2 beta"), std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(r3->messages)).ok());
+}
+
+TEST(ContextCompactorTest, MaxSnippetCharsOneStillTruncatesToolArguments) {
+  const std::string long_args =
+      R"({"payload":")" + std::string(200, 'z') + R"("})";
+  std::vector<json> compacted = {
+      {{"role", "assistant"},
+       {"content", ""},
+       {"tool_calls",
+        json::array({{{"id", "c1"},
+                      {"type", "function"},
+                      {"function",
+                       {{"name", "big_tool"}, {"arguments", long_args}}}}})}},
+  };
+  const std::string summary = BuildStructuredCompactionSummary(
+      compacted, {}, "", /*max_snippet_chars=*/1);
+  EXPECT_EQ(summary.find(std::string(50, 'z')), std::string::npos);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

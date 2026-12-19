@@ -96,6 +96,27 @@ class OpenAiConversation : public IConversation {
                                             ? opts_.model
                                             : send_opts.model_override;
 
+    const auto effective_trace =
+        conv_opts_.trace_context.MergedWith(send_opts.trace_context);
+    const auto send_start = std::chrono::steady_clock::now();
+    std::string last_model = effective_model;
+    std::string last_route =
+        !send_opts.model_override.empty() ? "override" : "default";
+
+    // Reject an already-cancelled call before mutating conversation history or
+    // triggering compaction/archiving side effects.
+    if (cancel.IsCancelled()) {
+      observability::LogWarn(
+          "llm.failed", "LLM request cancelled before attempt",
+          effective_trace,
+          {{"model", last_model},
+           {"model_route", last_route},
+           {"duration_ms", ElapsedMs(send_start)},
+           {"retries", 0},
+           {"status_code", "CANCELLED"}});
+      co_return absl::CancelledError("cancelled");
+    }
+
     // ImportHistory is only legal before the conversation has anything of its
     // own; once a turn starts, the messages array is this conversation's
     // history and seeding it would corrupt the exchange.
@@ -103,7 +124,6 @@ class OpenAiConversation : public IConversation {
     auto incoming = ToOpenAiMessages(message_json);
     if (!incoming.ok()) co_return incoming.status();
     auto previous = messages_;
-    const long long previous_prompt_tokens = last_prompt_tokens_;
     const bool incoming_has_images = !CollectImageRefKeys(*incoming).empty();
     for (auto& m : *incoming) messages_.push_back(std::move(m));
     // AFTER appending, never before: when `incoming` IS the tool results for
@@ -115,37 +135,6 @@ class OpenAiConversation : public IConversation {
     if (CollectImageRefKeys(messages_).size() > 20) {
       if (incoming_has_images) messages_ = std::move(previous);
       co_return absl::InvalidArgumentError("too many images in session (max 20)");
-    }
-
-    const auto effective_trace =
-        conv_opts_.trace_context.MergedWith(send_opts.trace_context);
-
-    // Soft-threshold context compaction (e.g. 0.6 L_max): compact earlier turns
-    // into a structured summary while preserving the static system prompt at
-    // index 0 and the most recent k turns.
-    if (opts_.context_compaction.max_context_tokens > 0) {
-      const std::optional<long long> observed =
-          last_prompt_tokens_ > 0 ? std::optional<long long>(last_prompt_tokens_)
-                                  : std::nullopt;
-      auto compacted = CompactContext(messages_, opts_.context_compaction,
-                                      opts_.history_archive_callback,
-                                      opts_.summary_generator, observed);
-      if (compacted.ok() && compacted->compacted) {
-        messages_ = std::move(compacted->messages);
-        last_prompt_tokens_ = 0;
-        json compact_fields = {
-            {"estimated_tokens_before", compacted->estimated_tokens_before},
-            {"estimated_tokens_after", compacted->estimated_tokens_after},
-            {"compacted_messages", compacted->compacted_message_count},
-            {"preserved_recent_turns", compacted->preserved_recent_turns},
-        };
-        if (!compacted->archive_ref.empty()) {
-          compact_fields["archive_ref"] = compacted->archive_ref;
-        }
-        observability::LogInfo("llm.context_compacted",
-                               "Compacted conversation context at soft threshold",
-                               effective_trace, compact_fields);
-      }
     }
 
     const std::string affinity_key = !conv_opts_.prompt_cache_key.empty()
@@ -174,12 +163,9 @@ class OpenAiConversation : public IConversation {
     }
     req.trace_context = effective_trace;
 
-    const auto send_start = std::chrono::steady_clock::now();
-    std::string last_model = effective_model;
-    std::string last_route =
-        !send_opts.model_override.empty() ? "override" : "default";
     std::optional<double> last_ttft_ms;
     int last_attempt = 0;
+    bool compaction_checked = false;
 
     absl::Status last = absl::UnknownError("no attempt made");
     for (int attempt = 0; attempt < opts_.max_retries; ++attempt) {
@@ -198,6 +184,7 @@ class OpenAiConversation : public IConversation {
 
       // image_ref 只存 key；每次发请求前现解析成 URL，只改发出去的副本。
       std::vector<json> wire_storage;
+      std::map<std::string, std::string> resolved_urls;
       if (auto keys = CollectImageRefKeys(messages_); !keys.empty()) {
         absl::Status fail;
         std::vector<std::string> missing;
@@ -208,7 +195,8 @@ class OpenAiConversation : public IConversation {
           if (!urls.ok()) {
             fail = urls.status();
           } else {
-            wire_storage = SubstituteImageRefs(messages_, *urls, &missing);
+            resolved_urls = *std::move(urls);
+            wire_storage = SubstituteImageRefs(messages_, resolved_urls, &missing);
           }
         }
         if (fail.ok() && !missing.empty()) {
@@ -220,9 +208,49 @@ class OpenAiConversation : public IConversation {
           // rejected because an older image expired or resolution failed.
           // Expire known-invalid refs only after restoring accepted history.
           messages_ = std::move(previous);
-          last_prompt_tokens_ = previous_prompt_tokens;
           MarkImageRefsExpired(&messages_, missing);
           co_return fail;
+        }
+      }
+
+      // Soft-threshold context compaction (e.g. 0.6 L_max): run once per send
+      // AFTER cancellation and image_ref validation succeed, and always keep
+      // at least the active turn (keep_recent_turns >= 1) verbatim.
+      if (!compaction_checked &&
+          opts_.context_compaction.max_context_tokens > 0) {
+        compaction_checked = true;
+        ContextCompactionConfig effective_compaction = opts_.context_compaction;
+        effective_compaction.keep_recent_turns =
+            std::max<std::size_t>(1, effective_compaction.keep_recent_turns);
+        const std::optional<long long> observed =
+            last_prompt_tokens_ > 0
+                ? std::optional<long long>(last_prompt_tokens_)
+                : std::nullopt;
+        auto compacted = CompactContext(messages_, effective_compaction,
+                                        opts_.history_archive_callback,
+                                        opts_.summary_generator, observed);
+        if (compacted.ok() && compacted->compacted) {
+          messages_ = std::move(compacted->messages);
+          last_prompt_tokens_ = 0;
+          if (!resolved_urls.empty()) {
+            wire_storage =
+                SubstituteImageRefs(messages_, resolved_urls, nullptr);
+          } else {
+            wire_storage.clear();
+          }
+          json compact_fields = {
+              {"estimated_tokens_before", compacted->estimated_tokens_before},
+              {"estimated_tokens_after", compacted->estimated_tokens_after},
+              {"compacted_messages", compacted->compacted_message_count},
+              {"preserved_recent_turns", compacted->preserved_recent_turns},
+          };
+          if (!compacted->archive_ref.empty()) {
+            compact_fields["archive_ref"] = compacted->archive_ref;
+          }
+          observability::LogInfo(
+              "llm.context_compacted",
+              "Compacted conversation context at soft threshold",
+              effective_trace, compact_fields);
         }
       }
 
