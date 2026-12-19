@@ -193,22 +193,54 @@ TEST(ContextCompactorTest, SupportsCustomSummaryGenerator) {
   cfg.keep_recent_turns = 1;
   cfg.key_constraints = {"Keep JSON strict"};
 
+  int archive_calls = 0;
+  int summary_calls = 0;
+  auto archive_cb = [&](const std::vector<json>&) {
+    ++archive_calls;
+    return std::string("arc-9");
+  };
+  auto summary_gen = [&](const std::vector<json>& msgs,
+                         const std::vector<std::string>& constraints,
+                         std::string_view ref) {
+    ++summary_calls;
+    return "CUSTOM_SUMMARY count=" + std::to_string(msgs.size()) +
+           " ref=" + std::string(ref) +
+           " c0=" + (constraints.empty() ? "" : constraints[0]);
+  };
+
   auto res = CompactContext(
-      history, cfg,
-      [](const std::vector<json>&) { return std::string("arc-9"); },
-      [](const std::vector<json>& msgs,
-         const std::vector<std::string>& constraints,
-         std::string_view ref) {
-        return "CUSTOM_SUMMARY count=" + std::to_string(msgs.size()) +
-               " ref=" + std::string(ref) +
-               " c0=" + (constraints.empty() ? "" : constraints[0]);
-      },
+      history, cfg, archive_cb, summary_gen,
       /*observed_prompt_tokens=*/70);
   ASSERT_TRUE(res.ok()) << res.status();
   ASSERT_TRUE(res->compacted);
   EXPECT_EQ(res->messages[0]["content"],
+            "[Compacted Conversation Summary]\n"
             "CUSTOM_SUMMARY count=2 ref=arc-9 c0=Keep JSON strict");
   EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
+
+  // Re-running compaction with no new real turns must be a no-op even for
+  // custom SummaryGenerator outputs.
+  auto res2 = CompactContext(res->messages, cfg, archive_cb, summary_gen,
+                             /*observed_prompt_tokens=*/90);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  EXPECT_FALSE(res2->compacted);
+  EXPECT_EQ(archive_calls, 1);
+  EXPECT_EQ(summary_calls, 1);
+  EXPECT_EQ(res2->messages, res->messages);
+
+  // Subsequent compaction using the deterministic fallback retains prior custom
+  // summary content instead of dropping it.
+  auto extended = res->messages;
+  extended.push_back({{"role", "user"}, {"content", "turn 3"}});
+  extended.push_back({{"role", "assistant"}, {"content", "ans 3"}});
+  auto res3 = CompactContext(extended, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/90);
+  ASSERT_TRUE(res3.ok()) << res3.status();
+  ASSERT_TRUE(res3->compacted);
+  const std::string fallback_summary =
+      res3->messages[0]["content"].get<std::string>();
+  EXPECT_NE(fallback_summary.find("CUSTOM_SUMMARY count=2"), std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(res3->messages).ok());
 }
 
 TEST(ContextCompactorTest, RejectsOrphanToolInPreservedRecentTurnsWithoutArchiving) {

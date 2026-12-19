@@ -231,6 +231,13 @@ std::string BuildStructuredCompactionSummary(
         const std::string prior = ExtractPriorDigestLines(text);
         if (!prior.empty()) {
           absl::StrAppend(&out, "\n", prior);
+        } else if (text.size() > kSummaryHeader.size()) {
+          const std::string fallback = Snippet(
+              std::string_view(text).substr(kSummaryHeader.size()),
+              max_snippet_chars);
+          if (!fallback.empty()) {
+            absl::StrAppend(&out, "\n- PriorSummary: ", fallback);
+          }
         }
         continue;
       }
@@ -387,6 +394,9 @@ absl::StatusOr<CompactionResult> CompactContext(
   std::string summary;
   if (summary_gen) {
     summary = summary_gen(archived, config.key_constraints, archive_ref);
+    if (!summary.empty() && summary.rfind(kSummaryHeader, 0) != 0) {
+      summary = absl::StrCat(kSummaryHeader, "\n", summary);
+    }
   }
   if (summary.empty()) {
     summary = BuildStructuredCompactionSummary(
