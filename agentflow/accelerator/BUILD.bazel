@@ -20,6 +20,21 @@ cc_library(
 )
 
 cc_library(
+    name = "foreground_route_triage",
+    srcs = ["foreground_route_triage.cc"],
+    hdrs = ["foreground_route_triage.h"],
+    deps = [
+        "//agentflow/core",
+        "//agentflow/inference:decision_backend",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
     name = "pre_turn_accelerator",
     srcs = ["pre_turn_accelerator.cc"],
     hdrs = ["pre_turn_accelerator.h"],
@@ -44,10 +59,12 @@ cc_library(
     name = "accelerator",
     hdrs = [
         "event_triage.h",
+        "foreground_route_triage.h",
         "pre_turn_accelerator.h",
     ],
     deps = [
         ":event_triage",
+        ":foreground_route_triage",
         ":pre_turn_accelerator",
     ],
 )

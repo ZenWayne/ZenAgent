@@ -18,6 +18,22 @@ cc_test(
 )
 
 cc_test(
+    name = "foreground_route_triage_test",
+    size = "small",
+    srcs = ["foreground_route_triage_test.cc"],
+    deps = [
+        "//agentflow/accelerator:foreground_route_triage",
+        "//agentflow/core",
+        "//agentflow/inference:decision_backend",
+        "@abseil-cpp//absl/status",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
     name = "pre_turn_accelerator_test",
     size = "small",
     srcs = ["pre_turn_accelerator_test.cc"],
