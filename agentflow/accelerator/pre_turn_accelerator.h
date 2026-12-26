@@ -16,7 +16,11 @@
 //      when `has_image` is true).
 //   3. ToolWarmupRule (unifying Skill preloading and read-only data prefetch):
 //      Extracts candidates statically or dynamically from State / SkillLibrary;
-//      on high-confidence hits, concurrently executes all matched read-only
+//      for Choice rules, optionally evaluates 3-zone + Margin resolution
+//      (Direct Hit / Ambiguous / Miss), emitting structured AmbiguousResolution
+//      entries when mid-confidence or margin-ambiguous; on high-confidence
+//      unique hits, expands any declared `cascade_tools` and `depends_on`
+//      downstream rules, concurrently executes all matched read-only
 //      agentflow::Tool instances via FanOutGather, injects successful results
 //      in deterministic order via IConversation::InjectSyntheticToolExchange,
 //      and invokes tool event hooks / EventEmitter.
@@ -169,6 +173,30 @@ enum class WarmupQuestionMode {
   kNoul,
 };
 
+struct CascadeToolSpec {
+  // Optional identifier used in WarmupExecutionRecord::rule_id and hooks.
+  // Defaults to "<upstream_rule_id>:<tool_name>" when empty.
+  std::string id;
+  // Optional direct binding to a read-only agentflow::Tool. Takes precedence
+  // over resolving `tool_name` from PreTurnRequest::extra_tools/tool_registry.
+  std::shared_ptr<Tool> tool;
+  // Read-only tool name to invoke; if empty, falls back to
+  // `tool->Schema().name`.
+  std::string tool_name;
+  // Optional JSON object template for tool arguments. String values support
+  // JSON-safe placeholder substitution for `{{warmup.<upstream_rule_id>.choice}}`
+  // and `{{upstream.choice}}`.
+  std::string args_template_json;
+  // When `args_template_json` is empty and this is non-empty, constructs
+  // `{"<args_from_upstream_key_param>": "<upstream_key>"}`.
+  std::string args_from_upstream_key_param;
+  // Optional custom args builder receiving the upstream winning candidate when
+  // `args_template_json` and `args_from_upstream_key_param` are empty.
+  std::function<std::string(const WarmupCandidate&)> args_builder;
+  // Optional result validator for this cascaded tool.
+  std::function<bool(std::string_view result_json)> result_validator;
+};
+
 struct ToolWarmupRule {
   // Unique question ID placed in the merged DecisionRequest::questions map.
   std::string id;
@@ -197,6 +225,36 @@ struct ToolWarmupRule {
   double min_confidence = 0.70;
   double min_probability = 0.70;
 
+  // Optional 3-zone + Margin disambiguation controls for ChoiceQuestion rules:
+  //   - Direct Hit: confidence >= min_confidence, winning option != none,
+  //     top1_prob >= min_probability, and (when min_margin > 0)
+  //     (top1_prob - top2_prob) >= min_margin.
+  //   - Ambiguous: not a Direct Hit and winning option != none, while either
+  //     top1_prob >= ambiguous_min_probability (when > 0) or min_margin > 0
+  //     blocked an otherwise qualifying hit. Skips warmup and emits a
+  //     structured AmbiguousResolution.
+  //   - Miss: winning option == none or below ambiguous_min_probability.
+  //     Silent Fail-Open (no warmup, no disambiguation hint).
+  double ambiguous_min_probability = 0.0;
+  double min_margin = 0.0;
+  std::size_t ambiguous_max_candidates = 3;
+  std::string ambiguous_prompt_hint;
+
+  // Two-phase cascading warmup (Dependent Warmup):
+  //   1. Downstream rule mode: set `depends_on` to an upstream rule's ID.
+  //      The downstream rule emits no DecisionQuestion of its own and triggers
+  //      if and only if the upstream rule achieves a high-confidence unique
+  //      Direct Hit. Arguments are resolved in priority order:
+  //      `args_template_json` (supporting `{{warmup.<rule_id>.choice}}` and
+  //      `{{upstream.choice}}`) -> `args_from_upstream_key_param` ->
+  //      `args_builder` -> "{}".
+  //   2. Inline cascade mode: attach `cascade_tools` directly to an upstream
+  //      rule; they trigger under the exact same unique Direct Hit condition.
+  std::string depends_on;
+  std::string args_from_upstream_key_param;
+  std::string args_template_json;
+  std::vector<CascadeToolSpec> cascade_tools;
+
   // Maximum number of candidates this rule may trigger concurrently in one turn.
   // For ChoiceQuestion with max_selected > 1, selects top-K non-"none" options
   // whose probability >= min_probability (requires answer.confidence >=
@@ -218,6 +276,27 @@ struct ToolWarmupRule {
   // into conversation history (e.g. skip injection if tool returned an error
   // envelope). Null means accept any non-throwing tool output.
   std::function<bool(std::string_view result_json)> result_validator;
+};
+
+// ── Ambiguous Choice Resolution ──────────────────────────────────────────────
+
+struct AmbiguousCandidate {
+  std::string key;
+  std::string description;
+  double probability = 0.0;
+};
+
+struct AmbiguousResolution {
+  std::string rule_id;
+  double confidence = 0.0;
+  // Probability gap between top-1 and top-2 non-none candidates (equals top-1
+  // when only one non-none candidate is present).
+  double margin = 0.0;
+  // Top-K non-none candidates sorted by probability descending (capped at
+  // ToolWarmupRule::ambiguous_max_candidates).
+  std::vector<AmbiguousCandidate> candidates;
+  // Optional caller-provided hint from ToolWarmupRule::ambiguous_prompt_hint.
+  std::string prompt_hint;
 };
 
 // ── Tool Event Hooks & Audit Records ─────────────────────────────────────────
@@ -274,6 +353,9 @@ struct WarmupExecutionRecord {
   WarmupStatus outcome = WarmupStatus::kExecutionFailed;
   absl::Status status = absl::OkStatus();
   bool injected = false;
+  // Non-empty when triggered via `cascade_tools` or `depends_on` from an
+  // upstream rule's unique Direct Hit.
+  std::string upstream_rule_id;
 };
 
 // ── PreTurnAccelerator Config, Request & Result ──────────────────────────────
@@ -358,11 +440,29 @@ struct PreTurnResult {
   // Populated iff PreTurnRequest::attachment_resolver was configured.
   std::optional<absl::StatusOr<AttachmentResolveResult>> attachment_result;
 
-  // Deterministic audit trail of all matched warmup candidates.
+  // Deterministic audit trail of all matched warmup candidates (including
+  // cascaded / dependent warmups).
   std::vector<WarmupExecutionRecord> warmups;
   std::size_t injected_warmup_count = 0;
 
+  // Winning candidate key per upstream rule that achieved a high-confidence
+  // unique Direct Hit (rule_id -> candidate key).
+  std::map<std::string, std::string> resolved_choices;
+
+  // Structured ambiguity records produced by Choice warmup rules landing in
+  // the mid-confidence or insufficient-margin zone (no warmup executed).
+  std::vector<AmbiguousResolution> ambiguous_resolutions;
+
+  // Pre-formatted temporary per-turn context block derived from
+  // `ambiguous_resolutions` for injection into the current turn's prompt
+  // (empty when `ambiguous_resolutions` is empty).
+  std::string ambiguous_context_prompt;
+
   std::chrono::milliseconds elapsed{0};
+
+  // Formats `ambiguous_resolutions` into a deterministic, business-agnostic
+  // temporary context block (returns empty string when none exist).
+  std::string FormatAmbiguousContextPrompt() const;
 
   // Builds single-turn SendOptions for the upcoming IConversation::SendAsync.
   // Sets `model_override` when `model_resolution.effective_model` is non-empty

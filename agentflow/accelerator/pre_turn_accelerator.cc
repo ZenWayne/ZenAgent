@@ -4,14 +4,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
 #include <nlohmann/json.hpp>
 
@@ -139,9 +142,86 @@ absl::Status ValidateModelRouteRule(const ModelRouteRule& rule) {
   return absl::OkStatus();
 }
 
+constexpr double kMarginEpsilon = 1e-9;
+
+std::string FormatProb2(double v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.2f", v);
+  return std::string(buf);
+}
+
+void SubstitutePlaceholdersInJson(json* node, std::string_view full_placeholder,
+                                  std::string_view short_placeholder,
+                                  std::string_view value) {
+  if (node == nullptr) return;
+  if (node->is_string()) {
+    std::string s = node->get<std::string>();
+    std::string replaced = absl::StrReplaceAll(
+        s, {{full_placeholder, value}, {short_placeholder, value}});
+    if (replaced != s) {
+      *node = std::move(replaced);
+    }
+  } else if (node->is_object()) {
+    for (auto& [k, v] : node->items()) {
+      SubstitutePlaceholdersInJson(&v, full_placeholder, short_placeholder,
+                                   value);
+    }
+  } else if (node->is_array()) {
+    for (auto& elem : *node) {
+      SubstitutePlaceholdersInJson(&elem, full_placeholder, short_placeholder,
+                                   value);
+    }
+  }
+}
+
+absl::StatusOr<std::string> RenderJsonArgsTemplate(
+    std::string_view template_json, std::string_view upstream_rule_id,
+    std::string_view upstream_choice) {
+  json parsed = json::parse(template_json, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return absl::InvalidArgumentError(
+        "warmup args_template_json must be a valid JSON object string");
+  }
+  const std::string full_placeholder =
+      absl::StrCat("{{warmup.", upstream_rule_id, ".choice}}");
+  constexpr std::string_view kShortPlaceholder = "{{upstream.choice}}";
+  SubstitutePlaceholdersInJson(&parsed, full_placeholder, kShortPlaceholder,
+                               upstream_choice);
+  return DumpJsonLenient(parsed);
+}
+
+absl::StatusOr<std::string> BuildDependentArgs(
+    std::string_view args_template_json,
+    std::string_view args_from_upstream_key_param,
+    const std::function<std::string(const WarmupCandidate&)>& args_builder,
+    std::string_view upstream_rule_id,
+    const WarmupCandidate& upstream_candidate) {
+  if (!args_template_json.empty()) {
+    return RenderJsonArgsTemplate(args_template_json, upstream_rule_id,
+                                  upstream_candidate.key);
+  }
+  if (!args_from_upstream_key_param.empty()) {
+    return DumpJsonLenient(
+        json{{std::string(args_from_upstream_key_param),
+              upstream_candidate.key}});
+  }
+  if (args_builder) {
+    try {
+      return args_builder(upstream_candidate);
+    } catch (const std::exception& e) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("args_builder threw: ", e.what()));
+    } catch (...) {
+      return absl::InvalidArgumentError("args_builder threw unknown exception");
+    }
+  }
+  return std::string("{}");
+}
+
 absl::Status ValidateWarmupRule(const ToolWarmupRule& rule, std::size_t index) {
   const std::string qid = EffectiveWarmupRuleId(rule, index);
-  if (rule.instructions.empty()) {
+  const bool is_dependent = !rule.depends_on.empty();
+  if (!is_dependent && rule.instructions.empty()) {
     return absl::InvalidArgumentError(
         absl::StrCat("warmup rule '", qid, "' instructions must not be empty"));
   }
@@ -153,11 +233,30 @@ absl::Status ValidateWarmupRule(const ToolWarmupRule& rule, std::size_t index) {
     return absl::InvalidArgumentError(absl::StrCat(
         "warmup rule '", qid, "' min_probability must be finite in [0.0, 1.0]"));
   }
-  if (rule.include_none_option &&
+  if (!IsValidUnitThreshold(rule.ambiguous_min_probability)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "warmup rule '", qid,
+        "' ambiguous_min_probability must be finite in [0.0, 1.0]"));
+  }
+  if (!IsValidUnitThreshold(rule.min_margin)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "warmup rule '", qid, "' min_margin must be finite in [0.0, 1.0]"));
+  }
+  if ((rule.ambiguous_min_probability > 0.0 || rule.min_margin > 0.0) &&
+      rule.ambiguous_max_candidates == 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "warmup rule '", qid, "' ambiguous_max_candidates must be >= 1"));
+  }
+  if (!is_dependent && rule.include_none_option &&
       (rule.none_option_key.empty() || rule.none_option_description.empty())) {
     return absl::InvalidArgumentError(absl::StrCat(
         "warmup rule '", qid,
         "' none_option_key and none_option_description must be non-empty"));
+  }
+  if (is_dependent && !rule.cascade_tools.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "warmup rule '", qid,
+        "' cannot declare both depends_on and cascade_tools"));
   }
   return absl::OkStatus();
 }
@@ -362,10 +461,18 @@ struct SelectedWarmup {
   double probability = 0.0;
 };
 
-void SelectWarmupsForRule(const ToolWarmupRule& rule,
-                          const PreparedWarmupRule& prepared,
-                          const DecisionResult& decision,
-                          std::vector<SelectedWarmup>* out) {
+struct UniqueUpstreamHit {
+  std::size_t rule_index = 0;
+  WarmupCandidate candidate;
+  double confidence = 0.0;
+  double probability = 0.0;
+};
+
+void SelectWarmupsForRule(
+    const ToolWarmupRule& rule, const PreparedWarmupRule& prepared,
+    const DecisionResult& decision, std::vector<SelectedWarmup>* out_selected,
+    std::map<std::string, UniqueUpstreamHit>* out_unique_hits,
+    std::vector<AmbiguousResolution>* out_ambiguous) {
   if (prepared.is_noul) {
     const NoulAnswer* ans =
         decision.FindNoul(prepared.question_id, rule.min_confidence);
@@ -374,21 +481,28 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
         ans->probability < rule.min_probability) {
       return;
     }
-    out->push_back(SelectedWarmup{
+    out_selected->push_back(SelectedWarmup{
         .rule_index = prepared.rule_index,
         .rule_id = prepared.question_id,
         .candidate = prepared.candidates[0],
         .confidence = ans->confidence,
         .probability = ans->probability,
     });
+    out_unique_hits->emplace(prepared.question_id,
+                             UniqueUpstreamHit{
+                                 .rule_index = prepared.rule_index,
+                                 .candidate = prepared.candidates[0],
+                                 .confidence = ans->confidence,
+                                 .probability = ans->probability,
+                             });
     return;
   }
 
   const ChoiceAnswer* ans =
-      decision.FindChoice(prepared.question_id, rule.min_confidence);
+      decision.FindChoice(prepared.question_id, /*min_confidence=*/0.0);
   if (ans == nullptr || !IsValidUnitThreshold(ans->confidence)) return;
 
-  // Respect explicit "none" decline across both single-hit and multi-hit modes.
+  // Respect explicit "none" decline across all modes (Miss -> silent fail-open).
   if (rule.include_none_option && ans->choice == rule.none_option_key) {
     return;
   }
@@ -400,72 +514,167 @@ void SelectWarmupsForRule(const ToolWarmupRule& rule,
     return nullptr;
   };
 
-  if (rule.max_selected <= 1 || ans->probabilities.empty()) {
-    const WarmupCandidate* c = find_candidate(ans->choice);
-    if (c == nullptr) return;
-
-    double prob = 0.0;
-    if (!ans->probabilities.empty()) {
-      auto it = ans->probabilities.find(ans->choice);
-      if (it == ans->probabilities.end() || !IsValidUnitThreshold(it->second)) {
-        return;
-      }
-      prob = it->second;
-    } else {
-      prob = ans->confidence;
-    }
-    if (!IsValidUnitThreshold(prob) || prob < rule.min_probability) return;
-
-    out->push_back(SelectedWarmup{
-        .rule_index = prepared.rule_index,
-        .rule_id = prepared.question_id,
-        .candidate = *c,
-        .confidence = ans->confidence,
-        .probability = prob,
-    });
-    return;
-  }
-
-  // Multi-hit Choice selection: rank non-none candidates meeting min_probability
-  // by probability descending, breaking ties by candidate declaration order.
   struct ScoredCandidate {
     std::size_t idx = 0;
     double prob = 0.0;
   };
-  std::vector<ScoredCandidate> hits;
-  hits.reserve(prepared.candidates.size());
-  for (std::size_t i = 0; i < prepared.candidates.size(); ++i) {
-    const auto& key = prepared.candidates[i].key;
-    auto it = ans->probabilities.find(key);
-    if (it == ans->probabilities.end() || !IsValidUnitThreshold(it->second)) {
-      continue;
+  std::vector<ScoredCandidate> ranked;
+  ranked.reserve(prepared.candidates.size());
+  if (!ans->probabilities.empty()) {
+    for (std::size_t i = 0; i < prepared.candidates.size(); ++i) {
+      const auto& key = prepared.candidates[i].key;
+      auto it = ans->probabilities.find(key);
+      if (it != ans->probabilities.end() && IsValidUnitThreshold(it->second)) {
+        ranked.push_back(ScoredCandidate{.idx = i, .prob = it->second});
+      }
     }
-    if (it->second >= rule.min_probability) {
-      hits.push_back(ScoredCandidate{.idx = i, .prob = it->second});
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const ScoredCandidate& a, const ScoredCandidate& b) {
+                       return a.prob > b.prob;
+                     });
+  } else {
+    for (std::size_t i = 0; i < prepared.candidates.size(); ++i) {
+      if (prepared.candidates[i].key == ans->choice) {
+        ranked.push_back(ScoredCandidate{.idx = i, .prob = ans->confidence});
+        break;
+      }
     }
   }
-  std::stable_sort(hits.begin(), hits.end(),
-                   [](const ScoredCandidate& a, const ScoredCandidate& b) {
-                     return a.prob > b.prob;
-                   });
-  const std::size_t limit = std::min(rule.max_selected, hits.size());
-  for (std::size_t i = 0; i < limit; ++i) {
-    out->push_back(SelectedWarmup{
-        .rule_index = prepared.rule_index,
-        .rule_id = prepared.question_id,
-        .candidate = prepared.candidates[hits[i].idx],
-        .confidence = ans->confidence,
-        .probability = hits[i].prob,
+  if (ranked.empty()) return;
+
+  const double top1_prob = ranked[0].prob;
+  const double top2_prob = (ranked.size() >= 2) ? ranked[1].prob : 0.0;
+  const double ranked_margin = top1_prob - top2_prob;
+  const bool ranked_margin_ok =
+      (rule.min_margin <= 0.0) ||
+      (ranked_margin + kMarginEpsilon >= rule.min_margin);
+
+  bool margin_blocked = false;
+
+  if (rule.max_selected <= 1 || ans->probabilities.empty()) {
+    const WarmupCandidate* chosen = find_candidate(ans->choice);
+    double chosen_prob = 0.0;
+    bool has_valid_chosen_prob = false;
+    if (chosen != nullptr) {
+      if (!ans->probabilities.empty()) {
+        auto it = ans->probabilities.find(ans->choice);
+        if (it != ans->probabilities.end() &&
+            IsValidUnitThreshold(it->second)) {
+          chosen_prob = it->second;
+          has_valid_chosen_prob = true;
+        }
+      } else {
+        chosen_prob = ans->confidence;
+        has_valid_chosen_prob = IsValidUnitThreshold(chosen_prob);
+      }
+    }
+
+    if (chosen != nullptr && has_valid_chosen_prob) {
+      const double chosen_margin =
+          (prepared.candidates[ranked[0].idx].key == ans->choice)
+              ? ranked_margin
+              : (chosen_prob - top1_prob);
+      const bool chosen_margin_ok =
+          (rule.min_margin <= 0.0) ||
+          (chosen_margin + kMarginEpsilon >= rule.min_margin);
+      if (ans->confidence >= rule.min_confidence &&
+          chosen_prob >= rule.min_probability) {
+        if (chosen_margin_ok) {
+          out_selected->push_back(SelectedWarmup{
+              .rule_index = prepared.rule_index,
+              .rule_id = prepared.question_id,
+              .candidate = *chosen,
+              .confidence = ans->confidence,
+              .probability = chosen_prob,
+          });
+          out_unique_hits->emplace(prepared.question_id,
+                                   UniqueUpstreamHit{
+                                       .rule_index = prepared.rule_index,
+                                       .candidate = *chosen,
+                                       .confidence = ans->confidence,
+                                       .probability = chosen_prob,
+                                   });
+          return;
+        }
+        margin_blocked = true;
+      }
+    }
+  } else {
+    // Multi-hit Choice selection: rank non-none candidates meeting
+    // min_probability by probability descending, breaking ties by declaration
+    // order.
+    std::vector<ScoredCandidate> hits;
+    hits.reserve(ranked.size());
+    for (const auto& sc : ranked) {
+      if (sc.prob >= rule.min_probability) {
+        hits.push_back(sc);
+      }
+    }
+    if (ans->confidence >= rule.min_confidence && !hits.empty()) {
+      if (ranked_margin_ok) {
+        const std::size_t limit = std::min(rule.max_selected, hits.size());
+        for (std::size_t i = 0; i < limit; ++i) {
+          out_selected->push_back(SelectedWarmup{
+              .rule_index = prepared.rule_index,
+              .rule_id = prepared.question_id,
+              .candidate = prepared.candidates[hits[i].idx],
+              .confidence = ans->confidence,
+              .probability = hits[i].prob,
+          });
+        }
+        if (limit == 1) {
+          out_unique_hits->emplace(
+              prepared.question_id,
+              UniqueUpstreamHit{
+                  .rule_index = prepared.rule_index,
+                  .candidate = prepared.candidates[hits[0].idx],
+                  .confidence = ans->confidence,
+                  .probability = hits[0].prob,
+              });
+        }
+        return;
+      }
+      margin_blocked = true;
+    }
+  }
+
+  // Not a Direct Hit: check Ambiguous zone.
+  const bool emit_ambiguous =
+      (rule.ambiguous_min_probability > 0.0 &&
+       top1_prob >= rule.ambiguous_min_probability) ||
+      (rule.ambiguous_min_probability == 0.0 && margin_blocked);
+  if (!emit_ambiguous) {
+    return;
+  }
+
+  AmbiguousResolution amb;
+  amb.rule_id = prepared.question_id;
+  amb.confidence = ans->confidence;
+  amb.margin = std::max(0.0, ranked_margin);
+  amb.prompt_hint = rule.ambiguous_prompt_hint;
+
+  const std::size_t max_k =
+      rule.ambiguous_max_candidates == 0 ? 3 : rule.ambiguous_max_candidates;
+  amb.candidates.reserve(std::min(max_k, ranked.size()));
+  for (const auto& sc : ranked) {
+    if (amb.candidates.size() >= max_k) break;
+    if (sc.prob <= 0.0 && !amb.candidates.empty()) break;
+    const auto& c = prepared.candidates[sc.idx];
+    amb.candidates.push_back(AmbiguousCandidate{
+        .key = c.key,
+        .description = c.description,
+        .probability = sc.prob,
     });
   }
+  out_ambiguous->push_back(std::move(amb));
 }
 
-std::shared_ptr<Tool> ResolveTool(const ToolWarmupRule& rule,
+std::shared_ptr<Tool> ResolveTool(const std::shared_ptr<Tool>& direct_tool,
                                   const PreTurnRequest& request,
                                   std::string_view tool_name) {
-  if (rule.tool &&
-      (tool_name.empty() || rule.tool->Schema().name == tool_name)) {
-    return rule.tool;
+  if (direct_tool &&
+      (tool_name.empty() || direct_tool->Schema().name == tool_name)) {
+    return direct_tool;
   }
   for (const auto& extra : request.extra_tools) {
     if (extra && extra->Schema().name == tool_name) {
@@ -562,6 +771,33 @@ std::string_view ToString(WarmupStatus status) noexcept {
   return "unknown";
 }
 
+std::string PreTurnResult::FormatAmbiguousContextPrompt() const {
+  if (ambiguous_resolutions.empty()) return {};
+  std::string out =
+      "[Pre-Turn Disambiguation Notice]\n"
+      "The user's request may refer to one of multiple plausible candidates "
+      "and could not be resolved uniquely. Before taking action or assuming a "
+      "single target, ask the user a brief clarifying question using the "
+      "candidates below:\n";
+  for (const auto& amb : ambiguous_resolutions) {
+    absl::StrAppend(&out, "- Rule `", amb.rule_id, "` (confidence=",
+                    FormatProb2(amb.confidence),
+                    ", margin=", FormatProb2(amb.margin), "):\n");
+    if (!amb.prompt_hint.empty()) {
+      absl::StrAppend(&out, "  Hint: ", amb.prompt_hint, "\n");
+    }
+    if (!amb.candidates.empty()) {
+      absl::StrAppend(&out, "  Candidates:\n");
+      for (std::size_t i = 0; i < amb.candidates.size(); ++i) {
+        const auto& c = amb.candidates[i];
+        absl::StrAppend(&out, "  ", i + 1, ". `", c.key, "` (",
+                        FormatProb2(c.probability), "): ", c.description, "\n");
+      }
+    }
+  }
+  return out;
+}
+
 SendOptions PreTurnResult::BuildSendOptions(std::string_view sticky_model,
                                             bool allow_tools) const {
   SendOptions opts;
@@ -595,6 +831,10 @@ absl::Status PreTurnAccelerator::ValidateConfig(
     seen_ids.insert(EffectiveModelRouteId(*config.model_route_rule));
   }
 
+  std::unordered_map<std::string, std::size_t> warmup_rule_index;
+  std::size_t decision_question_count =
+      config.model_route_rule.has_value() ? 1 : 0;
+
   for (std::size_t i = 0; i < config.warmup_rules.size(); ++i) {
     if (auto s = ValidateWarmupRule(config.warmup_rules[i], i); !s.ok()) {
       return s;
@@ -604,9 +844,34 @@ absl::Status PreTurnAccelerator::ValidateConfig(
       return absl::InvalidArgumentError(
           absl::StrCat("duplicate rule question id '", qid, "'"));
     }
+    warmup_rule_index.emplace(qid, i);
+    if (config.warmup_rules[i].depends_on.empty()) {
+      ++decision_question_count;
+    }
   }
 
-  if (seen_ids.size() > kMaxDecisionQuestions) {
+  for (std::size_t i = 0; i < config.warmup_rules.size(); ++i) {
+    const auto& rule = config.warmup_rules[i];
+    if (rule.depends_on.empty()) continue;
+    const std::string qid = EffectiveWarmupRuleId(rule, i);
+    if (rule.depends_on == qid) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "warmup rule '", qid, "' cannot depend on itself"));
+    }
+    auto it = warmup_rule_index.find(rule.depends_on);
+    if (it == warmup_rule_index.end()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "warmup rule '", qid, "' depends_on unknown warmup rule '",
+          rule.depends_on, "'"));
+    }
+    if (!config.warmup_rules[it->second].depends_on.empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "warmup rule '", qid, "' depends_on dependent rule '",
+          rule.depends_on, "' (only two-phase cascading is supported)"));
+    }
+  }
+
+  if (decision_question_count > kMaxDecisionQuestions) {
     return absl::InvalidArgumentError(
         "total configured rules exceed maximum of 1000 decision questions");
   }
@@ -698,9 +963,16 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
 
   std::vector<PreparedWarmupRule> prepared_warmups;
   prepared_warmups.reserve(config_.warmup_rules.size());
+  std::unordered_set<std::string> rules_with_dependents;
   for (std::size_t i = 0; i < config_.warmup_rules.size(); ++i) {
-    if (decision_req.questions.size() >= kMaxDecisionQuestions) break;
     const ToolWarmupRule& rule = config_.warmup_rules[i];
+    if (!rule.depends_on.empty()) {
+      if (ValidateWarmupRule(rule, i).ok()) {
+        rules_with_dependents.insert(rule.depends_on);
+      }
+      continue;
+    }
+    if (decision_req.questions.size() >= kMaxDecisionQuestions) break;
     if (!ValidateWarmupRule(rule, i).ok()) continue;
 
     const std::string qid = EffectiveWarmupRuleId(rule, i);
@@ -833,12 +1105,173 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
   }
 
   std::vector<SelectedWarmup> selected;
+  std::map<std::string, UniqueUpstreamHit> unique_hits;
   for (const auto& prepared : prepared_warmups) {
     SelectWarmupsForRule(config_.warmup_rules[prepared.rule_index], prepared,
-                         result.decision_result, &selected);
+                         result.decision_result, &selected, &unique_hits,
+                         &result.ambiguous_resolutions);
   }
 
-  if (selected.empty()) {
+  for (const auto& [qid, hit] : unique_hits) {
+    result.resolved_choices.emplace(qid, hit.candidate.key);
+  }
+  if (!result.ambiguous_resolutions.empty()) {
+    result.ambiguous_context_prompt = result.FormatAmbiguousContextPrompt();
+  }
+
+  struct PendingWarmup {
+    std::string rule_id;
+    std::string upstream_rule_id;
+    std::string candidate_key;
+    std::string tool_name;
+    std::string args_json;
+    absl::Status pre_args_error = absl::OkStatus();
+    double confidence = 0.0;
+    double probability = 0.0;
+    std::shared_ptr<Tool> direct_tool;
+    std::function<std::string(const WarmupCandidate&)> args_builder;
+    WarmupCandidate candidate_for_builder;
+    std::function<bool(std::string_view)> result_validator;
+  };
+
+  std::vector<PendingWarmup> pending;
+  pending.reserve(selected.size());
+
+  // Phase 3a: Primary (independent / upstream) warmups.
+  for (const auto& sel : selected) {
+    const ToolWarmupRule& rule = config_.warmup_rules[sel.rule_index];
+    const bool has_children = !rule.cascade_tools.empty() ||
+                              rules_with_dependents.contains(sel.rule_id);
+    // Pure upstream selector rules (no tool of their own, only driving
+    // cascade_tools / depends_on) do not emit a self-execution record.
+    if (sel.candidate.tool_name.empty() && !rule.tool && has_children) {
+      continue;
+    }
+    pending.push_back(PendingWarmup{
+        .rule_id = sel.rule_id,
+        .candidate_key = sel.candidate.key,
+        .tool_name = sel.candidate.tool_name,
+        .args_json = sel.candidate.args_json,
+        .confidence = sel.confidence,
+        .probability = sel.probability,
+        .direct_tool = rule.tool,
+        .args_builder = rule.args_builder,
+        .candidate_for_builder = sel.candidate,
+        .result_validator = rule.result_validator,
+    });
+  }
+
+  // Phase 3b: Inline `cascade_tools` for uniquely-hit upstream rules.
+  for (const auto& prepared : prepared_warmups) {
+    auto hit_it = unique_hits.find(prepared.question_id);
+    if (hit_it == unique_hits.end()) continue;
+    const auto& hit = hit_it->second;
+    const ToolWarmupRule& upstream_rule =
+        config_.warmup_rules[prepared.rule_index];
+    for (std::size_t ci = 0; ci < upstream_rule.cascade_tools.size(); ++ci) {
+      const CascadeToolSpec& spec = upstream_rule.cascade_tools[ci];
+      const std::string eff_tool =
+          !spec.tool_name.empty()
+              ? spec.tool_name
+              : (spec.tool ? spec.tool->Schema().name : std::string());
+      const std::string rec_rule_id =
+          !spec.id.empty()
+              ? spec.id
+              : absl::StrCat(prepared.question_id, ":",
+                             eff_tool.empty() ? absl::StrCat("cascade_", ci)
+                                              : eff_tool);
+      auto built_args = BuildDependentArgs(
+          spec.args_template_json, spec.args_from_upstream_key_param,
+          spec.args_builder, prepared.question_id, hit.candidate);
+      PendingWarmup pw;
+      pw.rule_id = rec_rule_id;
+      pw.upstream_rule_id = prepared.question_id;
+      pw.candidate_key = hit.candidate.key;
+      pw.tool_name = eff_tool;
+      if (built_args.ok()) {
+        pw.args_json = std::move(*built_args);
+      } else {
+        pw.args_json = spec.args_template_json;
+        pw.pre_args_error = built_args.status();
+      }
+      pw.confidence = hit.confidence;
+      pw.probability = hit.probability;
+      pw.direct_tool = spec.tool;
+      pw.result_validator = spec.result_validator;
+      pending.push_back(std::move(pw));
+    }
+  }
+
+  // Phase 3c: Downstream `depends_on` rules for uniquely-hit upstream rules.
+  for (std::size_t i = 0; i < config_.warmup_rules.size(); ++i) {
+    const ToolWarmupRule& dep_rule = config_.warmup_rules[i];
+    if (dep_rule.depends_on.empty()) continue;
+    if (!ValidateWarmupRule(dep_rule, i).ok()) continue;
+
+    auto hit_it = unique_hits.find(dep_rule.depends_on);
+    if (hit_it == unique_hits.end()) continue;
+    const auto& hit = hit_it->second;
+
+    const std::string dep_qid = EffectiveWarmupRuleId(dep_rule, i);
+    const std::string fallback_tool =
+        !dep_rule.tool_name.empty()
+            ? dep_rule.tool_name
+            : (dep_rule.tool ? dep_rule.tool->Schema().name : std::string());
+
+    if (dep_rule.static_candidates.empty()) {
+      auto built_args = BuildDependentArgs(
+          dep_rule.args_template_json, dep_rule.args_from_upstream_key_param,
+          dep_rule.args_builder, dep_rule.depends_on, hit.candidate);
+      PendingWarmup pw;
+      pw.rule_id = dep_qid;
+      pw.upstream_rule_id = dep_rule.depends_on;
+      pw.candidate_key = hit.candidate.key;
+      pw.tool_name = fallback_tool;
+      if (built_args.ok()) {
+        pw.args_json = std::move(*built_args);
+      } else {
+        pw.args_json = dep_rule.args_template_json;
+        pw.pre_args_error = built_args.status();
+      }
+      pw.confidence = hit.confidence;
+      pw.probability = hit.probability;
+      pw.direct_tool = dep_rule.tool;
+      pw.result_validator = dep_rule.result_validator;
+      pending.push_back(std::move(pw));
+    } else {
+      for (const auto& c : dep_rule.static_candidates) {
+        const std::string eff_tool =
+            c.tool_name.empty() ? fallback_tool : c.tool_name;
+        absl::StatusOr<std::string> built_args =
+            !c.args_json.empty()
+                ? RenderJsonArgsTemplate(c.args_json, dep_rule.depends_on,
+                                         hit.candidate.key)
+                : BuildDependentArgs(dep_rule.args_template_json,
+                                     dep_rule.args_from_upstream_key_param,
+                                     dep_rule.args_builder, dep_rule.depends_on,
+                                     hit.candidate);
+        PendingWarmup pw;
+        pw.rule_id = dep_qid;
+        pw.upstream_rule_id = dep_rule.depends_on;
+        pw.candidate_key = c.key.empty() ? hit.candidate.key : c.key;
+        pw.tool_name = eff_tool;
+        if (built_args.ok()) {
+          pw.args_json = std::move(*built_args);
+        } else {
+          pw.args_json = !c.args_json.empty() ? c.args_json
+                                              : dep_rule.args_template_json;
+          pw.pre_args_error = built_args.status();
+        }
+        pw.confidence = hit.confidence;
+        pw.probability = hit.probability;
+        pw.direct_tool = dep_rule.tool;
+        pw.result_validator = dep_rule.result_validator;
+        pending.push_back(std::move(pw));
+      }
+    }
+  }
+
+  if (pending.empty()) {
     finalize_elapsed();
     co_return result;
   }
@@ -849,32 +1282,40 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
 
   struct RunnableWarmup {
     std::size_t record_index = 0;
-    std::size_t rule_index = 0;
     std::shared_ptr<Tool> tool;
+    std::function<bool(std::string_view)> result_validator;
   };
 
-  result.warmups.reserve(selected.size());
+  result.warmups.reserve(pending.size());
   std::vector<RunnableWarmup> runnable;
-  runnable.reserve(selected.size());
+  runnable.reserve(pending.size());
   std::set<std::pair<std::string, std::string>> seen_exec_keys;
 
-  for (std::size_t i = 0; i < selected.size(); ++i) {
-    const auto& sel = selected[i];
-    const ToolWarmupRule& rule = config_.warmup_rules[sel.rule_index];
+  for (std::size_t i = 0; i < pending.size(); ++i) {
+    auto& pw = pending[i];
 
     WarmupExecutionRecord rec;
-    rec.rule_id = sel.rule_id;
-    rec.candidate_key = sel.candidate.key;
-    rec.tool_name = sel.candidate.tool_name;
-    rec.confidence = sel.confidence;
-    rec.probability = sel.probability;
+    rec.rule_id = pw.rule_id;
+    rec.upstream_rule_id = pw.upstream_rule_id;
+    rec.candidate_key = pw.candidate_key;
+    rec.tool_name = pw.tool_name;
+    rec.confidence = pw.confidence;
+    rec.probability = pw.probability;
+
+    if (!pw.pre_args_error.ok()) {
+      rec.args_json = std::move(pw.args_json);
+      rec.outcome = WarmupStatus::kSkippedInvalidArgs;
+      rec.status = std::move(pw.pre_args_error);
+      result.warmups.push_back(std::move(rec));
+      continue;
+    }
 
     // Build / validate args_json (must be a valid JSON object string).
-    std::string args_str = sel.candidate.args_json;
+    std::string args_str = std::move(pw.args_json);
     if (args_str.empty()) {
-      if (rule.args_builder) {
+      if (pw.args_builder) {
         try {
-          args_str = rule.args_builder(sel.candidate);
+          args_str = pw.args_builder(pw.candidate_for_builder);
         } catch (const std::exception& e) {
           rec.outcome = WarmupStatus::kSkippedInvalidArgs;
           rec.status = absl::InvalidArgumentError(
@@ -944,7 +1385,8 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
       }
     }
 
-    std::shared_ptr<Tool> tool = ResolveTool(rule, request, rec.tool_name);
+    std::shared_ptr<Tool> tool =
+        ResolveTool(pw.direct_tool, request, rec.tool_name);
     if (!tool) {
       rec.outcome = WarmupStatus::kSkippedToolNotFound;
       rec.status = absl::NotFoundError(
@@ -965,8 +1407,8 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
     result.warmups.push_back(std::move(rec));
     runnable.push_back(RunnableWarmup{
         .record_index = rec_idx,
-        .rule_index = sel.rule_index,
         .tool = std::move(tool),
+        .result_validator = std::move(pw.result_validator),
     });
   }
 
@@ -1021,7 +1463,7 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
   // Inject successful warmup exchanges in deterministic order and fire hooks.
   for (std::size_t i = 0; i < runnable.size(); ++i) {
     auto& rec = result.warmups[runnable[i].record_index];
-    const ToolWarmupRule& rule = config_.warmup_rules[runnable[i].rule_index];
+    const auto& validator = runnable[i].result_validator;
     auto& outcome = outcomes[i];
 
     if (!outcome.ok()) {
@@ -1044,10 +1486,10 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
 
     rec.result_json = std::move(*outcome);
 
-    if (rule.result_validator) {
+    if (validator) {
       bool accepted = false;
       try {
-        accepted = rule.result_validator(rec.result_json);
+        accepted = validator(rec.result_json);
       } catch (...) {
         accepted = false;
       }
