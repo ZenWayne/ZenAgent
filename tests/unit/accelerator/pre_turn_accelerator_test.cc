@@ -1253,5 +1253,778 @@ TEST(PreTurnAcceleratorTest,
   EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kExecutionTimedOut);
 }
 
+TEST(PreTurnAcceleratorTest,
+     ChoiceThreeZoneDirectHitAndConcurrentCascadingWarmup) {
+  std::atomic<int> in_flight{0};
+  std::atomic<int> max_in_flight{0};
+  auto track_enter = [&]() {
+    const int cur = in_flight.fetch_add(1) + 1;
+    int prev = max_in_flight.load();
+    while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {
+    }
+  };
+
+  auto make_delayed_tool = [&](std::string name) {
+    return std::make_shared<AsyncFakeTool>(
+        std::move(name),
+        [&](std::string_view args, std::string_view,
+            const CancelToken&) -> asio::awaitable<std::string> {
+          track_enter();
+          auto exec = co_await asio::this_coro::executor;
+          asio::steady_timer timer(exec, 30ms);
+          co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+          in_flight.fetch_sub(1);
+          co_return json{{"echo", json::parse(args)}}.dump();
+        });
+  };
+
+  auto primary_tool = make_delayed_tool("get_entity_summary");
+  auto cascade_tool = make_delayed_tool("get_entity_metadata");
+  auto dependent_tool = make_delayed_tool("list_entity_items");
+
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        res.answers.emplace(
+            "resolve_entity",
+            DecisionAnswer{.payload = ChoiceAnswer{
+                               .choice = "entity_a",
+                               .confidence = 0.90,
+                               .probabilities = {{"entity_a", 0.85},
+                                                 {"entity_b", 0.10},
+                                                 {"none", 0.05}}}});
+        co_return res;
+      });
+
+  ToolWarmupRule upstream;
+  upstream.id = "resolve_entity";
+  upstream.instructions = "Resolve which entity the user is referencing.";
+  upstream.question_mode = WarmupQuestionMode::kChoice;
+  upstream.tool = primary_tool;
+  upstream.min_confidence = 0.70;
+  upstream.min_probability = 0.70;
+  upstream.min_margin = 0.15;
+  upstream.ambiguous_min_probability = 0.35;
+  upstream.static_candidates = {
+      {.key = "entity_a",
+       .description = "Alpha workspace",
+       .args_json = R"({"id":"entity_a"})"},
+      {.key = "entity_b",
+       .description = "Beta workspace",
+       .args_json = R"({"id":"entity_b"})"},
+  };
+  upstream.cascade_tools.push_back(CascadeToolSpec{
+      .id = "meta_cascade",
+      .tool = cascade_tool,
+      .args_template_json =
+          R"({"target":"{{warmup.resolve_entity.choice}}","refs":["{{upstream.choice}}"]})",
+  });
+
+  ToolWarmupRule downstream;
+  downstream.id = "items_dependent";
+  downstream.depends_on = "resolve_entity";
+  downstream.tool = dependent_tool;
+  downstream.args_from_upstream_key_param = "entity_id";
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_timeout = 500ms;
+  cfg.warmup_rules.push_back(std::move(upstream));
+  cfg.warmup_rules.push_back(std::move(downstream));
+
+  ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  PreTurnAccelerator accel(std::move(cfg));
+
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("Check Alpha workspace status.");
+  req.conversation = conv;
+
+  const PreTurnResult res = RunAccelerator(accel, req);
+
+  // Only the upstream rule emits a DecisionQuestion; dependent rule does not.
+  EXPECT_EQ(backend->call_count(), 1);
+  EXPECT_EQ(backend->last_request().questions.size(), 1u);
+  EXPECT_TRUE(backend->last_request().questions.contains("resolve_entity"));
+
+  // Upstream + inline cascade + depends_on all ran concurrently and injected.
+  EXPECT_GE(max_in_flight.load(), 2);
+  EXPECT_EQ(primary_tool->invoke_count(), 1);
+  EXPECT_EQ(cascade_tool->invoke_count(), 1);
+  EXPECT_EQ(dependent_tool->invoke_count(), 1);
+  EXPECT_EQ(res.injected_warmup_count, 3u);
+  ASSERT_EQ(res.warmups.size(), 3u);
+
+  EXPECT_EQ(res.warmups[0].rule_id, "resolve_entity");
+  EXPECT_TRUE(res.warmups[0].upstream_rule_id.empty());
+  EXPECT_EQ(res.warmups[0].outcome, WarmupStatus::kExecutedAndInjected);
+
+  EXPECT_EQ(res.warmups[1].rule_id, "meta_cascade");
+  EXPECT_EQ(res.warmups[1].upstream_rule_id, "resolve_entity");
+  EXPECT_EQ(res.warmups[1].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[1].args_json),
+            json({{"target", "entity_a"}, {"refs", json::array({"entity_a"})}}));
+
+  EXPECT_EQ(res.warmups[2].rule_id, "items_dependent");
+  EXPECT_EQ(res.warmups[2].upstream_rule_id, "resolve_entity");
+  EXPECT_EQ(res.warmups[2].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[2].args_json),
+            json({{"entity_id", "entity_a"}}));
+
+  ASSERT_TRUE(res.resolved_choices.contains("resolve_entity"));
+  EXPECT_EQ(res.resolved_choices.at("resolve_entity"), "entity_a");
+  EXPECT_TRUE(res.ambiguous_resolutions.empty());
+  EXPECT_TRUE(res.ambiguous_context_prompt.empty());
+  EXPECT_EQ(conv->synthetic_exchanges().size(), 3u);
+}
+
+TEST(PreTurnAcceleratorTest,
+     ChoiceThreeZoneAmbiguousOnSmallMarginAndMidConfidence) {
+  auto primary_tool = std::make_shared<AsyncFakeTool>(
+      "get_entity",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+  auto dep_tool = std::make_shared<AsyncFakeTool>(
+      "list_details",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+
+  // Case A: Small margin competition (top1 >= min_probability, confidence >=
+  // min_confidence, but top1 - top2 < min_margin).
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "resolve_entity",
+              DecisionAnswer{.payload = ChoiceAnswer{
+                                 .choice = "ent_1",
+                                 .confidence = 0.80,
+                                 .probabilities = {{"ent_1", 0.52},
+                                                   {"ent_2", 0.40},
+                                                   {"ent_3", 0.05},
+                                                   {"none", 0.03}}}});
+          co_return res;
+        });
+
+    ToolWarmupRule upstream;
+    upstream.id = "resolve_entity";
+    upstream.instructions = "Pick matching entity.";
+    upstream.question_mode = WarmupQuestionMode::kChoice;
+    upstream.tool = primary_tool;
+    upstream.min_confidence = 0.70;
+    upstream.min_probability = 0.50;
+    upstream.min_margin = 0.20;
+    upstream.ambiguous_min_probability = 0.35;
+    upstream.ambiguous_max_candidates = 2;
+    upstream.ambiguous_prompt_hint = "Ask which entity the user means.";
+    upstream.static_candidates = {
+        {.key = "ent_1", .description = "Entity One", .args_json = R"({"id":"ent_1"})"},
+        {.key = "ent_2", .description = "Entity Two", .args_json = R"({"id":"ent_2"})"},
+        {.key = "ent_3", .description = "Entity Three", .args_json = R"({"id":"ent_3"})"},
+    };
+
+    ToolWarmupRule dep;
+    dep.id = "dep_details";
+    dep.depends_on = "resolve_entity";
+    dep.tool = dep_tool;
+    dep.args_from_upstream_key_param = "id";
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    cfg.warmup_rules.push_back(std::move(upstream));
+    cfg.warmup_rules.push_back(std::move(dep));
+    PreTurnAccelerator accel(std::move(cfg));
+
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Open the entity.");
+    const PreTurnResult res = RunAccelerator(accel, req);
+
+    EXPECT_EQ(primary_tool->invoke_count(), 0);
+    EXPECT_EQ(dep_tool->invoke_count(), 0);
+    EXPECT_TRUE(res.warmups.empty());
+    EXPECT_TRUE(res.resolved_choices.empty());
+    ASSERT_EQ(res.ambiguous_resolutions.size(), 1u);
+    const auto& amb = res.ambiguous_resolutions[0];
+    EXPECT_EQ(amb.rule_id, "resolve_entity");
+    EXPECT_NEAR(amb.confidence, 0.80, 1e-6);
+    EXPECT_NEAR(amb.margin, 0.12, 1e-6);
+    EXPECT_EQ(amb.prompt_hint, "Ask which entity the user means.");
+    ASSERT_EQ(amb.candidates.size(), 2u);
+    EXPECT_EQ(amb.candidates[0].key, "ent_1");
+    EXPECT_EQ(amb.candidates[0].description, "Entity One");
+    EXPECT_NEAR(amb.candidates[0].probability, 0.52, 1e-6);
+    EXPECT_EQ(amb.candidates[1].key, "ent_2");
+    EXPECT_NEAR(amb.candidates[1].probability, 0.40, 1e-6);
+
+    EXPECT_FALSE(res.ambiguous_context_prompt.empty());
+    EXPECT_NE(res.ambiguous_context_prompt.find("resolve_entity"),
+              std::string::npos);
+    EXPECT_NE(res.ambiguous_context_prompt.find("Ask which entity"),
+              std::string::npos);
+    EXPECT_NE(res.ambiguous_context_prompt.find("ent_1"), std::string::npos);
+    EXPECT_NE(res.ambiguous_context_prompt.find("ent_2"), std::string::npos);
+    EXPECT_EQ(res.ambiguous_context_prompt.find("ent_3"), std::string::npos);
+  }
+
+  // Case B: Mid-confidence zone (confidence < min_confidence and top1 in
+  // [ambiguous_min_probability, min_probability)) with default top-3 cap.
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "resolve_entity",
+              DecisionAnswer{.payload = ChoiceAnswer{
+                                 .choice = "e1",
+                                 .confidence = 0.48,
+                                 .probabilities = {{"e1", 0.48},
+                                                   {"e2", 0.25},
+                                                   {"e3", 0.15},
+                                                   {"e4", 0.07},
+                                                   {"none", 0.05}}}});
+          co_return res;
+        });
+
+    ToolWarmupRule upstream;
+    upstream.id = "resolve_entity";
+    upstream.instructions = "Pick matching entity.";
+    upstream.question_mode = WarmupQuestionMode::kChoice;
+    upstream.tool = primary_tool;
+    upstream.min_confidence = 0.70;
+    upstream.min_probability = 0.70;
+    upstream.ambiguous_min_probability = 0.35;
+    upstream.static_candidates = {
+        {.key = "e1", .description = "First"},
+        {.key = "e2", .description = "Second"},
+        {.key = "e3", .description = "Third"},
+        {.key = "e4", .description = "Fourth"},
+    };
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    cfg.warmup_rules.push_back(std::move(upstream));
+    PreTurnAccelerator accel(std::move(cfg));
+
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Check that item.");
+    const PreTurnResult res = RunAccelerator(accel, req);
+
+    EXPECT_EQ(primary_tool->invoke_count(), 0);
+    EXPECT_TRUE(res.warmups.empty());
+    ASSERT_EQ(res.ambiguous_resolutions.size(), 1u);
+    ASSERT_EQ(res.ambiguous_resolutions[0].candidates.size(), 3u);
+    EXPECT_EQ(res.ambiguous_resolutions[0].candidates[0].key, "e1");
+    EXPECT_EQ(res.ambiguous_resolutions[0].candidates[1].key, "e2");
+    EXPECT_EQ(res.ambiguous_resolutions[0].candidates[2].key, "e3");
+  }
+
+  // Case C: Margin-only config (ambiguous_min_probability == 0.0, min_margin > 0)
+  // still emits AmbiguousResolution when margin blocks a high-prob hit.
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "resolve_entity",
+              DecisionAnswer{.payload = ChoiceAnswer{
+                                 .choice = "e1",
+                                 .confidence = 0.85,
+                                 .probabilities = {{"e1", 0.75},
+                                                   {"e2", 0.65},
+                                                   {"none", 0.05}}}});
+          co_return res;
+        });
+
+    ToolWarmupRule upstream;
+    upstream.id = "resolve_entity";
+    upstream.instructions = "Pick matching entity.";
+    upstream.question_mode = WarmupQuestionMode::kChoice;
+    upstream.tool = primary_tool;
+    upstream.min_confidence = 0.70;
+    upstream.min_probability = 0.70;
+    upstream.min_margin = 0.20;
+    upstream.ambiguous_min_probability = 0.0;
+    upstream.static_candidates = {
+        {.key = "e1", .description = "First"},
+        {.key = "e2", .description = "Second"},
+    };
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    cfg.warmup_rules.push_back(std::move(upstream));
+    PreTurnAccelerator accel(std::move(cfg));
+
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Check item.");
+    const PreTurnResult res = RunAccelerator(accel, req);
+
+    EXPECT_EQ(primary_tool->invoke_count(), 0);
+    EXPECT_TRUE(res.warmups.empty());
+    ASSERT_EQ(res.ambiguous_resolutions.size(), 1u);
+    EXPECT_EQ(res.ambiguous_resolutions[0].candidates.size(), 2u);
+  }
+}
+
+TEST(PreTurnAcceleratorTest, ChoiceThreeZoneMissOnNoneLowProbAndDegradedFailOpen) {
+  auto tool = std::make_shared<AsyncFakeTool>(
+      "get_entity",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+
+  auto run_with_result = [&](DecisionResult fake_res) -> PreTurnResult {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [fake_res = std::move(fake_res)](
+            DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          co_return fake_res;
+        });
+    ToolWarmupRule r;
+    r.id = "resolve_entity";
+    r.instructions = "Pick entity.";
+    r.question_mode = WarmupQuestionMode::kChoice;
+    r.tool = tool;
+    r.min_confidence = 0.70;
+    r.min_probability = 0.70;
+    r.min_margin = 0.15;
+    r.ambiguous_min_probability = 0.35;
+    r.static_candidates = {
+        {.key = "a", .description = "A"},
+        {.key = "b", .description = "B"},
+    };
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    cfg.warmup_rules.push_back(std::move(r));
+    PreTurnAccelerator accel(std::move(cfg));
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("General chat.");
+    return RunAccelerator(accel, req);
+  };
+
+  // 1. Explicit "none" winner -> silent Miss (no warmup, no ambiguity prompt).
+  {
+    DecisionResult dr;
+    dr.answers.emplace(
+        "resolve_entity",
+        DecisionAnswer{.payload = ChoiceAnswer{
+                           .choice = "none",
+                           .confidence = 0.60,
+                           .probabilities = {{"none", 0.55},
+                                             {"a", 0.40},
+                                             {"b", 0.05}}}});
+    const PreTurnResult res = run_with_result(std::move(dr));
+    EXPECT_TRUE(res.warmups.empty());
+    EXPECT_TRUE(res.ambiguous_resolutions.empty());
+    EXPECT_TRUE(res.ambiguous_context_prompt.empty());
+  }
+
+  // 2. Top non-none below ambiguous_min_probability -> silent Miss.
+  {
+    DecisionResult dr;
+    dr.answers.emplace(
+        "resolve_entity",
+        DecisionAnswer{.payload = ChoiceAnswer{
+                           .choice = "a",
+                           .confidence = 0.30,
+                           .probabilities = {{"a", 0.30},
+                                             {"b", 0.20},
+                                             {"none", 0.50}}}});
+    const PreTurnResult res = run_with_result(std::move(dr));
+    EXPECT_TRUE(res.warmups.empty());
+    EXPECT_TRUE(res.ambiguous_resolutions.empty());
+    EXPECT_TRUE(res.ambiguous_context_prompt.empty());
+  }
+
+  // 3. Decision timeout / degraded -> silent Fail-Open.
+  {
+    DecisionResult dr;
+    dr.degraded = true;
+    dr.fallback_reason = DecisionFallbackReason::kTimeout;
+    dr.status = absl::DeadlineExceededError("decision timeout");
+    const PreTurnResult res = run_with_result(std::move(dr));
+    EXPECT_TRUE(res.warmups.empty());
+    EXPECT_TRUE(res.ambiguous_resolutions.empty());
+    EXPECT_TRUE(res.ambiguous_context_prompt.empty());
+  }
+
+  EXPECT_EQ(tool->invoke_count(), 0);
+}
+
+TEST(PreTurnAcceleratorTest,
+     CascadeTimeoutPartialFailureAndPureSelectorUpstream) {
+  auto fast_tool = std::make_shared<AsyncFakeTool>(
+      "fast_read",
+      [](std::string_view args, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return json{{"fast", true}, {"args", json::parse(args)}}.dump();
+      });
+  auto slow_tool = std::make_shared<AsyncFakeTool>(
+      "slow_read",
+      [](std::string_view, std::string_view,
+         const CancelToken& cancel) -> asio::awaitable<std::string> {
+        auto exec = co_await asio::this_coro::executor;
+        asio::steady_timer timer(exec, 500ms);
+        auto reg = cancel.OnCancelScoped([&timer]() { timer.cancel(); });
+        co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+        co_return R"({"slow":true})";
+      });
+  auto throwing_tool = std::make_shared<AsyncFakeTool>(
+      "broken_read",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        throw std::runtime_error("downstream service unavailable");
+      });
+
+  const std::string tricky_key = R"(dir/"quoted"\item)";
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [tricky_key](DecisionRequest,
+                   const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        res.answers.emplace(
+            "select_target",
+            DecisionAnswer{.payload = ChoiceAnswer{
+                               .choice = tricky_key,
+                               .confidence = 0.95,
+                               .probabilities = {{tricky_key, 0.92},
+                                                 {"other", 0.05},
+                                                 {"none", 0.03}}}});
+        co_return res;
+      });
+
+  // Pure selector upstream rule: no tool of its own, only cascades.
+  ToolWarmupRule selector;
+  selector.id = "select_target";
+  selector.instructions = "Select target entity.";
+  selector.question_mode = WarmupQuestionMode::kChoice;
+  selector.min_confidence = 0.70;
+  selector.min_probability = 0.70;
+  selector.min_margin = 0.15;
+  selector.static_candidates = {
+      {.key = tricky_key, .description = "Tricky key entity"},
+      {.key = "other", .description = "Other entity"},
+  };
+  selector.cascade_tools.push_back(CascadeToolSpec{
+      .id = "fast_cascade",
+      .tool = fast_tool,
+      .args_template_json =
+          R"({"path":"prefix/{{warmup.select_target.choice}}"})",
+  });
+  selector.cascade_tools.push_back(CascadeToolSpec{
+      .id = "slow_cascade",
+      .tool = slow_tool,
+      .args_from_upstream_key_param = "id",
+  });
+
+  ToolWarmupRule dep_broken;
+  dep_broken.id = "dep_broken";
+  dep_broken.depends_on = "select_target";
+  dep_broken.tool = throwing_tool;
+  dep_broken.args_from_upstream_key_param = "id";
+
+  ToolWarmupRule dep_bad_tmpl;
+  dep_bad_tmpl.id = "dep_bad_tmpl";
+  dep_bad_tmpl.depends_on = "select_target";
+  dep_bad_tmpl.tool = fast_tool;
+  dep_bad_tmpl.args_template_json = "{not valid json";
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_timeout = 80ms;
+  cfg.warmup_rules.push_back(std::move(selector));
+  cfg.warmup_rules.push_back(std::move(dep_broken));
+  cfg.warmup_rules.push_back(std::move(dep_bad_tmpl));
+  ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+
+  PreTurnAccelerator accel(std::move(cfg));
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("Inspect tricky entity.");
+  req.conversation = conv;
+
+  const PreTurnResult res = RunAccelerator(accel, req);
+
+  // Pure selector emits no self-record; 4 downstream records present.
+  ASSERT_EQ(res.warmups.size(), 4u);
+  EXPECT_EQ(res.injected_warmup_count, 1u);
+
+  EXPECT_EQ(res.warmups[0].rule_id, "fast_cascade");
+  EXPECT_EQ(res.warmups[0].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[0].args_json)["path"],
+            "prefix/" + tricky_key);
+
+  EXPECT_EQ(res.warmups[1].rule_id, "slow_cascade");
+  EXPECT_EQ(res.warmups[1].outcome, WarmupStatus::kExecutionTimedOut);
+
+  EXPECT_EQ(res.warmups[2].rule_id, "dep_broken");
+  EXPECT_EQ(res.warmups[2].outcome, WarmupStatus::kExecutionFailed);
+
+  EXPECT_EQ(res.warmups[3].rule_id, "dep_bad_tmpl");
+  EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kSkippedInvalidArgs);
+
+  ASSERT_EQ(conv->synthetic_exchanges().size(), 1u);
+  EXPECT_EQ(conv->synthetic_exchanges()[0].tool_name, "fast_read");
+}
+
+TEST(PreTurnAcceleratorTest,
+     CascadeRequiresUniqueHitAndValidatesConfigConstraints) {
+  auto primary_tool = std::make_shared<AsyncFakeTool>(
+      "get_item",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+  auto dep_tool = std::make_shared<AsyncFakeTool>(
+      "get_dep",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        co_return R"({"ok":true})";
+      });
+
+  // Multi-hit upstream (max_selected = 2 selecting 2 items) is NOT a unique
+  // hit -> dependent rule must not trigger.
+  {
+    auto backend = std::make_shared<FakeDecisionBackend>(
+        [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+          DecisionResult res;
+          res.answers.emplace(
+              "multi_up",
+              DecisionAnswer{.payload = ChoiceAnswer{
+                                 .choice = "a",
+                                 .confidence = 0.95,
+                                 .probabilities = {{"a", 0.85},
+                                                   {"b", 0.80},
+                                                   {"none", 0.05}}}});
+          co_return res;
+        });
+
+    ToolWarmupRule up;
+    up.id = "multi_up";
+    up.instructions = "Pick items.";
+    up.question_mode = WarmupQuestionMode::kChoice;
+    up.tool = primary_tool;
+    up.max_selected = 2;
+    up.min_confidence = 0.70;
+    up.min_probability = 0.70;
+    up.static_candidates = {
+        {.key = "a", .description = "A", .args_json = R"({"k":"a"})"},
+        {.key = "b", .description = "B", .args_json = R"({"k":"b"})"},
+    };
+
+    ToolWarmupRule dep;
+    dep.id = "dep_rule";
+    dep.depends_on = "multi_up";
+    dep.tool = dep_tool;
+    dep.args_from_upstream_key_param = "k";
+
+    PreTurnAcceleratorConfig cfg;
+    cfg.decision_backend = backend;
+    cfg.warmup_rules.push_back(std::move(up));
+    cfg.warmup_rules.push_back(std::move(dep));
+    ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+
+    PreTurnAccelerator accel(std::move(cfg));
+    PreTurnRequest req;
+    req.decision_input = DecisionInput::FromText("Both A and B.");
+    const PreTurnResult res = RunAccelerator(accel, req);
+
+    EXPECT_EQ(primary_tool->invoke_count(), 2);
+    EXPECT_EQ(dep_tool->invoke_count(), 0);
+    EXPECT_TRUE(res.resolved_choices.empty());
+  }
+
+  // Config validation checks.
+  auto base_cfg = []() {
+    PreTurnAcceleratorConfig cfg;
+    ToolWarmupRule up;
+    up.id = "up";
+    up.instructions = "Pick one.";
+    up.static_candidates = {{.key = "a", .description = "A"}};
+    cfg.warmup_rules.push_back(std::move(up));
+    return cfg;
+  };
+
+  {
+    auto cfg = base_cfg();
+    cfg.warmup_rules[0].ambiguous_min_probability = 1.5;
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    cfg.warmup_rules[0].min_margin = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    cfg.warmup_rules[0].ambiguous_min_probability = 0.4;
+    cfg.warmup_rules[0].ambiguous_max_candidates = 0;
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    ToolWarmupRule self_dep;
+    self_dep.id = "self";
+    self_dep.depends_on = "self";
+    cfg.warmup_rules.push_back(std::move(self_dep));
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    ToolWarmupRule missing_dep;
+    missing_dep.id = "d1";
+    missing_dep.depends_on = "nonexistent";
+    cfg.warmup_rules.push_back(std::move(missing_dep));
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    ToolWarmupRule d1;
+    d1.id = "d1";
+    d1.depends_on = "up";
+    ToolWarmupRule d2;
+    d2.id = "d2";
+    d2.depends_on = "d1";
+    cfg.warmup_rules.push_back(std::move(d1));
+    cfg.warmup_rules.push_back(std::move(d2));
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+  {
+    auto cfg = base_cfg();
+    ToolWarmupRule both;
+    both.id = "d1";
+    both.depends_on = "up";
+    both.cascade_tools.push_back(CascadeToolSpec{.tool_name = "foo"});
+    cfg.warmup_rules.push_back(std::move(both));
+    EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+  }
+}
+
+TEST(PreTurnAcceleratorTest,
+     CascadeStaticCandidatesConcurrencyCapMarginBoundaryAndEmptyArgsBuilder) {
+  std::atomic<int> in_flight{0};
+  std::atomic<int> max_in_flight{0};
+  auto track_enter = [&]() {
+    const int cur = in_flight.fetch_add(1) + 1;
+    int prev = max_in_flight.load();
+    while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {
+    }
+  };
+
+  auto make_tool = [&](std::string name) {
+    return std::make_shared<AsyncFakeTool>(
+        std::move(name),
+        [&](std::string_view args, std::string_view,
+            const CancelToken&) -> asio::awaitable<std::string> {
+          track_enter();
+          auto exec = co_await asio::this_coro::executor;
+          asio::steady_timer timer(exec, 20ms);
+          co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+          in_flight.fetch_sub(1);
+          co_return json{{"echo", json::parse(args)}}.dump();
+        });
+  };
+
+  auto t_primary = make_tool("primary_tool");
+  auto t_sub1 = make_tool("sub_tool_1");
+  auto t_sub2 = make_tool("sub_tool_2");
+  auto t_empty_args = make_tool("empty_args_tool");
+
+  // Exact IEEE-754 boundary: 0.70 - 0.50 == 0.19999999999999996 < 0.20
+  // without epsilon; must still pass min_margin = 0.20 as Direct Hit.
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        res.answers.emplace(
+            "pick_entity",
+            DecisionAnswer{.payload = ChoiceAnswer{
+                               .choice = "e1",
+                               .confidence = 0.80,
+                               .probabilities = {{"e1", 0.70},
+                                                 {"e2", 0.50},
+                                                 {"none", 0.05}}}});
+        co_return res;
+      });
+
+  ToolWarmupRule up;
+  up.id = "pick_entity";
+  up.instructions = "Pick entity.";
+  up.question_mode = WarmupQuestionMode::kChoice;
+  up.tool = t_primary;
+  up.min_confidence = 0.70;
+  up.min_probability = 0.70;
+  up.min_margin = 0.20;
+  up.ambiguous_min_probability = 0.35;
+  up.static_candidates = {
+      {.key = "e1", .description = "E1", .args_json = R"({"id":"e1"})"},
+      {.key = "e2", .description = "E2", .args_json = R"({"id":"e2"})"},
+  };
+  up.cascade_tools.push_back(CascadeToolSpec{
+      .id = "empty_builder_cascade",
+      .tool = t_empty_args,
+      .args_builder = [](const WarmupCandidate&) { return std::string(); },
+  });
+
+  ToolWarmupRule dep_multi;
+  dep_multi.id = "dep_static_candidates";
+  dep_multi.depends_on = "pick_entity";
+  dep_multi.static_candidates = {
+      {.key = "sub1",
+       .tool_name = "sub_tool_1",
+       .args_json = R"({"target":"{{warmup.pick_entity.choice}}","slot":1})"},
+      {.key = "sub2",
+       .tool_name = "sub_tool_2",
+       .args_json = R"({"target":"{{upstream.choice}}","slot":2})"},
+  };
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_max_concurrency = 1;
+  cfg.warmup_timeout = 500ms;
+  cfg.warmup_rules.push_back(std::move(up));
+  cfg.warmup_rules.push_back(std::move(dep_multi));
+  ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+
+  PreTurnAccelerator accel(std::move(cfg));
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("Check E1.");
+  req.conversation = conv;
+  req.extra_tools = {t_sub1, t_sub2};
+
+  const PreTurnResult res = RunAccelerator(accel, req);
+
+  // Boundary margin 0.70 - 0.50 >= 0.20 succeeded as Direct Hit.
+  ASSERT_TRUE(res.resolved_choices.contains("pick_entity"));
+  EXPECT_EQ(res.resolved_choices.at("pick_entity"), "e1");
+  EXPECT_TRUE(res.ambiguous_resolutions.empty());
+
+  // warmup_max_concurrency == 1 strictly serialized primary + cascade tools.
+  EXPECT_EQ(max_in_flight.load(), 1);
+  EXPECT_EQ(t_empty_args->invoke_count(), 0);
+  EXPECT_EQ(res.injected_warmup_count, 3u);
+  ASSERT_EQ(res.warmups.size(), 4u);
+
+  EXPECT_EQ(res.warmups[0].rule_id, "pick_entity");
+  EXPECT_EQ(res.warmups[0].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(res.warmups[1].rule_id, "empty_builder_cascade");
+  EXPECT_EQ(res.warmups[1].outcome, WarmupStatus::kSkippedInvalidArgs);
+  EXPECT_EQ(res.warmups[2].rule_id, "dep_static_candidates");
+  EXPECT_EQ(res.warmups[2].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[2].args_json),
+            json({{"target", "e1"}, {"slot", 1}}));
+  EXPECT_EQ(res.warmups[3].rule_id, "dep_static_candidates");
+  EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[3].args_json),
+            json({{"target", "e1"}, {"slot", 2}}));
+  EXPECT_EQ(conv->synthetic_exchanges().size(), 3u);
+}
+
 }  // namespace
 }  // namespace agentflow::accelerator
