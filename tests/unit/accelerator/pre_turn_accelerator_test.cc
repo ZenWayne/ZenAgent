@@ -1376,7 +1376,7 @@ TEST(PreTurnAcceleratorTest,
   EXPECT_EQ(res.resolved_choices.at("resolve_entity"), "entity_a");
   EXPECT_TRUE(res.ambiguous_resolutions.empty());
   EXPECT_TRUE(res.ambiguous_context_prompt.empty());
-  EXPECT_EQ(conv->injected_exchanges().size(), 3u);
+  EXPECT_EQ(conv->synthetic_exchanges().size(), 3u);
 }
 
 TEST(PreTurnAcceleratorTest,
@@ -1768,8 +1768,8 @@ TEST(PreTurnAcceleratorTest,
   EXPECT_EQ(res.warmups[3].rule_id, "dep_bad_tmpl");
   EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kSkippedInvalidArgs);
 
-  ASSERT_EQ(conv->injected_exchanges().size(), 1u);
-  EXPECT_EQ(conv->injected_exchanges()[0].tool_name, "fast_read");
+  ASSERT_EQ(conv->synthetic_exchanges().size(), 1u);
+  EXPECT_EQ(conv->synthetic_exchanges()[0].tool_name, "fast_read");
 }
 
 TEST(PreTurnAcceleratorTest,
@@ -1903,6 +1903,127 @@ TEST(PreTurnAcceleratorTest,
     cfg.warmup_rules.push_back(std::move(both));
     EXPECT_FALSE(PreTurnAccelerator::ValidateConfig(cfg).ok());
   }
+}
+
+TEST(PreTurnAcceleratorTest,
+     CascadeStaticCandidatesConcurrencyCapMarginBoundaryAndEmptyArgsBuilder) {
+  std::atomic<int> in_flight{0};
+  std::atomic<int> max_in_flight{0};
+  auto track_enter = [&]() {
+    const int cur = in_flight.fetch_add(1) + 1;
+    int prev = max_in_flight.load();
+    while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {
+    }
+  };
+
+  auto make_tool = [&](std::string name) {
+    return std::make_shared<AsyncFakeTool>(
+        std::move(name),
+        [&](std::string_view args, std::string_view,
+            const CancelToken&) -> asio::awaitable<std::string> {
+          track_enter();
+          auto exec = co_await asio::this_coro::executor;
+          asio::steady_timer timer(exec, 20ms);
+          co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+          in_flight.fetch_sub(1);
+          co_return json{{"echo", json::parse(args)}}.dump();
+        });
+  };
+
+  auto t_primary = make_tool("primary_tool");
+  auto t_sub1 = make_tool("sub_tool_1");
+  auto t_sub2 = make_tool("sub_tool_2");
+  auto t_empty_args = make_tool("empty_args_tool");
+
+  // Exact IEEE-754 boundary: 0.70 - 0.50 == 0.19999999999999996 < 0.20
+  // without epsilon; must still pass min_margin = 0.20 as Direct Hit.
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [](DecisionRequest, const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        res.answers.emplace(
+            "pick_entity",
+            DecisionAnswer{.payload = ChoiceAnswer{
+                               .choice = "e1",
+                               .confidence = 0.80,
+                               .probabilities = {{"e1", 0.70},
+                                                 {"e2", 0.50},
+                                                 {"none", 0.05}}}});
+        co_return res;
+      });
+
+  ToolWarmupRule up;
+  up.id = "pick_entity";
+  up.instructions = "Pick entity.";
+  up.question_mode = WarmupQuestionMode::kChoice;
+  up.tool = t_primary;
+  up.min_confidence = 0.70;
+  up.min_probability = 0.70;
+  up.min_margin = 0.20;
+  up.ambiguous_min_probability = 0.35;
+  up.static_candidates = {
+      {.key = "e1", .description = "E1", .args_json = R"({"id":"e1"})"},
+      {.key = "e2", .description = "E2", .args_json = R"({"id":"e2"})"},
+  };
+  up.cascade_tools.push_back(CascadeToolSpec{
+      .id = "empty_builder_cascade",
+      .tool = t_empty_args,
+      .args_builder = [](const WarmupCandidate&) { return std::string(); },
+  });
+
+  ToolWarmupRule dep_multi;
+  dep_multi.id = "dep_static_candidates";
+  dep_multi.depends_on = "pick_entity";
+  dep_multi.static_candidates = {
+      {.key = "sub1",
+       .tool_name = "sub_tool_1",
+       .args_json = R"({"target":"{{warmup.pick_entity.choice}}","slot":1})"},
+      {.key = "sub2",
+       .tool_name = "sub_tool_2",
+       .args_json = R"({"target":"{{upstream.choice}}","slot":2})"},
+  };
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_max_concurrency = 1;
+  cfg.warmup_timeout = 500ms;
+  cfg.warmup_rules.push_back(std::move(up));
+  cfg.warmup_rules.push_back(std::move(dep_multi));
+  ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+
+  PreTurnAccelerator accel(std::move(cfg));
+  auto conv = std::make_shared<testing::FakeConversation>(
+      std::deque<std::string>{}, std::vector<std::string>{});
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("Check E1.");
+  req.conversation = conv;
+  req.extra_tools = {t_sub1, t_sub2};
+
+  const PreTurnResult res = RunAccelerator(accel, req);
+
+  // Boundary margin 0.70 - 0.50 >= 0.20 succeeded as Direct Hit.
+  ASSERT_TRUE(res.resolved_choices.contains("pick_entity"));
+  EXPECT_EQ(res.resolved_choices.at("pick_entity"), "e1");
+  EXPECT_TRUE(res.ambiguous_resolutions.empty());
+
+  // warmup_max_concurrency == 1 strictly serialized primary + cascade tools.
+  EXPECT_EQ(max_in_flight.load(), 1);
+  EXPECT_EQ(t_empty_args->invoke_count(), 0);
+  EXPECT_EQ(res.injected_warmup_count, 3u);
+  ASSERT_EQ(res.warmups.size(), 4u);
+
+  EXPECT_EQ(res.warmups[0].rule_id, "pick_entity");
+  EXPECT_EQ(res.warmups[0].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(res.warmups[1].rule_id, "empty_builder_cascade");
+  EXPECT_EQ(res.warmups[1].outcome, WarmupStatus::kSkippedInvalidArgs);
+  EXPECT_EQ(res.warmups[2].rule_id, "dep_static_candidates");
+  EXPECT_EQ(res.warmups[2].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[2].args_json),
+            json({{"target", "e1"}, {"slot", 1}}));
+  EXPECT_EQ(res.warmups[3].rule_id, "dep_static_candidates");
+  EXPECT_EQ(res.warmups[3].outcome, WarmupStatus::kExecutedAndInjected);
+  EXPECT_EQ(json::parse(res.warmups[3].args_json),
+            json({{"target", "e1"}, {"slot", 2}}));
+  EXPECT_EQ(conv->synthetic_exchanges().size(), 3u);
 }
 
 }  // namespace

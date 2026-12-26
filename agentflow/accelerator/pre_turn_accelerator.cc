@@ -207,7 +207,12 @@ absl::StatusOr<std::string> BuildDependentArgs(
   }
   if (args_builder) {
     try {
-      return args_builder(upstream_candidate);
+      std::string built = args_builder(upstream_candidate);
+      if (built.empty()) {
+        return absl::InvalidArgumentError(
+            "warmup args_json must be a valid JSON object string");
+      }
+      return built;
     } catch (const std::exception& e) {
       return absl::InvalidArgumentError(
           absl::StrCat("args_builder threw: ", e.what()));
