@@ -100,13 +100,7 @@ asio::awaitable<std::string> McpToolAdapter::Invoke(
     // Timer won — best-effort: the in-flight call will be cleaned up when
     // its CancelToken is flipped by the caller or on Shutdown. The std::variant
     // outcome holds Status* from the CallTool branch only when index == 0.
-    observability::RequestTraceContext trace = call_ctx.trace_context;
-    if (trace.session_id.empty() && !call_ctx.session_id.empty()) {
-      trace.session_id = call_ctx.session_id;
-    }
-    if (!call_ctx.tool_call_id.empty()) {
-      trace.tool_call_id = call_ctx.tool_call_id;
-    }
+    const auto trace = call_ctx.EffectiveTraceContext();
     const std::string err_msg =
         "timeout after " + std::to_string(timeout_.count()) + "ms";
     observability::LogError(
