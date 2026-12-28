@@ -1849,5 +1849,114 @@ TEST(OpenAiChatBackendTest, CancelledOrImageRefRejectedSendDoesNotInvokeArchiveO
   EXPECT_FALSE(logged_compaction);
 }
 
+TEST(OpenAiChatBackendTest,
+     ObservationMaskingInSingleTurnToolLoopEmitsMetricsAndPreservesPrefix) {
+  auto tool_call_frame = [](const std::string& id, const std::string& name,
+                            const std::string& args) {
+    json f = {
+        {"choices",
+         json::array({{{"delta",
+                        {{"tool_calls",
+                          json::array({{{"index", 0},
+                                        {"id", id},
+                                        {"type", "function"},
+                                        {"function",
+                                         {{"name", name},
+                                          {"arguments", args}}}}})}}},
+                       {"finish_reason", "tool_calls"}}})}};
+    return f.dump();
+  };
+
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {tool_call_frame("c1", "read_file", R"({"path":"SKILL.md"})")}},
+      {.frames = {tool_call_frame("c2", "run_sandbox", R"({"step":2})")}},
+      {.frames = {tool_call_frame("c3", "run_sandbox", R"({"step":3})")}},
+      {.frames = {TextFrame("all done")}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 1200;  // soft threshold = 720
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 4;  // single turn only
+  opts.context_compaction.enable_observation_masking = true;
+  opts.context_compaction.protect_recent_tool_batches = 1;
+  opts.context_compaction.protect_recent_tool_tokens = 100;
+  opts.context_compaction.min_tool_prune_tokens = 400;
+  opts.context_compaction.min_maskable_tool_chars = 512;
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conv_opts;
+  conv_opts.system_message_json =
+      R"([{"type":"text","text":"Immutable system prefix."}])";
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  CancelSource cancel;
+  ASSERT_TRUE(Send(*conv,
+                   R"({"role":"user","content":[{"type":"text","text":"run pipeline"}]})",
+                   io, cancel.Token())
+                  .response.ok());
+
+  auto make_tool_send = [](const std::string& id, const std::string& payload) {
+    json msg = {
+        {"role", "tool"},
+        {"content",
+         json::array({{{"id", id}, {"response", {{"value", payload}}}}})},
+    };
+    return msg.dump();
+  };
+
+  const std::string payload1 = "skill header\n" + std::string(2000, 'a');
+  const std::string payload2 = "step 2 log\n" + std::string(2000, 'b');
+  const std::string payload3 = "step 3 log\n" + std::string(1000, 'c');
+
+  ASSERT_TRUE(Send(*conv, make_tool_send("c1", payload1), io, cancel.Token())
+                  .response.ok());
+  ASSERT_TRUE(Send(*conv, make_tool_send("c2", payload2), io, cancel.Token())
+                  .response.ok());
+  ASSERT_TRUE(Send(*conv, make_tool_send("c3", payload3), io, cancel.Token())
+                  .response.ok());
+
+  // Final request must preserve system prompt verbatim, mask c1 & c2, and
+  // keep protected recent tool result c3 verbatim.
+  ASSERT_EQ(http.requests().size(), 4u);
+  const json req4 = json::parse(http.requests()[3].body);
+  ASSERT_GE(req4["messages"].size(), 2u);
+  EXPECT_EQ(req4["messages"][0]["role"], "system");
+  EXPECT_EQ(req4["messages"][0]["content"], "Immutable system prefix.");
+
+  auto find_tool = [&](const std::string& id) -> std::string {
+    for (const auto& m : req4["messages"]) {
+      if (m.value("role", "") == "tool" && m.value("tool_call_id", "") == id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+  EXPECT_EQ(find_tool("c1").rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_EQ(find_tool("c2").rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_EQ(find_tool("c3"), payload3);
+
+  // ExportHistory runs ValidateForkableHistory internally and must pass.
+  const auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+
+  // Structured compaction log includes masked_tool_messages & masked_tokens_saved.
+  bool found_masked_log = false;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "llm.context_compacted" &&
+        j.value("masked_tool_messages", 0) > 0 &&
+        j.value("masked_tokens_saved", 0) > 0) {
+      found_masked_log = true;
+    }
+  }
+  EXPECT_TRUE(found_masked_log);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

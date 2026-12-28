@@ -39,6 +39,30 @@ struct ContextCompactionConfig {
   // Key constraints/invariants that must always be retained in the compacted
   // summary block (e.g. user preferences, workspace rules, safety invariants).
   std::vector<std::string> key_constraints;
+
+  // Enable KV-Cache-friendly stepwise Observation Masking (Stage 1) when
+  // max_context_tokens > 0. Set to false to restore legacy turn-only behavior.
+  bool enable_observation_masking = true;
+
+  // Reverse-order token budget protecting the most recent tool outputs verbatim.
+  long long protect_recent_tool_tokens = 32000;
+
+  // Minimum number of most recent tool batches (an assistant message carrying
+  // tool_calls plus its paired tool results) unconditionally protected verbatim.
+  std::size_t protect_recent_tool_batches = 2;
+
+  // Minimum cumulative reclaimable tokens from stale/superseded tool outputs
+  // required before triggering a batch mask, preventing frequent small prefix
+  // mutations that would invalidate Prompt / Prefix KV Cache.
+  long long min_tool_prune_tokens = 16000;
+
+  // Minimum UTF-8 byte length for a single tool message's string content to be
+  // eligible for masking or duplicate-read folding. Shorter outputs stay raw.
+  std::size_t min_maskable_tool_chars = 512;
+
+  // Optional allowlist of read-only tool names eligible for duplicate-read
+  // superseding. When empty, a built-in read-only tool matcher is used.
+  std::vector<std::string> deduplicatable_read_tools;
 };
 
 // Called with the original messages being replaced by the summary so the host
@@ -60,6 +84,8 @@ struct CompactionResult {
   long long estimated_tokens_after = 0;
   std::size_t compacted_message_count = 0;
   std::size_t preserved_recent_turns = 0;
+  std::size_t masked_tool_messages = 0;
+  long long masked_tokens_saved = 0;
   std::string archive_ref;
   std::vector<nlohmann::json> archived_messages;
   std::vector<nlohmann::json> messages;
