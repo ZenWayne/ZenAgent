@@ -342,5 +342,346 @@ TEST(ContextCompactorTest, MaxSnippetCharsOneStillTruncatesToolArguments) {
   EXPECT_EQ(summary.find(std::string(50, 'z')), std::string::npos);
 }
 
+json MakeToolCallMsg(const std::string& call_id, const std::string& tool_name,
+                     const std::string& args_json) {
+  return json{
+      {"role", "assistant"},
+      {"content", ""},
+      {"tool_calls",
+       json::array({{{"id", call_id},
+                     {"type", "function"},
+                     {"function",
+                      {{"name", tool_name}, {"arguments", args_json}}}}})},
+  };
+}
+
+json MakeToolResultMsg(const std::string& call_id, const std::string& content) {
+  return json{
+      {"role", "tool"},
+      {"tool_call_id", call_id},
+      {"content", content},
+  };
+}
+
+TEST(ContextCompactorTest, BelowSoftThresholdKeepsLargeToolOutputsByteIdentical) {
+  const json system_msg = {{"role", "system"}, {"content", "Static system v1."}};
+  const std::string big_payload = "line 1 header\n" + std::string(4000, 'x');
+  std::vector<json> history = {
+      system_msg,
+      {{"role", "user"}, {"content", "analyze skill"}},
+      MakeToolCallMsg("c1", "read_file", R"({"path":"SKILL.md"})"),
+      MakeToolResultMsg("c1", big_payload),
+      MakeToolCallMsg("c2", "read_file", R"({"path":"SKILL.md"})"),
+      MakeToolResultMsg("c2", big_payload),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 100000;  // soft threshold = 60000; well above history
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.min_tool_prune_tokens = 100;
+  cfg.protect_recent_tool_batches = 1;
+  cfg.protect_recent_tool_tokens = 100;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  EXPECT_FALSE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 0u);
+  EXPECT_EQ(res->masked_tokens_saved, 0);
+  EXPECT_EQ(res->messages, history);
+}
+
+TEST(ContextCompactorTest,
+     SingleTurnLongToolLoopMasksStaleOutputsOutsideProtectionWindow) {
+  const json system_msg = {{"role", "system"},
+                           {"content", "Immutable system prompt."}};
+  std::vector<json> history = {
+      system_msg,
+      {{"role", "user"}, {"content", "run 16-step video render pipeline"}},
+  };
+
+  const std::string short_ok = "ok: step 3";
+  for (int step = 1; step <= 16; ++step) {
+    const std::string id = "call_" + std::to_string(step);
+    const std::string args = R"({"step":)" + std::to_string(step) + "}";
+    history.push_back(MakeToolCallMsg(id, "run_sandbox", args));
+    if (step == 3) {
+      // Below min_maskable_tool_chars: must stay raw even outside window.
+      history.push_back(MakeToolResultMsg(id, short_ok));
+    } else if (step == 4) {
+      history.push_back(MakeToolResultMsg(
+          id, R"({"error":"ffmpeg exit 1","stderr":")" +
+                  std::string(1200, 'e') + R"("})"));
+    } else {
+      history.push_back(MakeToolResultMsg(
+          id, "step " + std::to_string(step) + " summary\n" +
+                  std::string(1200, 'a' + (step % 20))));
+    }
+  }
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 4000;  // soft threshold = 2400; history ~5000 tokens
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;  // turn_starts.size() == 1 <= keep_recent_turns
+  cfg.protect_recent_tool_batches = 2;  // protects call_15 and call_16
+  cfg.protect_recent_tool_tokens = 700;  // no extra older batch fits
+  cfg.min_tool_prune_tokens = 1000;
+  cfg.min_maskable_tool_chars = 512;
+
+  bool archive_called = false;
+  auto res = CompactContext(
+      history, cfg, [&](const std::vector<json>&) {
+        archive_called = true;
+        return std::string("should-not-archive");
+      });
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_FALSE(archive_called);
+  EXPECT_EQ(res->compacted_message_count, 0u);
+  EXPECT_EQ(res->preserved_recent_turns, 1u);
+  // Steps 1..14 except short step 3 -> 13 masked tool messages.
+  EXPECT_EQ(res->masked_tool_messages, 13u);
+  EXPECT_GE(res->masked_tokens_saved, 1000);
+  EXPECT_LT(res->estimated_tokens_after, res->estimated_tokens_before);
+
+  // Leading system prompt byte-for-byte intact; no tool messages deleted.
+  ASSERT_EQ(res->messages.size(), history.size());
+  EXPECT_EQ(res->messages[0], system_msg);
+
+  // Helper to find tool message content by call_id.
+  auto find_tool_content = [&](const std::vector<json>& msgs,
+                               const std::string& call_id) -> std::string {
+    for (const auto& m : msgs) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == call_id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+
+  // Old large ok output is masked with structured single-line placeholder.
+  const std::string c1 = find_tool_content(res->messages, "call_1");
+  EXPECT_EQ(c1.rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_NE(c1.find("tool=run_sandbox"), std::string::npos);
+  EXPECT_NE(c1.find("call_id=call_1"), std::string::npos);
+  EXPECT_NE(c1.find("status=ok"), std::string::npos);
+  EXPECT_NE(c1.find("step 1 summary"), std::string::npos);
+  EXPECT_EQ(c1.find('\n'), std::string::npos);
+
+  // Short output stays verbatim.
+  EXPECT_EQ(find_tool_content(res->messages, "call_3"), short_ok);
+
+  // Old large error output preserves status=error.
+  const std::string c4 = find_tool_content(res->messages, "call_4");
+  EXPECT_EQ(c4.rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_NE(c4.find("status=error"), std::string::npos);
+
+  // Protected recent batches (call_15, call_16) remain verbatim.
+  EXPECT_EQ(find_tool_content(res->messages, "call_15"),
+            find_tool_content(history, "call_15"));
+  EXPECT_EQ(find_tool_content(res->messages, "call_16"),
+            find_tool_content(history, "call_16"));
+
+  // History invariants remain strictly valid.
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(res->messages)).ok());
+
+  // Re-running compaction immediately is idempotent (already-masked outputs
+  // are not re-masked or double-counted).
+  auto res2 = CompactContext(res->messages, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/5000);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  EXPECT_FALSE(res2->compacted);
+  EXPECT_EQ(res2->masked_tool_messages, 0u);
+  EXPECT_EQ(res2->messages, res->messages);
+}
+
+TEST(ContextCompactorTest,
+     BatchPruneMinimumThresholdPreventsFrequentCacheInvalidation) {
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "single turn"}},
+      MakeToolCallMsg("c1", "run_sandbox", R"({"n":1})"),
+      MakeToolResultMsg("c1", std::string(1000, 'a')),
+      MakeToolCallMsg("c2", "run_sandbox", R"({"n":2})"),
+      MakeToolResultMsg("c2", std::string(1000, 'b')),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 500;  // soft threshold = 300; exceeded
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.protect_recent_tool_batches = 1;  // protects c2 only
+  cfg.protect_recent_tool_tokens = 100;
+  cfg.min_tool_prune_tokens = 1000;  // c1 only saves ~220 tokens < 1000
+  cfg.min_maskable_tool_chars = 512;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  EXPECT_FALSE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 0u);
+  EXPECT_EQ(res->masked_tokens_saved, 0);
+  EXPECT_EQ(res->messages, history);
+}
+
+TEST(ContextCompactorTest, DuplicateReadToolCallsFoldOlderSuccessfulResultsFirst) {
+  const std::string skill_body = "# Video Maker Skill\n" + std::string(2000, 's');
+  const std::string cmd_output = "build log\n" + std::string(2000, 'b');
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "check skill and run"}},
+      // Old successful read of SKILL.md (args keys in order path, start).
+      MakeToolCallMsg("r1", "read_file", R"({"path":"SKILL.md","start":1})"),
+      MakeToolResultMsg("r1", skill_body),
+      // Non-read-only tool called twice with identical args: must NOT be
+      // superseded while protected.
+      MakeToolCallMsg("cmd1", "run_command", R"({"cmd":"git status"})"),
+      MakeToolResultMsg("cmd1", cmd_output),
+      MakeToolCallMsg("cmd2", "run_command", R"({"cmd":"git status"})"),
+      MakeToolResultMsg("cmd2", cmd_output),
+      // Newer successful read of SKILL.md with reordered JSON keys + whitespace.
+      MakeToolCallMsg("r2", "read_file", R"({ "start": 1 , "path": "SKILL.md" })"),
+      MakeToolResultMsg("r2", skill_body),
+      // A newer FAILED read of README.md must NOT supersede an earlier ok read.
+      MakeToolCallMsg("ok_readme", "read_file", R"({"path":"README.md"})"),
+      MakeToolResultMsg("ok_readme", "readme ok\n" + std::string(2000, 'r')),
+      MakeToolCallMsg("err_readme", "read_file", R"({"path":"README.md"})"),
+      MakeToolResultMsg("err_readme",
+                        R"({"error":"permission denied","detail":")" +
+                            std::string(600, 'x') + R"("})"),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;  // soft threshold = 1200; exceeded
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  // Protect ALL 6 batches via high batch count so ONLY superseded duplicate
+  // read folding is eligible!
+  cfg.protect_recent_tool_batches = 10;
+  cfg.protect_recent_tool_tokens = 100000;
+  cfg.min_tool_prune_tokens = 200;
+  cfg.min_maskable_tool_chars = 512;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  // Only r1 is folded (superseded by r2).
+  EXPECT_EQ(res->masked_tool_messages, 1u);
+  EXPECT_GT(res->masked_tokens_saved, 200);
+
+  auto content_of = [&](const std::string& call_id) -> std::string {
+    for (const auto& m : res->messages) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == call_id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+
+  const std::string r1 = content_of("r1");
+  EXPECT_EQ(r1.rfind("[Superseded by newer identical tool read", 0), 0u);
+  EXPECT_NE(r1.find("tool=read_file"), std::string::npos);
+  EXPECT_NE(r1.find("call_id=r1"), std::string::npos);
+  EXPECT_NE(r1.find("superseded_by=r2"), std::string::npos);
+
+  // Newer identical read r2 stays verbatim.
+  EXPECT_EQ(content_of("r2"), skill_body);
+  // Non-read-only run_command stays verbatim (protected).
+  EXPECT_EQ(content_of("cmd1"), cmd_output);
+  EXPECT_EQ(content_of("cmd2"), cmd_output);
+  // Successful read before a failed read stays verbatim.
+  EXPECT_EQ(content_of("ok_readme"), "readme ok\n" + std::string(2000, 'r'));
+  EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
+}
+
+TEST(ContextCompactorTest,
+     TwoStageCompactionMasksThenFallsBackToTurnDigestWhenStillOverThreshold) {
+  const json system_msg = {{"role", "system"}, {"content", "Static system."}};
+  const std::string raw_old_tool =
+      "old tool output header\n" + std::string(2000, 'o');
+  std::vector<json> history = {
+      system_msg,
+      // Turn 1: has large tool output AND long text so even after masking,
+      // remaining history stays above soft threshold.
+      {{"role", "user"}, {"content", std::string(1200, 'u')}},
+      MakeToolCallMsg("old_c1", "run_sandbox", R"({"id":1})"),
+      MakeToolResultMsg("old_c1", raw_old_tool),
+      {{"role", "assistant"}, {"content", std::string(1200, 'a')}},
+      // Turn 2 (preserved recent turn): also has a tool batch.
+      {{"role", "user"}, {"content", std::string(1200, 'q')}},
+      MakeToolCallMsg("recent_c2", "run_sandbox", R"({"id":2})"),
+      MakeToolResultMsg("recent_c2", "recent result\n" + std::string(800, 'r')),
+      {{"role", "assistant"}, {"content", "recent answer"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 1000;  // soft threshold = 600
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 1;
+  cfg.protect_recent_tool_batches = 1;  // protects recent_c2; old_c1 eligible
+  cfg.protect_recent_tool_tokens = 100;
+  cfg.min_tool_prune_tokens = 200;
+  cfg.min_maskable_tool_chars = 512;
+
+  std::vector<json> archived_capture;
+  auto res = CompactContext(
+      history, cfg, [&](const std::vector<json>& archived) {
+        archived_capture = archived;
+        return std::string("archive://two-stage-1");
+      });
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  // Both Stage 1 masking and Stage 2 turn digest ran.
+  EXPECT_EQ(res->masked_tool_messages, 1u);
+  EXPECT_GT(res->masked_tokens_saved, 200);
+  EXPECT_GT(res->compacted_message_count, 0u);
+  EXPECT_EQ(res->preserved_recent_turns, 1u);
+  EXPECT_EQ(res->archive_ref, "archive://two-stage-1");
+
+  // Archived messages preserve the original unmasked raw tool payload!
+  bool found_raw_in_archive = false;
+  for (const auto& m : archived_capture) {
+    if (m.value("role", "") == "tool" &&
+        m.value("tool_call_id", "") == "old_c1" &&
+        m.value("content", "") == raw_old_tool) {
+      found_raw_in_archive = true;
+    }
+  }
+  EXPECT_TRUE(found_raw_in_archive);
+
+  // Leading system prompt stays byte-for-byte intact, followed by summary.
+  ASSERT_GE(res->messages.size(), 3u);
+  EXPECT_EQ(res->messages[0], system_msg);
+  EXPECT_EQ(res->messages[1]["role"], "user");
+  EXPECT_NE(res->messages[1]["content"].get<std::string>().find(
+                "[Compacted Conversation Summary]"),
+            std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(res->messages)).ok());
+}
+
+TEST(ContextCompactorTest,
+     DisableObservationMaskingRestoresLegacyTurnOnlyBehavior) {
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "single turn"}},
+      MakeToolCallMsg("c1", "read_file", R"({"path":"a.txt"})"),
+      MakeToolResultMsg("c1", std::string(3000, 'x')),
+      MakeToolCallMsg("c2", "read_file", R"({"path":"a.txt"})"),
+      MakeToolResultMsg("c2", std::string(3000, 'x')),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 1000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.enable_observation_masking = false;
+  cfg.protect_recent_tool_batches = 1;
+  cfg.protect_recent_tool_tokens = 100;
+  cfg.min_tool_prune_tokens = 100;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  EXPECT_FALSE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 0u);
+  EXPECT_EQ(res->messages, history);
+}
+
 }  // namespace
 }  // namespace agentflow::openai
