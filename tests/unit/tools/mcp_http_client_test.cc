@@ -1040,5 +1040,69 @@ TEST(McpHttpClient, TracingHeadersDeduplicateCaseInsensitivelyAgainstSpecHeaders
             "spec_req_pinned");
 }
 
+TEST(McpHttpClient, DirectTraceparentOverridesOnlyWhenValidW3c) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_LAYER"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 3},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+
+  // Invalid direct traceparent must not clobber a valid trace_context.traceparent.
+  ToolCallContext invalid_override;
+  invalid_override.trace_context.traceparent =
+      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01";
+  invalid_override.traceparent = "not-valid-traceparent";
+
+  // Valid direct traceparent overrides trace_context.traceparent and updates trace_id.
+  ToolCallContext valid_override;
+  valid_override.trace_context.trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  valid_override.trace_context.traceparent =
+      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01";
+  valid_override.traceparent =
+      "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01";
+
+  EXPECT_EQ(invalid_override.EffectiveTraceContext().EffectiveTraceId(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  EXPECT_EQ(valid_override.EffectiveTraceContext().EffectiveTraceId(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        auto r1 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            invalid_override);
+        EXPECT_TRUE(r1.ok()) << r1.status();
+        auto r2 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            valid_override);
+        EXPECT_TRUE(r2.ok()) << r2.status();
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 4u);
+  EXPECT_EQ(HeaderOf(fake->seen[2], "traceparent"),
+            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01");
+  EXPECT_EQ(HeaderOf(fake->seen[3], "traceparent"),
+            "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01");
+}
+
 }  // namespace
 }  // namespace agentflow::mcp

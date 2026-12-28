@@ -48,11 +48,11 @@ struct McpCallContext {
       trace.session_id = session_id;
     }
     if (!traceparent.empty()) {
-      trace.traceparent = traceparent;
       if (std::string tid =
               observability::RequestTraceContext::ExtractTraceIdFromTraceparent(
                   traceparent);
           !tid.empty()) {
+        trace.traceparent = traceparent;
         trace.trace_id = std::move(tid);
       }
     }
