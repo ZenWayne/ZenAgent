@@ -812,5 +812,297 @@ TEST(McpHttpClient, AdapterTimeoutOverRealMcpClientEmitsSingleTimedOutLog) {
   EXPECT_EQ(call_failed_logs[0].at("status_code"), "DEADLINE_EXCEEDED");
 }
 
+std::size_t CountHeaderCaseInsensitive(const net::HttpRequest& req,
+                                       std::string_view name) {
+  const std::string want = observability::RequestTraceContext::ToLowerAscii(name);
+  std::size_t count = 0;
+  for (const auto& [k, v] : req.headers) {
+    if (observability::RequestTraceContext::ToLowerAscii(k) == want) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::string HeaderOfCaseInsensitive(const net::HttpRequest& req,
+                                    std::string_view name) {
+  const std::string want = observability::RequestTraceContext::ToLowerAscii(name);
+  for (const auto& [k, v] : req.headers) {
+    if (observability::RequestTraceContext::ToLowerAscii(k) == want) {
+      return v;
+    }
+  }
+  return {};
+}
+
+TEST(McpHttpClient, ToolCallContextPropagatesHeadersOnlyOnToolsCall) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_PROP"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result",
+             {{"tools",
+               json::array({{{"name", "render"},
+                             {"description", "d"},
+                             {"inputSchema", {{"type", "object"}}}}})}}}}
+           .dump()},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 3},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  ToolCallContext ctx;
+  ctx.session_id = "sess_prop_1";
+  ctx.traceparent =
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  ctx.turn_id = "turn_prop_1";
+  ctx.tool_call_id = "wire_call_42";
+  ctx.req_id = "req_prop_1";
+
+  absl::StatusOr<std::vector<ToolSchema>> listed;
+  absl::StatusOr<std::string> called;
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        listed = co_await client->ListTools();
+        called = co_await client->CallTool("render", R"({"shot":1})",
+                                           CancelToken{}, ctx);
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_TRUE(listed.ok()) << listed.status();
+  ASSERT_TRUE(called.ok()) << called.status();
+  ASSERT_EQ(fake->seen.size(), 4u);
+
+  // initialize (0), notifications/initialized (1), and tools/list (2) must not
+  // leak per-call tracing or session headers.
+  for (std::size_t idx : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+    EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[idx], "traceparent"), 0u);
+    EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[idx], "X-Turn-Id"), 0u);
+    EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[idx], "X-Tool-Call-Id"), 0u);
+    EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[idx], "X-Request-Id"), 0u);
+    EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[idx], "X-Zen-Chat-Session-Id"),
+              0u);
+  }
+
+  // tools/call (3) carries exact headers and never mixes them into arguments.
+  const auto& call_req = fake->seen[3];
+  EXPECT_EQ(HeaderOf(call_req, "traceparent"),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+  EXPECT_EQ(HeaderOf(call_req, "X-Turn-Id"), "turn_prop_1");
+  EXPECT_EQ(HeaderOf(call_req, "X-Tool-Call-Id"), "wire_call_42");
+  EXPECT_EQ(HeaderOf(call_req, "X-Request-Id"), "req_prop_1");
+  EXPECT_EQ(HeaderOf(call_req, "X-Zen-Chat-Session-Id"), "sess_prop_1");
+
+  const json rpc = json::parse(call_req.body);
+  const json& args = rpc.at("params").at("arguments");
+  EXPECT_EQ(args, json({{"shot", 1}}));
+  EXPECT_FALSE(args.contains("traceparent"));
+  EXPECT_FALSE(args.contains("turn_id"));
+  EXPECT_FALSE(args.contains("tool_call_id"));
+  EXPECT_FALSE(args.contains("req_id"));
+  EXPECT_FALSE(args.contains("session_id"));
+}
+
+TEST(McpHttpClient, EmptyContextAndInvalidTraceparentSafelyOmitted) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_SAFE"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 3},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+  ToolCallContext empty_ctx;
+  ToolCallContext invalid_tp_ctx;
+  invalid_tp_ctx.traceparent =
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
+  invalid_tp_ctx.turn_id = "turn_safe_2";
+  invalid_tp_ctx.tool_call_id = "call_safe_2";
+
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        auto r1 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            empty_ctx);
+        EXPECT_TRUE(r1.ok()) << r1.status();
+        auto r2 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            invalid_tp_ctx);
+        EXPECT_TRUE(r2.ok()) << r2.status();
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 4u);
+  // Empty context: none of the tracing headers are injected.
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[2], "traceparent"), 0u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[2], "X-Turn-Id"), 0u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[2], "X-Tool-Call-Id"), 0u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[2], "X-Request-Id"), 0u);
+
+  // Invalid traceparent: traceparent is dropped, valid fields still injected.
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[3], "traceparent"), 0u);
+  EXPECT_EQ(HeaderOf(fake->seen[3], "X-Turn-Id"), "turn_safe_2");
+  EXPECT_EQ(HeaderOf(fake->seen[3], "X-Tool-Call-Id"), "call_safe_2");
+  EXPECT_EQ(CountHeaderCaseInsensitive(fake->seen[3], "X-Request-Id"), 0u);
+}
+
+TEST(McpHttpClient, TracingHeadersDeduplicateCaseInsensitivelyAgainstSpecHeaders) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_DEDUP"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+
+  proto::McpServerSpec spec = HttpSpec();
+  (*spec.mutable_headers())["Traceparent"] =
+      "00-11111111111111111111111111111111-2222222222222222-01";
+  (*spec.mutable_headers())["x-turn-id"] = "stale_spec_turn";
+  (*spec.mutable_headers())["X-TOOL-CALL-ID"] = "stale_spec_call";
+  (*spec.mutable_headers())["x-request-id"] = "spec_req_pinned";
+  (*spec.mutable_headers())["x-zen-chat-session-id"] = "stale_spec_sess";
+
+  auto client = McpClient::Create(spec, io, fake);
+  ToolCallContext ctx;
+  ctx.session_id = "sess_live_1";
+  ctx.traceparent =
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+  ctx.turn_id = "turn_live_1";
+  ctx.tool_call_id = "call_live_1";
+  ctx.req_id = "ctx_req_fallback";
+
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        auto r = co_await client->CallTool("echo", "{}", CancelToken{}, ctx);
+        EXPECT_TRUE(r.ok()) << r.status();
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 3u);
+  const auto& call_req = fake->seen[2];
+
+  // No case-conflict duplicate headers.
+  EXPECT_EQ(CountHeaderCaseInsensitive(call_req, "traceparent"), 1u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(call_req, "X-Turn-Id"), 1u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(call_req, "X-Tool-Call-Id"), 1u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(call_req, "X-Request-Id"), 1u);
+  EXPECT_EQ(CountHeaderCaseInsensitive(call_req, "X-Zen-Chat-Session-Id"), 1u);
+
+  // Per-call tracing & session headers override spec_.headers().
+  EXPECT_EQ(HeaderOfCaseInsensitive(call_req, "traceparent"),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+  EXPECT_EQ(HeaderOfCaseInsensitive(call_req, "X-Turn-Id"), "turn_live_1");
+  EXPECT_EQ(HeaderOfCaseInsensitive(call_req, "X-Tool-Call-Id"), "call_live_1");
+  EXPECT_EQ(HeaderOfCaseInsensitive(call_req, "X-Zen-Chat-Session-Id"),
+            "sess_live_1");
+  // X-Request-Id explicitly set in spec_.headers() is preserved.
+  EXPECT_EQ(HeaderOfCaseInsensitive(call_req, "X-Request-Id"),
+            "spec_req_pinned");
+}
+
+TEST(McpHttpClient, DirectTraceparentOverridesOnlyWhenValidW3c) {
+  asio::io_context io;
+  auto fake = std::make_shared<FakeHttpClient>();
+  fake->canned = {
+      {200,
+       {{"mcp-session-id", "S_LAYER"}},
+       json{{"jsonrpc", "2.0"}, {"id", 1}, {"result", json::object()}}.dump()},
+      {202, {}, ""},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 2},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+      {200,
+       {{"content-type", "application/json"}},
+       json{{"jsonrpc", "2.0"},
+            {"id", 3},
+            {"result", {{"content", json::array()}}}}
+           .dump()},
+  };
+
+  auto client = McpClient::Create(HttpSpec(), io, fake);
+
+  // Invalid direct traceparent must not clobber a valid trace_context.traceparent.
+  ToolCallContext invalid_override;
+  invalid_override.trace_context.traceparent =
+      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01";
+  invalid_override.traceparent = "not-valid-traceparent";
+
+  // Valid direct traceparent overrides trace_context.traceparent and updates trace_id.
+  ToolCallContext valid_override;
+  valid_override.trace_context.trace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  valid_override.trace_context.traceparent =
+      "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01";
+  valid_override.traceparent =
+      "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01";
+
+  EXPECT_EQ(invalid_override.EffectiveTraceContext().EffectiveTraceId(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  EXPECT_EQ(valid_override.EffectiveTraceContext().EffectiveTraceId(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+  asio::co_spawn(
+      io,
+      [&]() -> asio::awaitable<void> {
+        auto r1 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            invalid_override);
+        EXPECT_TRUE(r1.ok()) << r1.status();
+        auto r2 = co_await client->CallTool("echo", "{}", CancelToken{},
+                                            valid_override);
+        EXPECT_TRUE(r2.ok()) << r2.status();
+        client->Shutdown();
+      },
+      asio::detached);
+  io.run();
+
+  ASSERT_EQ(fake->seen.size(), 4u);
+  EXPECT_EQ(HeaderOf(fake->seen[2], "traceparent"),
+            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01");
+  EXPECT_EQ(HeaderOf(fake->seen[3], "traceparent"),
+            "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01");
+}
+
 }  // namespace
 }  // namespace agentflow::mcp

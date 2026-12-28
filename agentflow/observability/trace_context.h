@@ -116,6 +116,12 @@ struct RequestTraceContext {
     return ToLowerAscii(tid);
   }
 
+  // Returns true iff `tp` is a syntactically valid W3C traceparent header
+  // ("<2hex!=ff>-<32hex!=0>-<16hex!=0>-<2hex>").
+  static bool IsValidTraceparent(std::string_view tp) {
+    return !ExtractTraceIdFromTraceparent(tp).empty();
+  }
+
   // Returns `trace_id` when set, otherwise parses it from `traceparent`.
   std::string EffectiveTraceId() const {
     if (!trace_id.empty()) return trace_id;
@@ -123,10 +129,11 @@ struct RequestTraceContext {
     return {};
   }
 
-  // Returns `traceparent` when set and safe, otherwise synthesizes a valid
-  // W3C traceparent from `trace_id` if `trace_id` is a valid 32-hex string.
+  // Returns `traceparent` (canonicalized to lowercase) when it satisfies the
+  // W3C Trace Context format, otherwise synthesizes a valid W3C traceparent
+  // from `trace_id` if `trace_id` is a valid 32-hex string.
   std::string EffectiveTraceparent() const {
-    if (IsSafeHeaderValue(traceparent)) return traceparent;
+    if (IsValidTraceparent(traceparent)) return ToLowerAscii(traceparent);
     if (IsValidHexId(trace_id, 32)) {
       thread_local std::mt19937_64 rng([]() {
         std::random_device rd;
@@ -185,6 +192,31 @@ struct RequestTraceContext {
         headers.begin(), headers.end(),
         [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
     if (!exists) {
+      headers.emplace_back(std::string(name), std::string(value));
+    }
+  }
+
+  // Sets a single HTTP header when `name` is a valid header token and `value`
+  // is header-safe, overriding any existing case-insensitive match in-place
+  // and removing extra case-conflict duplicates, or appending if absent.
+  static void UpsertHeader(
+      std::vector<std::pair<std::string, std::string>>& headers,
+      std::string_view name, std::string_view value) {
+    if (!IsValidHeaderName(name) || !IsSafeHeaderValue(value)) return;
+    const std::string want = ToLowerAscii(name);
+    auto it = std::find_if(
+        headers.begin(), headers.end(),
+        [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
+    if (it != headers.end()) {
+      it->first = std::string(name);
+      it->second = std::string(value);
+      headers.erase(
+          std::remove_if(std::next(it), headers.end(),
+                         [&want](const auto& kv) {
+                           return ToLowerAscii(kv.first) == want;
+                         }),
+          headers.end());
+    } else {
       headers.emplace_back(std::string(name), std::string(value));
     }
   }

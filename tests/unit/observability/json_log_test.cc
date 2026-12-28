@@ -112,6 +112,56 @@ TEST(JsonLogTest, TraceContextHeadersSynthesizeTraceparentAndRejectCrlf) {
   EXPECT_TRUE(bad_headers.empty());
 }
 
+TEST(JsonLogTest, TraceparentValidationAndUpsertHeaderDeduplication) {
+  EXPECT_TRUE(RequestTraceContext::IsValidTraceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
+  EXPECT_TRUE(RequestTraceContext::IsValidTraceparent(
+      "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"));
+  // Invalid W3C traceparent variants must all be rejected.
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent(""));
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent("not-a-traceparent"));
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent(
+      "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent(
+      "00-00000000000000000000000000000000-00f067aa0ba902b7-01"));
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"));
+  EXPECT_FALSE(RequestTraceContext::IsValidTraceparent(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nX-Evil: 1"));
+
+  RequestTraceContext invalid_tp;
+  invalid_tp.traceparent = "not-a-valid-traceparent";
+  EXPECT_TRUE(invalid_tp.EffectiveTraceparent().empty());
+
+  RequestTraceContext upper_tp;
+  upper_tp.traceparent =
+      "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01";
+  EXPECT_EQ(upper_tp.EffectiveTraceparent(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+
+  std::vector<std::pair<std::string, std::string>> headers = {
+      {"Traceparent", "00-11111111111111111111111111111111-2222222222222222-01"},
+      {"TRACEPARENT", "00-33333333333333333333333333333333-4444444444444444-01"},
+      {"x-turn-id", "old_turn"},
+  };
+  RequestTraceContext::UpsertHeader(
+      headers, "traceparent",
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+  RequestTraceContext::UpsertHeader(headers, "X-Turn-Id", "new_turn");
+  RequestTraceContext::UpsertHeader(headers, "X-Tool-Call-Id", "call_new");
+  // Unsafe value must be ignored without corrupting existing headers.
+  RequestTraceContext::UpsertHeader(headers, "X-Turn-Id", "bad\r\nval");
+
+  ASSERT_EQ(headers.size(), 3u);
+  EXPECT_EQ(headers[0].first, "traceparent");
+  EXPECT_EQ(headers[0].second,
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+  EXPECT_EQ(headers[1].first, "X-Turn-Id");
+  EXPECT_EQ(headers[1].second, "new_turn");
+  EXPECT_EQ(headers[2].first, "X-Tool-Call-Id");
+  EXPECT_EQ(headers[2].second, "call_new");
+}
+
 TEST(JsonLogTest, LevelFilteringRespectsEnvAndOverride) {
   std::vector<std::string> lines;
   ScopedLogSink sink([&](std::string_view line) { lines.emplace_back(line); });

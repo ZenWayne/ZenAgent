@@ -27,12 +27,49 @@ namespace agentflow::mcp {
 
 // Trusted invocation metadata.  It is deliberately separate from the JSON
 // arguments produced by the model: an LLM must never be able to select the
-// session that receives an asynchronous completion callback.
+// session that receives an asynchronous completion callback or forge tracing
+// headers.
 struct McpCallContext {
   std::string session_id;
   observability::RequestTraceContext trace_context;
   std::string tool_call_id;
+  // Optional per-call W3C / correlation tracing fields (default empty for
+  // backward compatibility). When non-empty, these override the corresponding
+  // fields in `trace_context`.
+  std::string traceparent;
+  std::string turn_id;
+  std::string req_id;
+
+  // Resolves the effective RequestTraceContext by layering non-empty direct
+  // fields over `trace_context`.
+  observability::RequestTraceContext EffectiveTraceContext() const {
+    observability::RequestTraceContext trace = trace_context;
+    if (trace.session_id.empty() && !session_id.empty()) {
+      trace.session_id = session_id;
+    }
+    if (!traceparent.empty()) {
+      if (std::string tid =
+              observability::RequestTraceContext::ExtractTraceIdFromTraceparent(
+                  traceparent);
+          !tid.empty()) {
+        trace.traceparent = traceparent;
+        trace.trace_id = std::move(tid);
+      }
+    }
+    if (!turn_id.empty()) {
+      trace.turn_id = turn_id;
+    }
+    if (!tool_call_id.empty()) {
+      trace.tool_call_id = tool_call_id;
+    }
+    if (!req_id.empty()) {
+      trace.req_id = req_id;
+    }
+    return trace;
+  }
 };
+
+using ToolCallContext = McpCallContext;
 
 // Normalized server-initiated JSON-RPC notification. The callback runs on the
 // client's io_context; consumers must still authenticate/validate before

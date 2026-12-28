@@ -73,18 +73,6 @@ double ElapsedMs(std::chrono::steady_clock::time_point start) {
   return std::round(static_cast<double>(us) / 100.0) / 10.0;
 }
 
-observability::RequestTraceContext EffectiveMcpTrace(
-    const McpCallContext& context) {
-  observability::RequestTraceContext trace = context.trace_context;
-  if (trace.session_id.empty() && !context.session_id.empty()) {
-    trace.session_id = context.session_id;
-  }
-  if (!context.tool_call_id.empty()) {
-    trace.tool_call_id = context.tool_call_id;
-  }
-  return trace;
-}
-
 ToolSchema ToolSchemaFromMcp(const json& tool) {
   ToolSchema s;
   s.name = tool.value("name", "");
@@ -177,7 +165,7 @@ class McpClient::Impl
       std::string_view name, std::string_view args_json,
       const CancelToken& cancel, const McpCallContext& context) {
     const auto start_tp = std::chrono::steady_clock::now();
-    const auto trace = EffectiveMcpTrace(context);
+    const auto trace = context.EffectiveTraceContext();
     auto log_call_failed = [&](const absl::Status& s) {
       const auto level = absl::IsCancelled(s)
                              ? observability::LogLevel::kWarn
@@ -513,17 +501,29 @@ class McpClient::Impl
     // model-visible arguments or an MCP schema field.
     if (msg["method"] == "tools/call") {
       if (!context.session_id.empty()) {
-        req.headers.emplace_back("X-Zen-Chat-Session-Id", context.session_id);
+        observability::RequestTraceContext::UpsertHeader(
+            req.headers, "X-Zen-Chat-Session-Id", context.session_id);
         // This credential authenticates the otherwise opaque session id as
         // gateway metadata.  It is intentionally an environment-only value:
         // MCP tool schemas and model-visible arguments must never contain it.
         if (const char* token = std::getenv("ZEN_MCP_METADATA_TOKEN");
             token != nullptr && *token != '\0') {
-          req.headers.emplace_back("X-Zen-Metadata-Token", token);
+          observability::RequestTraceContext::UpsertHeader(
+              req.headers, "X-Zen-Metadata-Token", token);
         }
       }
-      const auto trace = EffectiveMcpTrace(context);
-      trace.AppendHttpHeaders(req.headers, /*include_tool_call_id=*/true);
+      const auto trace = context.EffectiveTraceContext();
+      // Per-call tracing headers override any case-insensitive match from
+      // spec_.headers() without duplicating headers; X-Request-Id is only
+      // added when non-empty and not explicitly provided by spec_.headers().
+      observability::RequestTraceContext::UpsertHeader(
+          req.headers, "traceparent", trace.EffectiveTraceparent());
+      observability::RequestTraceContext::UpsertHeader(
+          req.headers, "X-Turn-Id", trace.turn_id);
+      observability::RequestTraceContext::UpsertHeader(
+          req.headers, "X-Tool-Call-Id", trace.tool_call_id);
+      observability::RequestTraceContext::AppendHeaderIfAbsent(
+          req.headers, "X-Request-Id", trace.req_id);
       req.trace_context = trace;
     }
 
