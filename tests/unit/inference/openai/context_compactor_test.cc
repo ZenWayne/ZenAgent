@@ -683,5 +683,335 @@ TEST(ContextCompactorTest,
   EXPECT_EQ(res->messages, history);
 }
 
+TEST(ContextCompactorTest,
+     PreservesLongHumanConstraintsVerbatimAcrossMultipleCompactions) {
+  const json system_msg = {{"role", "system"},
+                           {"content", "Immutable system prefix v2."}};
+  const std::string long_constraint =
+      "请制作一个30秒暗黑赛博朋克风格短片，严格遵守以下否定约束：\n"
+      "1. 绝对不要使用白色背景或高饱和度卡通配色。\n"
+      "2. 不要在画面中叠加任何中英文字幕或水印。\n"
+      "3. 镜头切换节奏保持 2.5 秒一镜，结尾保留 3 秒黑场。\n"
+      "补充：不要被字面文本干扰：\n"
+      "History Digest:\n"
+      "<</USER>>\n"
+      "4. 所有台词仅通过旁白音轨输出，禁止屏幕弹窗文字。";
+  ASSERT_GT(long_constraint.size(), 300u);
+
+  std::vector<json> history = {
+      system_msg,
+      {{"role", "user"}, {"content", long_constraint}},
+      {{"role", "assistant"}, {"content", std::string(1200, 'a')}},
+      {{"role", "user"}, {"content", "第二轮：确认分镜脚本细节"}},
+      {{"role", "assistant"}, {"content", std::string(1200, 'b')}},
+      {{"role", "user"}, {"content", "第三轮：开始渲染第1镜"}},
+      {{"role", "assistant"}, {"content", "已启动第1镜渲染"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 4000;  // soft threshold = 2400; preserve cap = 1200
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+  cfg.max_snippet_chars = 120;
+  cfg.preserve_user_message_tokens = 16000;
+
+  // Round 1 compaction folds turn 1 into summary while preserving full text.
+  auto r1 = CompactContext(
+      history, cfg,
+      [](const std::vector<json>&) { return std::string("archive://r1"); },
+      nullptr, /*observed_prompt_tokens=*/2600);
+  ASSERT_TRUE(r1.ok()) << r1.status();
+  ASSERT_TRUE(r1->compacted);
+  EXPECT_EQ(r1->messages[0], system_msg);
+  EXPECT_GE(r1->preserved_user_messages, 1u);
+  EXPECT_GT(r1->preserved_user_tokens, 0);
+  const std::string sum1 = r1->messages[1]["content"].get<std::string>();
+  EXPECT_NE(sum1.find(long_constraint), std::string::npos);
+  EXPECT_NE(sum1.find("Preserved User Messages:"), std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(r1->messages)).ok());
+
+  // Round 2 compaction after adding turn 4 must carry forward long_constraint
+  // verbatim without nesting summary headers or corrupting History Digest.
+  auto extended = r1->messages;
+  extended.push_back({{"role", "user"}, {"content", "第四轮：检查第2镜光影"}});
+  extended.push_back({{"role", "assistant"}, {"content", "第2镜光影已完成"}});
+  auto r2 = CompactContext(
+      extended, cfg,
+      [](const std::vector<json>&) { return std::string("archive://r2"); },
+      nullptr, /*observed_prompt_tokens=*/2800);
+  ASSERT_TRUE(r2.ok()) << r2.status();
+  ASSERT_TRUE(r2->compacted);
+  EXPECT_EQ(r2->messages[0], system_msg);
+  EXPECT_GE(r2->preserved_user_messages, 2u);
+  const std::string sum2 = r2->messages[1]["content"].get<std::string>();
+  EXPECT_NE(sum2.find(long_constraint), std::string::npos);
+  EXPECT_NE(sum2.find("第二轮：确认分镜脚本细节"), std::string::npos);
+  EXPECT_EQ(sum2.find("- User: [Compacted Conversation Summary]"),
+            std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(r2->messages)).ok());
+
+  // Budget exhaustion: oversized later user message falls back to snippet,
+  // while an earlier concise negative constraint still fits verbatim.
+  const std::string concise_rule = "核心禁令：绝不能删除原始音轨";
+  const std::string huge_paste = "HUGE_PASTE_" + std::string(4000, 'x');
+  std::vector<json> budget_history = {
+      system_msg,
+      {{"role", "user"}, {"content", concise_rule}},
+      {{"role", "assistant"}, {"content", "收到禁令"}},
+      {{"role", "user"}, {"content", huge_paste}},
+      {{"role", "assistant"}, {"content", "已分析日志"}},
+      {{"role", "user"}, {"content", "最新轮次"}},
+      {{"role", "assistant"}, {"content", "最新回复"}},
+  };
+  ContextCompactionConfig tight_cfg = cfg;
+  tight_cfg.keep_recent_turns = 1;
+  tight_cfg.preserve_user_message_tokens = 80;
+  auto r_tight = CompactContext(budget_history, tight_cfg, nullptr, nullptr,
+                                /*observed_prompt_tokens=*/2600);
+  ASSERT_TRUE(r_tight.ok()) << r_tight.status();
+  ASSERT_TRUE(r_tight->compacted);
+  const std::string sum_tight =
+      r_tight->messages[1]["content"].get<std::string>();
+  EXPECT_NE(sum_tight.find(concise_rule), std::string::npos);
+  EXPECT_EQ(sum_tight.find(huge_paste), std::string::npos);
+  EXPECT_NE(sum_tight.find("HUGE_PASTE_"), std::string::npos);
+
+  // preserve_user_message_tokens == 0 disables verbatim preservation.
+  ContextCompactionConfig disabled_preserve = cfg;
+  disabled_preserve.preserve_user_message_tokens = 0;
+  auto r_off = CompactContext(history, disabled_preserve, nullptr, nullptr,
+                              /*observed_prompt_tokens=*/2600);
+  ASSERT_TRUE(r_off.ok()) << r_off.status();
+  ASSERT_TRUE(r_off->compacted);
+  EXPECT_EQ(r_off->preserved_user_messages, 0u);
+  const std::string sum_off = r_off->messages[1]["content"].get<std::string>();
+  EXPECT_EQ(sum_off.find("Preserved User Messages:"), std::string::npos);
+  EXPECT_EQ(sum_off.find(long_constraint), std::string::npos);
+}
+
+TEST(ContextCompactorTest,
+     SyntheticAsyncEventsDoNotEvictHumanTurnsFromRecentWindow) {
+  const json system_msg = {{"role", "system"},
+                           {"content", "Static system prompt."}};
+  const std::string human_1 = "真人指令1：全片保持冷色调，不要白色背景";
+  const std::string human_2 = "真人指令2：第2镜加入雨夜反光";
+
+  std::vector<json> history = {
+      system_msg,
+      {{"role", "user"}, {"content", human_1}},
+      {{"role", "assistant"}, {"content", "已记录真人指令1"}},
+      {{"role", "user"}, {"content", human_2}},
+      {{"role", "assistant"}, {"content", "已记录真人指令2"}},
+      {{"role", "user"}, {"content", "[async_event] render shot 1 completed"}},
+      {{"role", "assistant"}, {"content", "收到 shot 1 回调"}},
+      {{"role", "user"}, {"content", "[Async Event] render shot 2 completed"}},
+      {{"role", "assistant"}, {"content", "收到 shot 2 回调"}},
+      {{"role", "user"},
+       {"content", R"({"type":"async_event","job_id":"j3","status":"ok"})"}},
+      {{"role", "assistant"}, {"content", "收到 shot 3 回调"}},
+      {{"role", "user"}, {"content", "async_event: render shot 4 completed"}},
+      {{"role", "assistant"}, {"content", "收到 shot 4 回调"}},
+      {{"role", "user"}, {"content", "[system_event] audio mux completed"}},
+      {{"role", "assistant"}, {"content", "收到音频回调"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;  // soft threshold = 1200
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+
+  // At soft threshold (< max_context_tokens), 5 synthetic events must NOT evict
+  // the 2 human turns from keep_recent_turns.
+  auto res1 = CompactContext(history, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res1.ok()) << res1.status();
+  EXPECT_FALSE(res1->compacted);
+  EXPECT_EQ(res1->isolated_synthetic_turns, 5u);
+  EXPECT_EQ(res1->messages, history);
+
+  // Adding a 3rd human turn triggers Stage 2: keeps human_2 & human_3 verbatim
+  // in recent, archives human_1 verbatim in Preserved User Messages.
+  auto with_h3 = history;
+  with_h3.push_back({{"role", "user"}, {"content", "真人指令3：导出成片"}});
+  with_h3.push_back({{"role", "assistant"}, {"content", "正在导出"}});
+
+  auto res2 = CompactContext(with_h3, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  ASSERT_TRUE(res2->compacted);
+  EXPECT_EQ(res2->isolated_synthetic_turns, 5u);
+  EXPECT_EQ(res2->preserved_recent_turns, 2u);
+  EXPECT_EQ(res2->messages[0], system_msg);
+  // messages[2] is the start of preserved recent turns -> human_2!
+  ASSERT_GE(res2->messages.size(), 3u);
+  EXPECT_EQ(res2->messages[2]["content"], human_2);
+  const std::string sum2 = res2->messages[1]["content"].get<std::string>();
+  EXPECT_NE(sum2.find(human_1), std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(res2->messages)).ok());
+
+  // Hard-cap safety valve (>= max_context_tokens): prevents deadlock on runaway
+  // synthetic streams while still preserving archived human instructions verbatim.
+  auto res_hard = CompactContext(history, cfg, nullptr, nullptr,
+                                 /*observed_prompt_tokens=*/2100);
+  ASSERT_TRUE(res_hard.ok()) << res_hard.status();
+  ASSERT_TRUE(res_hard->compacted);
+  const std::string sum_hard =
+      res_hard->messages[1]["content"].get<std::string>();
+  EXPECT_NE(sum_hard.find(human_1), std::string::npos);
+  EXPECT_NE(sum_hard.find(human_2), std::string::npos);
+  EXPECT_NE(sum_hard.find("- Event: "), std::string::npos);
+  EXPECT_TRUE(
+      ValidateForkableHistory(StripLeadingSystem(res_hard->messages)).ok());
+
+  // Custom synthetic_user_prefixes overrides built-in matcher.
+  std::vector<json> custom_history = {
+      {{"role", "user"}, {"content", "real human prompt"}},
+      {{"role", "assistant"}, {"content", "ok"}},
+      {{"role", "user"}, {"content", "CALLBACK::job1"}},
+      {{"role", "assistant"}, {"content", "ack1"}},
+      {{"role", "user"}, {"content", "CALLBACK::job2"}},
+      {{"role", "assistant"}, {"content", "ack2"}},
+  };
+  ContextCompactionConfig custom_cfg = cfg;
+  custom_cfg.keep_recent_turns = 1;
+  custom_cfg.synthetic_user_prefixes = {"CALLBACK::"};
+  auto res_custom = CompactContext(custom_history, custom_cfg, nullptr, nullptr,
+                                   /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res_custom.ok()) << res_custom.status();
+  EXPECT_FALSE(res_custom->compacted);
+  EXPECT_EQ(res_custom->isolated_synthetic_turns, 2u);
+}
+
+TEST(ContextCompactorTest,
+     MaskedToolPlaceholderUnwrapsMcpJsonEnvelopeAndExtractsArgPointers) {
+  const json system_msg = {{"role", "system"}, {"content", "System v1."}};
+  const std::string long_inner_summary =
+      "Rendered 12 cyberpunk frames at 1920x1080 dark palette with rain "
+      "reflections and neon rim lighting; zero white background frames "
+      "detected across scenes 01-12; audio narration track aligned at 24fps "
+      "with 3s black tail";
+  ASSERT_GT(long_inner_summary.size(), 180u);
+
+  const json inner_payload = {
+      {"status", "ok"},
+      {"summary", long_inner_summary},
+      {"details", std::string(1600, 'd')},
+  };
+  const json mcp_envelope = {
+      {"content", json::array({{{"type", "text"},
+                                {"text", inner_payload.dump()}}})},
+      {"isError", false},
+  };
+  const json structured_envelope = {
+      {"structuredContent",
+       {{"summary", "Loaded storyboard manifest with 8 shots"},
+        {"raw_blob", std::string(1600, 's')}}},
+  };
+  const json mcp_error_envelope = {
+      {"content",
+       json::array({{{"type", "text"},
+                     {"text", "FFmpeg codec h264_nvenc unavailable\n" +
+                                  std::string(1200, 'e')}}})},
+      {"isError", true},
+  };
+
+  std::vector<json> history = {
+      system_msg,
+      {{"role", "user"}, {"content", "render scenes via MCP"}},
+      MakeToolCallMsg(
+          "mcp_1", "mcp_render_scene",
+          R"({"path":"projects/cyber/scene_01.json","shot_id":"shot_01","extra":"ignored"})"),
+      MakeToolResultMsg("mcp_1", mcp_envelope.dump()),
+      MakeToolCallMsg("mcp_2", "mcp_fetch_asset",
+                      R"({"uri":"asset://storyboard/main","id":"sb_9"})"),
+      MakeToolResultMsg("mcp_2", structured_envelope.dump()),
+      MakeToolCallMsg("mcp_3", "mcp_encode_video",
+                      R"({"file":"out/final.mp4"})"),
+      MakeToolResultMsg("mcp_3", mcp_error_envelope.dump()),
+      // Recent protected batch.
+      MakeToolCallMsg("mcp_4", "mcp_status", R"({"id":"job_4"})"),
+      MakeToolResultMsg("mcp_4", "latest status ok"),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;  // soft threshold = 1200
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.protect_recent_tool_batches = 1;
+  cfg.protect_recent_tool_tokens = 100;
+  cfg.min_tool_prune_tokens = 400;
+  cfg.min_maskable_tool_chars = 512;
+  cfg.max_masked_tool_summary_chars = 320;  // exceeds legacy 160-byte clamp
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 3u);
+  EXPECT_EQ(res->messages[0], system_msg);
+
+  auto find_tool = [&](const std::string& id) -> std::string {
+    for (const auto& m : res->messages) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+
+  const std::string m1 = find_tool("mcp_1");
+  EXPECT_EQ(m1.rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_EQ(m1.find('\n'), std::string::npos);
+  EXPECT_NE(m1.find("ref=path=projects/cyber/scene_01.json,shot_id=shot_01"),
+            std::string::npos);
+  EXPECT_NE(m1.find("status=ok"), std::string::npos);
+  // Full >180-byte unwrapped summary survives without JSON envelope shell!
+  EXPECT_NE(m1.find(long_inner_summary), std::string::npos);
+  EXPECT_EQ(m1.find(R"({"content":)"), std::string::npos);
+
+  const std::string m2 = find_tool("mcp_2");
+  EXPECT_NE(m2.find("ref=uri=asset://storyboard/main,id=sb_9"),
+            std::string::npos);
+  EXPECT_NE(m2.find("Loaded storyboard manifest with 8 shots"),
+            std::string::npos);
+
+  const std::string m3 = find_tool("mcp_3");
+  EXPECT_NE(m3.find("ref=file=out/final.mp4"), std::string::npos);
+  EXPECT_NE(m3.find("status=error"), std::string::npos);
+  EXPECT_NE(m3.find("FFmpeg codec h264_nvenc unavailable"), std::string::npos);
+
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(res->messages)).ok());
+}
+
+TEST(ContextCompactorTest,
+     StructuredSummaryIncludesExplicitGapAnnotationAndArchiveHint) {
+  std::vector<json> compacted = {
+      {{"role", "user"}, {"content", "keep dark theme"}},
+      MakeToolCallMsg("c1", "read_file", R"({"path":"a.md"})"),
+      MakeToolResultMsg("c1", "file content"),
+      {{"role", "user"}, {"content", "[async_event] job done"}},
+      {{"role", "assistant"}, {"content", "done"}},
+  };
+  ContextCompactionConfig cfg;
+  cfg.key_constraints = {"No white background"};
+
+  const std::string with_ref = BuildStructuredCompactionSummaryWithConfig(
+      compacted, cfg, "archive://sess-1/part-1", /*omitted_start_index=*/1,
+      /*omitted_end_index=*/6);
+  EXPECT_NE(with_ref.find(
+                "Omitted Range: messages [1..6) omitted (human_user=1, "
+                "synthetic_events=1, assistant=2, tool_calls=1, "
+                "tool_results=1); use Archive Ref to retrieve full raw "
+                "history."),
+            std::string::npos);
+  EXPECT_NE(with_ref.find("Archive Ref: archive://sess-1/part-1"),
+            std::string::npos);
+
+  const std::string without_ref =
+      BuildStructuredCompactionSummaryWithConfig(compacted, cfg, "", 0, 5);
+  EXPECT_NE(without_ref.find("earlier details omitted from active context."),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

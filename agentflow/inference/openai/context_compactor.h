@@ -63,6 +63,23 @@ struct ContextCompactionConfig {
   // Optional allowlist of read-only tool names eligible for duplicate-read
   // superseding. When empty, a built-in read-only tool matcher is used.
   std::vector<std::string> deduplicatable_read_tools;
+
+  // Reverse-order token budget for preserving verbatim human `user` messages
+  // that fall outside `keep_recent_turns` during Stage 2 compaction (capped at
+  // half of SoftCompactionThreshold when max_context_tokens > 0). Set to 0 to
+  // disable verbatim preservation and fall back to max_snippet_chars snippets.
+  long long preserve_user_message_tokens = 16000;
+
+  // Optional prefix allowlist for classifying synthetic/machine-injected `user`
+  // messages (such as async task completion events) so they do not evict human
+  // turns from `keep_recent_turns` or consume `preserve_user_message_tokens`.
+  // When empty, a built-in matcher recognizes common async/system event formats.
+  std::vector<std::string> synthetic_user_prefixes;
+
+  // Maximum UTF-8 byte length for the unwrapped inner summary embedded in
+  // Stage 1 masked tool placeholders. When 0, falls back to max_snippet_chars
+  // (or 240 if both are 0).
+  std::size_t max_masked_tool_summary_chars = 240;
 };
 
 // Called with the original messages being replaced by the summary so the host
@@ -86,6 +103,9 @@ struct CompactionResult {
   std::size_t preserved_recent_turns = 0;
   std::size_t masked_tool_messages = 0;
   long long masked_tokens_saved = 0;
+  std::size_t preserved_user_messages = 0;
+  long long preserved_user_tokens = 0;
+  std::size_t isolated_synthetic_turns = 0;
   std::string archive_ref;
   std::vector<nlohmann::json> archived_messages;
   std::vector<nlohmann::json> messages;
@@ -109,6 +129,15 @@ std::string BuildStructuredCompactionSummary(
     const std::vector<nlohmann::json>& compacted_messages,
     const std::vector<std::string>& key_constraints,
     std::string_view archive_ref = {}, std::size_t max_snippet_chars = 240);
+
+// Config-aware variant supporting verbatim human user preservation budget,
+// synthetic event classification, and explicit omitted-range gap annotation.
+std::string BuildStructuredCompactionSummaryWithConfig(
+    const std::vector<nlohmann::json>& compacted_messages,
+    const ContextCompactionConfig& config,
+    std::string_view archive_ref = {},
+    std::size_t omitted_start_index = 0,
+    std::size_t omitted_end_index = 0);
 
 // Performs soft-threshold context compaction on `messages`.
 //

@@ -248,6 +248,9 @@ class OpenAiConversation : public IConversation {
               {"preserved_recent_turns", compacted->preserved_recent_turns},
               {"masked_tool_messages", compacted->masked_tool_messages},
               {"masked_tokens_saved", compacted->masked_tokens_saved},
+              {"preserved_user_messages", compacted->preserved_user_messages},
+              {"preserved_user_tokens", compacted->preserved_user_tokens},
+              {"isolated_synthetic_turns", compacted->isolated_synthetic_turns},
           };
           if (!compacted->archive_ref.empty()) {
             compact_fields["archive_ref"] = compacted->archive_ref;
