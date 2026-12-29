@@ -1958,5 +1958,96 @@ TEST(OpenAiChatBackendTest,
   EXPECT_TRUE(found_masked_log);
 }
 
+TEST(OpenAiChatBackendTest,
+     CompactionPreservesHumanInstructionsIsolatesAsyncEventsAndLogsMetrics) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {TextFrame("ack turn 1")}},
+      {.frames = {TextFrame("ack event 1")}},
+      {.frames = {TextFrame("ack event 2")}},
+      {.frames = {TextFrame("ack turn 2")}},
+      {.frames = {TextFrame("final after compaction")}},
+  });
+
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto opts = TestOptions();
+  opts.context_compaction.max_context_tokens = 2000;  // soft threshold = 1200
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 1;
+  opts.context_compaction.max_snippet_chars = 80;
+  opts.context_compaction.preserve_user_message_tokens = 16000;
+  opts.history_archive_callback = [](const std::vector<json>&) {
+    return std::string("archive://backend-zen-18");
+  };
+
+  auto backend = OpenAiChatBackend::Create(opts, http);
+  ChatConversationOptions conv_opts;
+  conv_opts.system_message_json =
+      R"([{"type":"text","text":"Immutable system prefix ZEN-18."}])";
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+
+  CancelSource cancel;
+  const std::string long_human_rule =
+      "核心创作规则：请全程保持暗黑赛博朋克色调，绝对不要出现白色背景，"
+      "绝对不要在视频画面中叠加字幕，所有镜头维持2.5秒节奏并保留3秒黑场收尾。";
+  auto make_user_send = [](const std::string& text) {
+    return json{{"role", "user"},
+                {"content", json::array({{{"type", "text"}, {"text", text}}})}}
+        .dump();
+  };
+
+  ASSERT_TRUE(Send(*conv, make_user_send(long_human_rule), io, cancel.Token())
+                  .response.ok());
+  ASSERT_TRUE(
+      Send(*conv,
+           make_user_send("[async_event] shot 1 finished " +
+                          std::string(2400, 'e')),
+           io, cancel.Token())
+          .response.ok());
+  ASSERT_TRUE(
+      Send(*conv,
+           make_user_send("[async_event] shot 2 finished " +
+                          std::string(2400, 'f')),
+           io, cancel.Token())
+          .response.ok());
+  // Turn 2 (human) pushes human_turn_starts to 2 > keep_recent_turns(1) while
+  // history exceeds soft threshold -> triggers Stage 2 compaction.
+  ASSERT_TRUE(Send(*conv, make_user_send("真人第2轮：开始合成最终视频"), io,
+                   cancel.Token())
+                  .response.ok());
+
+  ASSERT_GE(http.requests().size(), 4u);
+  const json req4 = json::parse(http.requests()[3].body);
+  ASSERT_GE(req4["messages"].size(), 3u);
+  // Leading system prompt remains byte-for-byte identical.
+  EXPECT_EQ(req4["messages"][0]["role"], "system");
+  EXPECT_EQ(req4["messages"][0]["content"], "Immutable system prefix ZEN-18.");
+  // Summary preserves full long_human_rule verbatim & includes gap annotation.
+  const std::string summary = req4["messages"][1]["content"].get<std::string>();
+  EXPECT_NE(summary.find("[Compacted Conversation Summary]"), std::string::npos);
+  EXPECT_NE(summary.find(long_human_rule), std::string::npos);
+  EXPECT_NE(summary.find("Omitted Range:"), std::string::npos);
+  EXPECT_NE(summary.find("Archive Ref: archive://backend-zen-18"),
+            std::string::npos);
+
+  const auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+
+  bool found_zen18_log = false;
+  for (const auto& j : logs) {
+    if (j.value("event", "") == "llm.context_compacted" &&
+        j.value("preserved_user_messages", 0) >= 1 &&
+        j.value("preserved_user_tokens", 0) > 0 &&
+        j.value("isolated_synthetic_turns", 0) >= 2) {
+      found_zen18_log = true;
+    }
+  }
+  EXPECT_TRUE(found_zen18_log);
+}
+
 }  // namespace
 }  // namespace agentflow::openai
