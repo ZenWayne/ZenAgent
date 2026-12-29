@@ -1008,17 +1008,16 @@ StructuredSummaryOutput BuildStructuredCompactionSummaryWithStats(
 
   std::string out(kSummaryHeader);
   absl::StrAppend(&out, "\nCompacted Messages: ", compacted_messages.size());
-  absl::StrAppend(&out, "\nOmitted Range: messages [", omitted_start_index,
-                  "..", effective_end, ") omitted (human_user=",
-                  human_user_count, ", synthetic_events=",
-                  synthetic_event_count, ", assistant=", assistant_count,
-                  ", tool_calls=", tool_call_count,
-                  ", tool_results=", tool_result_count, "); ");
+  absl::StrAppend(&out, "\nOmitted Range: [", omitted_start_index, "..",
+                  effective_end, ") (user=", human_user_count,
+                  ", events=", synthetic_event_count,
+                  ", asst=", assistant_count, ", calls=", tool_call_count,
+                  ", results=", tool_result_count, "); ");
   if (!archive_ref.empty()) {
-    absl::StrAppend(&out, "use Archive Ref to retrieve full raw history.");
+    absl::StrAppend(&out, "retrieve via Archive Ref.");
     absl::StrAppend(&out, "\nArchive Ref: ", archive_ref);
   } else {
-    absl::StrAppend(&out, "earlier details omitted from active context.");
+    absl::StrAppend(&out, "omitted from active context.");
   }
 
   if (!config.key_constraints.empty()) {

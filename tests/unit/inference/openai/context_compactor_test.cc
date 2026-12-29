@@ -999,17 +999,15 @@ TEST(ContextCompactorTest,
       compacted, cfg, "archive://sess-1/part-1", /*omitted_start_index=*/1,
       /*omitted_end_index=*/6);
   EXPECT_NE(with_ref.find(
-                "Omitted Range: messages [1..6) omitted (human_user=1, "
-                "synthetic_events=1, assistant=2, tool_calls=1, "
-                "tool_results=1); use Archive Ref to retrieve full raw "
-                "history."),
+                "Omitted Range: [1..6) (user=1, events=1, asst=2, calls=1, "
+                "results=1); retrieve via Archive Ref."),
             std::string::npos);
   EXPECT_NE(with_ref.find("Archive Ref: archive://sess-1/part-1"),
             std::string::npos);
 
   const std::string without_ref =
       BuildStructuredCompactionSummaryWithConfig(compacted, cfg, "", 0, 5);
-  EXPECT_NE(without_ref.find("earlier details omitted from active context."),
+  EXPECT_NE(without_ref.find("omitted from active context."),
             std::string::npos);
 }
 
@@ -1077,7 +1075,7 @@ TEST(ContextCompactorTest,
   };
 
   ContextCompactionConfig cfg;
-  cfg.max_context_tokens = 1500;
+  cfg.max_context_tokens = 1000;  // soft threshold = 600; history ~680 tokens
   cfg.soft_threshold_ratio = 0.6;
   cfg.keep_recent_turns = 4;
   cfg.protect_recent_tool_batches = 1;
