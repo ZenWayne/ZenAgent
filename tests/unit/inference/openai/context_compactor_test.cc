@@ -1013,5 +1013,97 @@ TEST(ContextCompactorTest,
             std::string::npos);
 }
 
+TEST(ContextCompactorTest,
+     EmptyPriorHistoryDigestDoesNotLeakFramingIntoSubsequentCompactions) {
+  // Round 1 archives a human message preserved verbatim plus an assistant turn
+  // with empty text content (e.g. reasoning-only), yielding an empty History Digest.
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "核心约束：保持暗黑风格，不要白色背景"}},
+      {{"role", "assistant"},
+       {"content", ""},
+       {"reasoning_content", "internal reasoning only"}},
+      {{"role", "user"}, {"content", "第二轮指令"}},
+      {{"role", "assistant"}, {"content", "第二轮回复"}},
+  };
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 1;
+
+  auto r1 = CompactContext(history, cfg, nullptr, nullptr,
+                           /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(r1.ok()) << r1.status();
+  ASSERT_TRUE(r1->compacted);
+
+  auto extended = r1->messages;
+  extended.push_back({{"role", "user"}, {"content", "第三轮指令"}});
+  extended.push_back({{"role", "assistant"}, {"content", "第三轮回复"}});
+  auto r2 = CompactContext(extended, cfg, nullptr, nullptr,
+                           /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(r2.ok()) << r2.status();
+  ASSERT_TRUE(r2->compacted);
+
+  const std::string sum2 = r2->messages[0]["content"].get<std::string>();
+  EXPECT_NE(sum2.find("核心约束：保持暗黑风格，不要白色背景"),
+            std::string::npos);
+  EXPECT_NE(sum2.find("第二轮指令"), std::string::npos);
+  EXPECT_EQ(sum2.find("- PriorSummary:"), std::string::npos);
+  EXPECT_TRUE(ValidateForkableHistory(r2->messages).ok());
+}
+
+TEST(ContextCompactorTest,
+     McpEnvelopeUnwrapperSkipsLeadingWhitespaceOnlyContentItems) {
+  const json mcp_with_blank_first = {
+      {"content",
+       json::array({{{"type", "text"}, {"text", "   \n\t  "}},
+                    {{"type", "text"},
+                     {"text", "Rendered 12 frames cleanly\n" +
+                                  std::string(1200, 'x')}}})},
+      {"isError", false},
+  };
+  const json error_with_blank_err = {
+      {"error", "  \n "},
+      {"stderr", "disk quota exceeded on worker-3\n" + std::string(1200, 'e')},
+  };
+
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "run mcp tools"}},
+      MakeToolCallMsg("m1", "mcp_render", R"({"path":"shots/s1.json"})"),
+      MakeToolResultMsg("m1", mcp_with_blank_first.dump()),
+      MakeToolCallMsg("m2", "mcp_upload", R"({"uri":"s3://bucket/out.mp4"})"),
+      MakeToolResultMsg("m2", error_with_blank_err.dump()),
+      MakeToolCallMsg("m3", "mcp_status", R"({"id":"latest"})"),
+      MakeToolResultMsg("m3", "ok"),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 1500;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.protect_recent_tool_batches = 1;
+  cfg.protect_recent_tool_tokens = 50;
+  cfg.min_tool_prune_tokens = 200;
+  cfg.min_maskable_tool_chars = 512;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+
+  auto find_tool = [&](const std::string& id) -> std::string {
+    for (const auto& m : res->messages) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+  EXPECT_NE(find_tool("m1").find("Rendered 12 frames cleanly"),
+            std::string::npos);
+  EXPECT_NE(find_tool("m2").find("disk quota exceeded on worker-3"),
+            std::string::npos);
+  EXPECT_NE(find_tool("m2").find("status=error"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

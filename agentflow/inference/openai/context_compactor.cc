@@ -275,6 +275,7 @@ bool IsSyntheticUserMessage(const json& message,
 struct PriorSummaryParts {
   std::vector<std::string> preserved_users;
   std::string digest_lines;
+  bool has_structured_sections = false;
 };
 
 // Parses preserved verbatim user messages and prior digest lines from an
@@ -286,6 +287,7 @@ PriorSummaryParts ParsePriorSummary(std::string_view summary_text) {
 
   const std::size_t preserved_pos = summary_text.find(kPreservedUsersMarker);
   if (preserved_pos != std::string_view::npos) {
+    parts.has_structured_sections = true;
     std::size_t cursor = preserved_pos + kPreservedUsersMarker.size();
     while (cursor < summary_text.size()) {
       const std::string_view rest = summary_text.substr(cursor);
@@ -321,16 +323,31 @@ PriorSummaryParts ParsePriorSummary(std::string_view summary_text) {
     digest_search_start = cursor;
   }
 
+  constexpr std::string_view kDigestHeaderNoNewline = "History Digest:";
+  constexpr std::string_view kDigestHeaderWithLeadingNl = "\nHistory Digest:";
   const std::string_view tail = summary_text.substr(digest_search_start);
   if (tail.rfind(kDigestMarkerBare, 0) == 0) {
+    parts.has_structured_sections = true;
     parts.digest_lines =
         std::string(tail.substr(kDigestMarkerBare.size()));
     return parts;
   }
+  if (tail == kDigestHeaderNoNewline) {
+    parts.has_structured_sections = true;
+    return parts;
+  }
   const std::size_t pos = summary_text.find(kDigestMarker, digest_search_start);
   if (pos != std::string_view::npos) {
+    parts.has_structured_sections = true;
     parts.digest_lines =
         std::string(summary_text.substr(pos + kDigestMarker.size()));
+    return parts;
+  }
+  const std::size_t end_pos =
+      summary_text.find(kDigestHeaderWithLeadingNl, digest_search_start);
+  if (end_pos != std::string_view::npos &&
+      end_pos + kDigestHeaderWithLeadingNl.size() == summary_text.size()) {
+    parts.has_structured_sections = true;
   }
   return parts;
 }
@@ -407,8 +424,11 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
         if (parsed.contains("error")) {
           const auto& err = parsed["error"];
           if (err.is_string() && !err.get_ref<const std::string&>().empty()) {
-            return ExtractToolOutputSummaryText(
-                err.get_ref<const std::string&>(), true, depth + 1);
+            if (std::string s = ExtractToolOutputSummaryText(
+                    err.get_ref<const std::string&>(), true, depth + 1);
+                !s.empty()) {
+              return s;
+            }
           }
           if (err.is_object()) {
             if (std::string msg = unwrap_string_field(err, "message");
@@ -438,9 +458,12 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
           if (is_text_item && item.contains("text") &&
               item["text"].is_string() &&
               !item["text"].get_ref<const std::string&>().empty()) {
-            return ExtractToolOutputSummaryText(
-                item["text"].get_ref<const std::string&>(), is_error,
-                depth + 1);
+            if (std::string s = ExtractToolOutputSummaryText(
+                    item["text"].get_ref<const std::string&>(), is_error,
+                    depth + 1);
+                !s.empty()) {
+              return s;
+            }
           }
         }
       }
@@ -448,8 +471,11 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
       if (parsed.contains("structuredContent")) {
         const auto& sc = parsed["structuredContent"];
         if (sc.is_string() && !sc.get_ref<const std::string&>().empty()) {
-          return ExtractToolOutputSummaryText(
-              sc.get_ref<const std::string&>(), is_error, depth + 1);
+          if (std::string s = ExtractToolOutputSummaryText(
+                  sc.get_ref<const std::string&>(), is_error, depth + 1);
+              !s.empty()) {
+            return s;
+          }
         }
         if (sc.is_object()) {
           for (const char* key :
@@ -477,8 +503,11 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
       if (parsed.contains("data")) {
         const auto& data = parsed["data"];
         if (data.is_string() && !data.get_ref<const std::string&>().empty()) {
-          return ExtractToolOutputSummaryText(
-              data.get_ref<const std::string&>(), is_error, depth + 1);
+          if (std::string s = ExtractToolOutputSummaryText(
+                  data.get_ref<const std::string&>(), is_error, depth + 1);
+              !s.empty()) {
+            return s;
+          }
         }
         if (data.is_object()) {
           for (const char* key :
@@ -1031,12 +1060,15 @@ StructuredSummaryOutput BuildStructuredCompactionSummaryWithStats(
     if (role == "user") {
       if (IsCompactionSummaryMessage(m)) {
         const auto it = prior_parts_by_index.find(i);
+        const bool has_structured =
+            it != prior_parts_by_index.end() &&
+            it->second.has_structured_sections;
         const std::string& prior =
             (it != prior_parts_by_index.end()) ? it->second.digest_lines
                                                : std::string();
         if (!prior.empty()) {
           absl::StrAppend(&out, "\n", prior);
-        } else if (text.size() > kSummaryHeader.size()) {
+        } else if (!has_structured && text.size() > kSummaryHeader.size()) {
           const std::string fallback = Snippet(
               std::string_view(text).substr(kSummaryHeader.size()),
               config.max_snippet_chars);
