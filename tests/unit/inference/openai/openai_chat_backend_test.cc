@@ -1961,8 +1961,7 @@ TEST(OpenAiChatBackendTest,
 TEST(OpenAiChatBackendTest,
      CompactionPreservesHumanInstructionsIsolatesAsyncEventsAndLogsMetrics) {
   asio::io_context io;
-  MockHttpClient http;
-  http.SetResponses({
+  testing::FakeHttpClient http({
       {.frames = {TextFrame("ack turn 1")}},
       {.frames = {TextFrame("ack event 1")}},
       {.frames = {TextFrame("ack event 2")}},
