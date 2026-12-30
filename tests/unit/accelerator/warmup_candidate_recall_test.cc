@@ -103,7 +103,9 @@ asio::awaitable<bool> SleepCancellable(std::chrono::milliseconds duration,
 PreTurnResult RunAccelerator(const PreTurnAccelerator& accel,
                              const PreTurnRequest& req,
                              const CancelToken& cancel = {}) {
-  runtime::ActorScheduler sched({.io_threads = 2, .blocking_threads = 1});
+  runtime::ActorScheduler sched(
+      runtime::ActorSchedulerOptions{.io_threads = 2, .blocking_threads = 1});
+  EXPECT_TRUE(sched.Start().ok());
   auto strand = sched.MakeStrand();
   auto fut = asio::co_spawn(
       strand,
@@ -111,7 +113,9 @@ PreTurnResult RunAccelerator(const PreTurnAccelerator& accel,
         co_return co_await accel.Run(req, cancel);
       },
       asio::use_future);
-  return fut.get();
+  PreTurnResult out = fut.get();
+  sched.Drain();
+  return out;
 }
 
 DecisionResult MakeChoiceResult(std::string qid, std::string choice,
@@ -144,8 +148,9 @@ AsyncCandidateResolver MakeEmptyResolver() {
 State MakeFallbackState() {
   return State::FromJson(nlohmann::ordered_json{
       {"fallback_items",
-       nlohmann::ordered_json::array(
-           {{{"id", "fb_1"}, {"description", "Fallback item 1"}}})}});
+       {{"default",
+         nlohmann::ordered_json::array(
+             {{{"id", "fb_1"}, {"description", "Fallback item 1"}}})}}}});
 }
 
 StateJsonCandidateSource MakeFallbackSource() {
@@ -177,7 +182,7 @@ PreTurnResult RunText(const PreTurnAccelerator& accel, std::string_view text,
                       const State* state = nullptr,
                       const CancelToken& cancel = {}) {
   PreTurnRequest req;
-  req.decision_input = DecisionInput::FromText(text);
+  req.decision_input = DecisionInput::FromText(std::string(text));
   req.state = state;
   return RunAccelerator(accel, req, cancel);
 }
@@ -247,7 +252,7 @@ TEST(WarmupCandidateRecallTest,
   auto chat_backend = std::make_shared<testing::FakeChatBackend>(
       std::vector<std::string>{});
   auto conv = chat_backend->CreateConversation(ChatConversationOptions{});
-  State state = State::FromJson(nlohmann::ordered_json{{"k", "v"}});
+  State state = State::FromJson(nlohmann::ordered_json{{"k", {{"default", "v"}}}});
   PreTurnRequest req;
   req.decision_input = DecisionInput::FromParts(
       {DecisionInputPart::Text("first line"),
@@ -278,10 +283,11 @@ TEST(WarmupCandidateRecallTest,
 
 TEST(WarmupCandidateRecallTest, CandidateMergeOrderAndClosedSetCap) {
   State state = State::FromJson(nlohmann::ordered_json{
-      {"items", nlohmann::ordered_json::array({
-                    {{"id", "k_async"}, {"description", "from_state_json"}},
-                    {{"id", "k_state_json"}, {"description", "from_state_json"}},
-                })}});
+      {"items",
+       {{"default", nlohmann::ordered_json::array({
+                        {{"id", "k_async"}, {"description", "from_state_json"}},
+                        {{"id", "k_state_json"}, {"description", "from_state_json"}},
+                    })}}}});
   ToolWarmupRule rule;
   rule.id = "merge_order";
   rule.instructions = "Pick one.";
@@ -612,21 +618,26 @@ TEST(WarmupCandidateRecallTest, OuterCancelPropagatesToResolversAndSkipsEval) {
   };
 
   CancelSource cancel_src;
-  runtime::ActorScheduler sched({.io_threads = 2, .blocking_threads = 1});
+  runtime::ActorScheduler sched(
+      runtime::ActorSchedulerOptions{.io_threads = 2, .blocking_threads = 1});
+  ASSERT_TRUE(sched.Start().ok());
   auto strand = sched.MakeStrand();
   auto fut = asio::co_spawn(
       strand,
       [&accel, &req, &cancel_src]() -> asio::awaitable<PreTurnResult> {
         auto exec = co_await asio::this_coro::executor;
         auto trigger = std::make_shared<asio::steady_timer>(exec, 25ms);
-        trigger->async_wait([&cancel_src](const asio::error_code& ec) {
+        trigger->async_wait([trigger, &cancel_src](const asio::error_code& ec) {
           if (!ec) cancel_src.Cancel();
         });
-        co_return co_await accel.Run(req, cancel_src.Token());
+        PreTurnResult res = co_await accel.Run(req, cancel_src.Token());
+        trigger->cancel();
+        co_return res;
       },
       asio::use_future);
 
   PreTurnResult res = fut.get();
+  sched.Drain();
   EXPECT_TRUE(recall_cancelled.load(std::memory_order_acquire));
   EXPECT_TRUE(attach_cancelled.load(std::memory_order_acquire));
   EXPECT_FALSE(res.decision_invoked);

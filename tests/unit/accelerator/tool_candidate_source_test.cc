@@ -11,7 +11,9 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -116,6 +118,7 @@ PreTurnResult RunAccelerator(const PreTurnAccelerator& accel,
                              const CancelToken& cancel = {}) {
   runtime::ActorScheduler sched(
       runtime::ActorSchedulerOptions{.io_threads = 2, .blocking_threads = 1});
+  EXPECT_TRUE(sched.Start().ok());
   auto strand = sched.MakeStrand();
   auto fut = asio::co_spawn(
       strand,
@@ -123,7 +126,9 @@ PreTurnResult RunAccelerator(const PreTurnAccelerator& accel,
         co_return co_await accel.Run(req, cancel);
       },
       asio::use_future);
-  return fut.get();
+  PreTurnResult out = fut.get();
+  sched.Drain();
+  return out;
 }
 
 TEST(ToolCandidateSourceTest,
@@ -291,6 +296,97 @@ TEST(ToolCandidateSourceTest, ParseStructuredContentAndMcpErrorEnvelopes) {
   auto bad_json = ParseToolCandidateResponse("not json", src);
   EXPECT_FALSE(bad_json.ok());
   EXPECT_TRUE(absl::IsInvalidArgument(bad_json.status()));
+
+  // Non-text MCP content item before text item, plus inner isError detection.
+  const std::string mixed_content = R"({
+    "content": [
+      {"type": "image", "data": "base64"},
+      {"type": "text", "text": "{\"skills\":[{\"slug\":\"s1\",\"description\":\"d1\",\"args\":{\"a\":1}},{\"slug\":\"s2\",\"description\":\"d2\"}]}"}
+    ]
+  })";
+  ToolCandidateSource args_src;
+  args_src.tool_name = "search_skills";
+  args_src.top_k = 0;  // unlimited
+  args_src.args_field = "args";
+  args_src.args_key_param = "slug";
+  auto mixed_res = ParseToolCandidateResponse(mixed_content, args_src);
+  ASSERT_TRUE(mixed_res.ok());
+  ASSERT_EQ(mixed_res->size(), 2u);
+  EXPECT_EQ((*mixed_res)[0].args_json, R"({"a":1})");
+  EXPECT_EQ((*mixed_res)[1].args_json, R"({"slug":"s2"})");
+
+  const std::string inner_err = R"({
+    "content": [
+      {"type": "text", "text": "{\"isError\":true,\"error\":\"inner failure\"}"}
+    ]
+  })";
+  auto inner_err_res = ParseToolCandidateResponse(inner_err, src);
+  EXPECT_FALSE(inner_err_res.ok());
+  EXPECT_TRUE(absl::IsInternal(inner_err_res.status()));
+}
+
+TEST(ToolCandidateSourceTest,
+     SelectOnlySkipsBothCascadeToolsAndDependentRules) {
+  auto downstream_tool = std::make_shared<AsyncFakeTool>(
+      "downstream_fetch",
+      [](std::string_view, std::string_view,
+         const CancelToken&) -> asio::awaitable<std::string> {
+        ADD_FAILURE() << "Downstream tool must not execute for kSelectOnly";
+        co_return std::string(R"({"ok":true})");
+      });
+
+  auto backend = std::make_shared<FakeDecisionBackend>(
+      [](DecisionRequest,
+         const CancelToken&) -> asio::awaitable<DecisionResult> {
+        DecisionResult res;
+        res.answers.emplace(
+            "upstream_select",
+            DecisionAnswer{ChoiceAnswer{
+                .choice = "item-1",
+                .confidence = 0.95,
+                .probabilities = {{"item-1", 0.92}, {"none", 0.08}},
+            }});
+        co_return res;
+      });
+
+  ToolWarmupRule upstream;
+  upstream.id = "upstream_select";
+  upstream.instructions = "Pick item.";
+  upstream.action = WarmupAction::kSelectOnly;
+  upstream.static_candidates = {
+      WarmupCandidate{.key = "item-1",
+                      .description = "First item",
+                      .metadata = "meta-1"},
+  };
+  upstream.cascade_tools.push_back(CascadeToolSpec{
+      .tool = downstream_tool,
+      .tool_name = "downstream_fetch",
+      .args_from_upstream_key_param = "id",
+  });
+
+  ToolWarmupRule dependent;
+  dependent.id = "dep_rule";
+  dependent.depends_on = "upstream_select";
+  dependent.tool = downstream_tool;
+  dependent.tool_name = "downstream_fetch";
+  dependent.args_from_upstream_key_param = "id";
+
+  PreTurnAcceleratorConfig cfg;
+  cfg.decision_backend = backend;
+  cfg.warmup_rules.push_back(std::move(upstream));
+  cfg.warmup_rules.push_back(std::move(dependent));
+  ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
+
+  PreTurnAccelerator accel(std::move(cfg));
+  PreTurnRequest req;
+  req.decision_input = DecisionInput::FromText("select item 1");
+  PreTurnResult res = RunAccelerator(accel, req);
+
+  EXPECT_EQ(downstream_tool->invoke_count(), 0);
+  EXPECT_TRUE(res.warmups.empty());
+  ASSERT_EQ(res.selected_candidates.size(), 1u);
+  EXPECT_EQ(res.selected_candidates[0].candidate.key, "item-1");
+  EXPECT_EQ(res.selected_candidates[0].candidate.metadata, "meta-1");
 }
 
 TEST(ToolCandidateSourceTest, NonReadOnlyToolIsBlockedFailOpen) {

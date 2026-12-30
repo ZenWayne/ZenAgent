@@ -301,11 +301,15 @@ void AppendDependentRuleWarmups(
   for (std::size_t i = 0; i < warmup_rules.size(); ++i) {
     const ToolWarmupRule& dep_rule = warmup_rules[i];
     if (dep_rule.depends_on.empty()) continue;
+    if (dep_rule.action == WarmupAction::kSelectOnly) continue;
     if (!ValidateWarmupRule(dep_rule, i).ok()) continue;
 
     auto hit_it = unique_hits.find(dep_rule.depends_on);
     if (hit_it == unique_hits.end()) continue;
     const auto& hit = hit_it->second;
+    if (warmup_rules[hit.rule_index].action == WarmupAction::kSelectOnly) {
+      continue;
+    }
 
     const std::string dep_qid = EffectiveWarmupRuleId(dep_rule, i);
     const std::string fallback_tool =
