@@ -11,7 +11,7 @@ existing `git`, `fj`, and `gh` CLIs.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -50,6 +50,7 @@ DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC = 30.0
 DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
 DEFAULT_SUITE = "quality"
 DEFAULT_RUNNER = "k3s-cpp"
+EXIT_CODE_CONFLICT = 3
 EX_TEMPFAIL = 75
 
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
@@ -94,6 +95,71 @@ class GateConfig:
     allow_red_master_labels: tuple[str, ...] = DEFAULT_RED_MASTER_LABELS
     report_github_status: bool = False
     worktree_path: Path | None = None
+    synthetic_merge: bool = False
+    target_base_sha: str = ""
+    batch_head_shas: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SyntheticMergeEntry:
+    head_sha: str
+    commit_sha: str
+    tree_sha: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "head_sha": self.head_sha,
+            "commit_sha": self.commit_sha,
+            "tree_sha": self.tree_sha,
+        }
+
+
+@dataclass(frozen=True)
+class SyntheticMergeResult:
+    target_base_sha: str
+    entries: tuple[SyntheticMergeEntry, ...]
+    final_commit_sha: str
+    final_tree_sha: str
+    changed_files: list[str]
+
+
+@dataclass(frozen=True)
+class SyntheticMergeConflict:
+    pr_number: str
+    target_base_sha: str
+    conflicted_sha: str
+    conflicted_index: int
+    conflicted_with_base: bool
+    batch_head_shas: tuple[str, ...]
+    prior_merged_shas: tuple[str, ...]
+    conflicted_files: tuple[str, ...]
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": "conflict",
+            "exit_code": EXIT_CODE_CONFLICT,
+            "pr_number": self.pr_number,
+            "target_base_sha": self.target_base_sha,
+            "conflicted_sha": self.conflicted_sha,
+            "conflicted_index": self.conflicted_index,
+            "conflicted_with_base": self.conflicted_with_base,
+            "batch_head_shas": list(self.batch_head_shas),
+            "prior_merged_shas": list(self.prior_merged_shas),
+            "conflicted_files": list(self.conflicted_files),
+            "detail": self.detail,
+        }
+
+
+class SyntheticMergeConflictError(RuntimeError):
+    """Raised when `git merge-tree --write-tree` reports a merge conflict."""
+
+    def __init__(self, conflict: SyntheticMergeConflict) -> None:
+        super().__init__(
+            f"merge conflict at index {conflict.conflicted_index} ({conflict.conflicted_sha[:12]}): "
+            f"conflicted_with_base={conflict.conflicted_with_base}"
+        )
+        self.conflict = conflict
 
 
 @dataclass(frozen=True)
@@ -129,6 +195,13 @@ def _default_run_cmd(
 
 def _parse_bool_env(raw: str | None) -> bool:
     return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_batch_head_shas(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return ()
+    tokens = [tok.strip().lower() for tok in re.split(r"[\s,]+", raw.strip()) if tok.strip()]
+    return tuple(tokens)
 
 
 def _fj_api_json(
@@ -346,14 +419,265 @@ def fetch_pr_and_compute_diff(
     return base_sha, tree_sha, changed_files
 
 
+def _parse_merge_tree_conflict_output(stdout: str, stderr: str) -> tuple[tuple[str, ...], str]:
+    """Parse `git merge-tree --write-tree --name-only` conflict output."""
+    lines = stdout.splitlines()
+    start_idx = 0
+    if lines and _SHA40_RE.match(lines[0].strip().lower()):
+        start_idx = 1
+
+    conflicted_files: list[str] = []
+    msg_start = len(lines)
+    for idx in range(start_idx, len(lines)):
+        if not lines[idx].strip():
+            msg_start = idx + 1
+            break
+        conflicted_files.append(lines[idx].strip())
+
+    msg_lines = [line for line in lines[msg_start:] if line.strip()]
+    if stderr.strip():
+        msg_lines.append(stderr.strip())
+    detail = "\n".join(msg_lines).strip()
+    if len(detail) > 2000:
+        detail = detail[:2000] + "... (truncated)"
+    return tuple(conflicted_files), detail
+
+
+def _ensure_commit_available(
+    cfg: GateConfig,
+    sha: str,
+    *,
+    pr_number: str = "",
+    fallback_branch: str = "",
+    run_cmd: CmdRunner,
+) -> None:
+    """Ensure `sha` exists as a commit in `cfg.repo_root`'s object store without touching the worktree."""
+    verify = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+        cwd=cfg.repo_root,
+        timeout=15.0,
+    )
+    if verify.returncode == 0:
+        return
+
+    last_res = run_cmd(
+        ["git", "fetch", "--no-tags", cfg.origin_remote, sha],
+        cwd=cfg.repo_root,
+        timeout=120.0,
+    )
+    if last_res.returncode != 0 and fallback_branch:
+        last_res = run_cmd(
+            ["git", "fetch", "--no-tags", cfg.origin_remote, fallback_branch],
+            cwd=cfg.repo_root,
+            timeout=120.0,
+        )
+    if last_res.returncode != 0 and pr_number:
+        last_res = run_cmd(
+            ["git", "fetch", "--no-tags", cfg.origin_remote, f"pull/{pr_number}/head"],
+            cwd=cfg.repo_root,
+            timeout=120.0,
+        )
+
+    verify_after = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"],
+        cwd=cfg.repo_root,
+        timeout=15.0,
+    )
+    if verify_after.returncode != 0:
+        detail = (last_res.stderr or last_res.stdout or "").strip()
+        raise RuntimeError(f"commit {sha} not reachable after fetch: {detail}")
+
+
+def build_synthetic_merge_chain(
+    cfg: GateConfig,
+    *,
+    batch_head_shas: Sequence[str],
+    run_cmd: CmdRunner,
+) -> SyntheticMergeResult:
+    """Build synthetic commits `S_1..S_k` and cumulative trees `T_1..T_k` using read-only `git merge-tree`.
+
+    Never touches the working tree or index. Raises `SyntheticMergeConflictError`
+    when `git merge-tree --write-tree` reports a merge conflict (exit code 1).
+    """
+    ordered_heads = tuple(s.strip().lower() for s in batch_head_shas if s.strip())
+    if not ordered_heads:
+        raise RuntimeError("synthetic merge requires at least one head SHA")
+
+    target_base_sha = cfg.target_base_sha.strip().lower()
+    if target_base_sha:
+        _ensure_commit_available(
+            cfg,
+            target_base_sha,
+            fallback_branch=cfg.base_branch,
+            run_cmd=run_cmd,
+        )
+    else:
+        fetch_base = run_cmd(
+            ["git", "fetch", "--no-tags", cfg.origin_remote, cfg.base_branch],
+            cwd=cfg.repo_root,
+            timeout=120.0,
+        )
+        if fetch_base.returncode != 0:
+            raise RuntimeError(
+                f"git fetch {cfg.origin_remote} {cfg.base_branch} failed: "
+                f"{(fetch_base.stderr or fetch_base.stdout).strip()}"
+            )
+        base_ref = f"refs/remotes/{cfg.origin_remote}/{cfg.base_branch}"
+        rev = run_cmd(
+            ["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
+            cwd=cfg.repo_root,
+            timeout=15.0,
+        )
+        target_base_sha = rev.stdout.strip().lower()
+        if rev.returncode != 0 or not _SHA40_RE.match(target_base_sha):
+            raise RuntimeError(f"failed to resolve {base_ref} to a 40-char commit SHA: {rev.stderr.strip()}")
+
+    single_pr_num = cfg.pr_number if len(ordered_heads) == 1 else ""
+    for sha in ordered_heads:
+        _ensure_commit_available(cfg, sha, pr_number=single_pr_num, run_cmd=run_cmd)
+
+    entries: list[SyntheticMergeEntry] = []
+    current_commit = target_base_sha
+    total = len(ordered_heads)
+
+    for idx, pr_sha in enumerate(ordered_heads):
+        mt = run_cmd(
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                current_commit,
+                pr_sha,
+            ],
+            cwd=cfg.repo_root,
+            timeout=60.0,
+        )
+        if mt.returncode == 1:
+            conflicted_files, detail = _parse_merge_tree_conflict_output(mt.stdout or "", mt.stderr or "")
+            if idx == 0:
+                conflicted_with_base = True
+            else:
+                probe = run_cmd(
+                    [
+                        "git",
+                        "-c",
+                        "core.quotePath=false",
+                        "merge-tree",
+                        "--write-tree",
+                        "--name-only",
+                        target_base_sha,
+                        pr_sha,
+                    ],
+                    cwd=cfg.repo_root,
+                    timeout=60.0,
+                )
+                if probe.returncode == 1:
+                    conflicted_with_base = True
+                elif probe.returncode == 0:
+                    conflicted_with_base = False
+                else:
+                    raise RuntimeError(
+                        f"git merge-tree base probe failed for {pr_sha[:12]} against {target_base_sha[:12]} "
+                        f"(rc={probe.returncode}): {(probe.stderr or probe.stdout).strip()}"
+                    )
+            raise SyntheticMergeConflictError(
+                SyntheticMergeConflict(
+                    pr_number=cfg.pr_number,
+                    target_base_sha=target_base_sha,
+                    conflicted_sha=pr_sha,
+                    conflicted_index=idx,
+                    conflicted_with_base=conflicted_with_base,
+                    batch_head_shas=ordered_heads,
+                    prior_merged_shas=ordered_heads[:idx],
+                    conflicted_files=conflicted_files,
+                    detail=detail,
+                )
+            )
+        if mt.returncode != 0:
+            raise RuntimeError(
+                f"git merge-tree --write-tree failed for {pr_sha[:12]} onto {current_commit[:12]} "
+                f"(rc={mt.returncode}): {(mt.stderr or mt.stdout).strip()}"
+            )
+
+        tree_lines = (mt.stdout or "").splitlines()
+        tree_sha = tree_lines[0].strip().lower() if tree_lines else ""
+        if not _SHA40_RE.match(tree_sha):
+            raise RuntimeError(f"Unexpected tree SHA from git merge-tree: {tree_sha!r}")
+
+        msg = (
+            f"synthetic merge {idx + 1}/{total}: {pr_sha[:12]} onto {current_commit[:12]} "
+            f"(target_base={target_base_sha[:12]})"
+        )
+        ct = run_cmd(
+            [
+                "git",
+                "-c",
+                "user.name=baton-synthetic",
+                "-c",
+                "user.email=baton@local",
+                "commit-tree",
+                tree_sha,
+                "-p",
+                current_commit,
+                "-m",
+                msg,
+            ],
+            cwd=cfg.repo_root,
+            timeout=30.0,
+        )
+        if ct.returncode != 0:
+            raise RuntimeError(
+                f"git commit-tree failed for {tree_sha[:12]} (parent {current_commit[:12]}): "
+                f"{(ct.stderr or ct.stdout).strip()}"
+            )
+        commit_sha = (ct.stdout or "").strip().lower()
+        if not _SHA40_RE.match(commit_sha):
+            raise RuntimeError(f"Unexpected commit SHA from git commit-tree: {commit_sha!r}")
+
+        entries.append(SyntheticMergeEntry(head_sha=pr_sha, commit_sha=commit_sha, tree_sha=tree_sha))
+        current_commit = commit_sha
+
+    final_entry = entries[-1]
+    diff = run_cmd(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            f"{target_base_sha}..{final_entry.commit_sha}",
+        ],
+        cwd=cfg.repo_root,
+        timeout=30.0,
+    )
+    if diff.returncode != 0:
+        raise RuntimeError(
+            f"git diff {target_base_sha}..{final_entry.commit_sha} failed: {diff.stderr.strip()}"
+        )
+    changed_files = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+    return SyntheticMergeResult(
+        target_base_sha=target_base_sha,
+        entries=tuple(entries),
+        final_commit_sha=final_entry.commit_sha,
+        final_tree_sha=final_entry.tree_sha,
+        changed_files=changed_files,
+    )
+
+
 def sync_pr_to_forgejo(
     cfg: GateConfig,
     *,
     base_sha: str,
     run_cmd: CmdRunner,
+    head_sha: str | None = None,
 ) -> tuple[str, str]:
-    """Push PR head and base commit to temporary refs on Forgejo so workflows can check them out."""
-    ref_tag = cfg.pr_number or cfg.head_sha[:12]
+    """Push PR head (or synthetic commit) and base commit to temporary refs on Forgejo."""
+    effective_head = (head_sha or cfg.head_sha).strip().lower()
+    ref_tag = cfg.pr_number or effective_head[:12]
     pr_ref = f"refs/pre-merge/pr-{ref_tag}"
     base_ref = f"refs/pre-merge/base-{ref_tag}"
     push = run_cmd(
@@ -362,7 +686,7 @@ def sync_pr_to_forgejo(
             "push",
             "--force",
             cfg.forgejo_remote,
-            f"{cfg.head_sha}:{pr_ref}",
+            f"{effective_head}:{pr_ref}",
             f"{base_sha}:{base_ref}",
         ],
         cwd=cfg.repo_root,
@@ -375,6 +699,47 @@ def sync_pr_to_forgejo(
     return pr_ref, base_ref
 
 
+def push_verified_tree_markers(
+    cfg: GateConfig,
+    *,
+    commit_trees: Sequence[tuple[str, str]],
+    suite: str = DEFAULT_SUITE,
+    run_cmd: CmdRunner,
+) -> list[str]:
+    """Push cumulative `refs/ci-verified/<suite>/<tree_sha>` markers to Forgejo."""
+    refspecs: list[str] = []
+    marker_refs: list[str] = []
+    seen_trees: set[str] = set()
+    for commit_sha, tree_sha in commit_trees:
+        norm_commit = commit_sha.strip().lower()
+        norm_tree = tree_sha.strip().lower()
+        if not _SHA40_RE.match(norm_commit) or not _SHA40_RE.match(norm_tree):
+            continue
+        if norm_tree in seen_trees:
+            continue
+        seen_trees.add(norm_tree)
+        marker_ref = verified_tree_ref(suite, norm_tree)
+        marker_refs.append(marker_ref)
+        refspecs.append(f"{norm_commit}:{marker_ref}")
+
+    if not refspecs:
+        return []
+
+    push = run_cmd(
+        ["git", "push", "--force", cfg.forgejo_remote, *refspecs],
+        cwd=cfg.repo_root,
+        timeout=60.0,
+    )
+    if push.returncode != 0:
+        print(
+            f"warning: failed to push verified tree marker(s) {', '.join(marker_refs)} to {cfg.forgejo_remote}: "
+            f"{(push.stderr or push.stdout).strip()}",
+            file=sys.stderr,
+        )
+        return []
+    return marker_refs
+
+
 def push_verified_tree_marker(
     cfg: GateConfig,
     *,
@@ -383,18 +748,12 @@ def push_verified_tree_marker(
     run_cmd: CmdRunner,
 ) -> None:
     """Push `refs/ci-verified/<suite>/<tree_sha>` to Forgejo after pre-merge passes."""
-    marker_ref = verified_tree_ref(suite, tree_sha)
-    push = run_cmd(
-        ["git", "push", "--force", cfg.forgejo_remote, f"{cfg.head_sha}:{marker_ref}"],
-        cwd=cfg.repo_root,
-        timeout=60.0,
+    push_verified_tree_markers(
+        cfg,
+        commit_trees=[(cfg.head_sha, tree_sha)],
+        suite=suite,
+        run_cmd=run_cmd,
     )
-    if push.returncode != 0:
-        print(
-            f"warning: failed to push verified tree marker {marker_ref} to {cfg.forgejo_remote}: "
-            f"{(push.stderr or push.stdout).strip()}",
-            file=sys.stderr,
-        )
 
 
 def cleanup_temp_forgejo_refs(
@@ -493,7 +852,9 @@ def _dispatch_workflow(
     sleep_fn: Callable[[float], None],
     monotonic_fn: Callable[[], float],
     suite: str = DEFAULT_SUITE,
+    head_sha: str | None = None,
 ) -> ForgejoRun:
+    effective_head = (head_sha or cfg.head_sha).strip().lower()
     cmd = [
         "fj",
         "workflow",
@@ -506,7 +867,7 @@ def _dispatch_workflow(
         "--ref",
         cfg.base_branch,
         "-f",
-        f"source_ref={cfg.head_sha}",
+        f"source_ref={effective_head}",
         "-f",
         f"comparison_base={base_sha}",
         "-f",
@@ -526,12 +887,12 @@ def _dispatch_workflow(
     deadline = monotonic_fn() + cfg.dispatch_locate_timeout_sec
     while True:
         runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=30)
-        found = find_matching_run(runs, head_sha=cfg.head_sha, suite=suite, min_id=max_seen_id)
+        found = find_matching_run(runs, head_sha=effective_head, suite=suite, min_id=max_seen_id)
         if found is not None:
             return found
         if monotonic_fn() >= deadline:
             raise RuntimeError(
-                f"Dispatched {suite}.yml for {cfg.head_sha[:12]} but could not locate run within "
+                f"Dispatched {suite}.yml for {effective_head[:12]} but could not locate run within "
                 f"{cfg.dispatch_locate_timeout_sec:g}s"
             )
         sleep_fn(min(3.0, max(0.1, cfg.poll_interval_sec)))
@@ -635,7 +996,7 @@ def report_github_commit_status(
     state_override: tuple[str, str] | None = None,
 ) -> None:
     """Optional: post Forgejo pre-merge result as GitHub Commit Status."""
-    if not cfg.report_github_status or not cfg.github_repo:
+    if not cfg.report_github_status or not cfg.github_repo or not _SHA40_RE.match(cfg.head_sha):
         return
     if state_override is not None:
         state, desc = state_override
@@ -743,9 +1104,44 @@ def execute_gate(
     install_signals: bool = True,
 ) -> int:
     """Run the complete pre-merge Forgejo CI gate. Returns process exit code."""
-    if not _SHA40_RE.match(cfg.head_sha):
-        print(f"error: invalid BATON_HEAD_SHA / --head-sha: {cfg.head_sha!r}", file=sys.stderr)
-        return 1
+    is_synthetic = cfg.synthetic_merge or bool(cfg.batch_head_shas)
+    batch_shas: tuple[str, ...] = ()
+
+    if is_synthetic:
+        if cfg.batch_head_shas:
+            batch_shas = tuple(s.strip().lower() for s in cfg.batch_head_shas)
+            for sha in batch_shas:
+                if not _SHA40_RE.match(sha):
+                    print(
+                        f"error: invalid BATON_BATCH_HEAD_SHAS / --batch-head-shas entry: {sha!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            if cfg.head_sha and not _SHA40_RE.match(cfg.head_sha):
+                print(f"error: invalid BATON_HEAD_SHA / --head-sha: {cfg.head_sha!r}", file=sys.stderr)
+                return 1
+        else:
+            if not _SHA40_RE.match(cfg.head_sha):
+                print(f"error: invalid BATON_HEAD_SHA / --head-sha: {cfg.head_sha!r}", file=sys.stderr)
+                return 1
+            batch_shas = (cfg.head_sha,)
+        if cfg.target_base_sha and not _SHA40_RE.match(cfg.target_base_sha):
+            print(
+                f"error: invalid BATON_TARGET_BASE_SHA / --target-base-sha: {cfg.target_base_sha!r}",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        if not _SHA40_RE.match(cfg.head_sha):
+            print(f"error: invalid BATON_HEAD_SHA / --head-sha: {cfg.head_sha!r}", file=sys.stderr)
+            return 1
+        if cfg.target_base_sha and not _SHA40_RE.match(cfg.target_base_sha):
+            print(
+                f"error: invalid BATON_TARGET_BASE_SHA / --target-base-sha: {cfg.target_base_sha!r}",
+                file=sys.stderr,
+            )
+            return 1
+
     if cfg.pr_number and not _SAFE_PR_RE.match(cfg.pr_number):
         print(f"error: invalid BATON_PR_NUMBER / --pr-number: {cfg.pr_number!r}", file=sys.stderr)
         return 1
@@ -759,8 +1155,37 @@ def execute_gate(
         print(health_detail, file=sys.stderr)
         return 2
 
-    # 2. Fetch PR & compute diff vs base
-    base_sha, tree_sha, changed_files = fetch_pr_and_compute_diff(cfg, run_cmd=run_cmd)
+    # 2. Fetch PR / build synthetic merge chain & compute diff vs base
+    synthetic_result: SyntheticMergeResult | None = None
+    if is_synthetic:
+        try:
+            synthetic_result = build_synthetic_merge_chain(
+                cfg,
+                batch_head_shas=batch_shas,
+                run_cmd=run_cmd,
+            )
+        except SyntheticMergeConflictError as exc:
+            conflict = exc.conflict
+            print(json.dumps(conflict.to_dict(), ensure_ascii=False))
+            print(
+                f"Pre-merge synthetic merge conflict for PR #{cfg.pr_number} "
+                f"(sha={conflict.conflicted_sha[:12]}, index={conflict.conflicted_index}, "
+                f"conflicted_with_base={conflict.conflicted_with_base}): "
+                f"{conflict.detail or ', '.join(conflict.conflicted_files)}",
+                file=sys.stderr,
+            )
+            return EXIT_CODE_CONFLICT
+        base_sha = synthetic_result.target_base_sha
+        effective_head_sha = synthetic_result.final_commit_sha
+        tree_sha = synthetic_result.final_tree_sha
+        changed_files = synthetic_result.changed_files
+        verified_commits_and_trees: list[tuple[str, str]] = [
+            (entry.commit_sha, entry.tree_sha) for entry in synthetic_result.entries
+        ]
+    else:
+        base_sha, tree_sha, changed_files = fetch_pr_and_compute_diff(cfg, run_cmd=run_cmd)
+        effective_head_sha = cfg.head_sha
+        verified_commits_and_trees = [(cfg.head_sha, tree_sha)]
 
     # 3. Classify changes
     classification: ClassificationResult = classify_changes(
@@ -770,35 +1195,46 @@ def execute_gate(
     )
     if classification.skip_all:
         checker = doc_check_fn or run_exact_sha_doc_checks
+        doc_cfg = cfg if effective_head_sha == cfg.head_sha else replace(cfg, head_sha=effective_head_sha)
         doc_result = checker(
-            cfg,
+            doc_cfg,
             base_sha=base_sha,
             changed_files=changed_files,
             run_cmd=run_cmd,
         )
         if not doc_result.get("passed"):
             print(
-                f"Pre-merge doc checks failed for PR #{cfg.pr_number} ({cfg.head_sha[:12]}): "
+                f"Pre-merge doc checks failed for PR #{cfg.pr_number} ({effective_head_sha[:12]}): "
                 f"{json.dumps(doc_result, ensure_ascii=False)}",
                 file=sys.stderr,
             )
             return 1
-        summary = {
+        summary: dict[str, Any] = {
             "status": "passed",
             "short_circuited": True,
             "pr_number": cfg.pr_number,
-            "head_sha": cfg.head_sha,
+            "head_sha": cfg.head_sha or (batch_shas[-1] if batch_shas else ""),
             "base_sha": base_sha,
             "tree_sha": tree_sha,
             "domains": [],
             "reason": classification.reason,
             "doc_checks": doc_result,
         }
+        if synthetic_result is not None:
+            summary.update(
+                {
+                    "synthetic_merge": True,
+                    "target_base_sha": synthetic_result.target_base_sha,
+                    "synthetic_commit_sha": synthetic_result.final_commit_sha,
+                    "batch_head_shas": list(batch_shas),
+                    "synthetic_chain": [entry.to_dict() for entry in synthetic_result.entries],
+                }
+            )
         print(json.dumps(summary, ensure_ascii=False))
         return 0
 
-    # 4. Sync PR head & base to Forgejo
-    temp_refs = sync_pr_to_forgejo(cfg, base_sha=base_sha, run_cmd=run_cmd)
+    # 4. Sync PR head (or synthetic commit S_k) & base to Forgejo
+    temp_refs = sync_pr_to_forgejo(cfg, base_sha=base_sha, run_cmd=run_cmd, head_sha=effective_head_sha)
 
     tracked: ForgejoRun | None = None
     prev_handlers: dict[int, Any] = {}
@@ -821,7 +1257,7 @@ def execute_gate(
         recent_runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=50)
         max_seen_id = max((int(r.get("id") or 0) for r in recent_runs), default=0)
 
-        existing = find_matching_run(recent_runs, head_sha=cfg.head_sha, suite=DEFAULT_SUITE)
+        existing = find_matching_run(recent_runs, head_sha=effective_head_sha, suite=DEFAULT_SUITE)
         if existing is not None and existing.status in (_SUCCESS_RUN_STATUSES | _ACTIVE_RUN_STATUSES):
             tracked = ForgejoRun(
                 suite=existing.suite,
@@ -842,6 +1278,7 @@ def execute_gate(
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
                 suite=DEFAULT_SUITE,
+                head_sha=effective_head_sha,
             )
 
         # 6. Poll until terminal state
@@ -862,7 +1299,7 @@ def execute_gate(
             if tracked.status in _CANCELLED_RUN_STATUSES:
                 url_part = f" {tracked.html_url}" if tracked.html_url else ""
                 print(
-                    f"Forgejo pre_merge CI externally cancelled for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                    f"Forgejo pre_merge CI externally cancelled for PR #{cfg.pr_number} ({effective_head_sha[:12]}):\n"
                     f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
                     f"status={tracked.status}{url_part}",
                     file=sys.stderr,
@@ -873,7 +1310,7 @@ def execute_gate(
                 report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
                 url_part = f" {tracked.html_url}" if tracked.html_url else ""
                 print(
-                    f"Forgejo pre_merge CI failed for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                    f"Forgejo pre_merge CI failed for PR #{cfg.pr_number} ({effective_head_sha[:12]}):\n"
                     f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
                     f"status={tracked.status}{url_part}",
                     file=sys.stderr,
@@ -892,7 +1329,7 @@ def execute_gate(
                 url_part = f" {tracked.html_url}" if tracked.html_url else ""
                 print(
                     f"Forgejo pre_merge CI timed out after {cfg.timeout_sec:g}s for PR #{cfg.pr_number} "
-                    f"({cfg.head_sha[:12]}):\n"
+                    f"({effective_head_sha[:12]}):\n"
                     f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
                     f"status={tracked.status}{url_part}",
                     file=sys.stderr,
@@ -931,7 +1368,7 @@ def execute_gate(
                         url_part = f" {tracked.html_url}" if tracked.html_url else ""
                         print(
                             f"Forgejo pre_merge CI stalled in running state for >= {cfg.stall_timeout_sec:g}s "
-                            f"for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                            f"for PR #{cfg.pr_number} ({effective_head_sha[:12]}):\n"
                             f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
                             f"status={tracked.status}{url_part}",
                             file=sys.stderr,
@@ -942,19 +1379,25 @@ def execute_gate(
 
             sleep_fn(cfg.poll_interval_sec)
 
-        # 7. Passed: publish verified tree marker only when full verify ran AND
+        # 7. Passed: publish verified tree marker(s) only when full verify ran AND
         # the workflow definition itself was unchanged (`pre_merge` dispatches
         # `--ref master`, so a modified `.forgejo/workflows/quality.yml` must
         # still execute once after landing on `master`).
+        verified_refs: list[str] = []
         if classification.run_verify and ".forgejo/workflows/quality.yml" not in changed_files:
-            push_verified_tree_marker(cfg, tree_sha=tree_sha, suite=DEFAULT_SUITE, run_cmd=run_cmd)
+            verified_refs = push_verified_tree_markers(
+                cfg,
+                commit_trees=verified_commits_and_trees,
+                suite=DEFAULT_SUITE,
+                run_cmd=run_cmd,
+            )
         report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
 
         summary = {
             "status": "passed",
             "short_circuited": False,
             "pr_number": cfg.pr_number,
-            "head_sha": cfg.head_sha,
+            "head_sha": cfg.head_sha or (batch_shas[-1] if batch_shas else ""),
             "base_sha": base_sha,
             "tree_sha": tree_sha,
             "domains": list(classification.domains),
@@ -968,13 +1411,24 @@ def execute_gate(
                 "html_url": tracked.html_url,
             },
         }
+        if synthetic_result is not None:
+            summary.update(
+                {
+                    "synthetic_merge": True,
+                    "target_base_sha": synthetic_result.target_base_sha,
+                    "synthetic_commit_sha": synthetic_result.final_commit_sha,
+                    "batch_head_shas": list(batch_shas),
+                    "synthetic_chain": [entry.to_dict() for entry in synthetic_result.entries],
+                    "verified_tree_refs": verified_refs,
+                }
+            )
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     except _GateInterrupted as exc:
         _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
         print(
             f"Forgejo pre_merge CI interrupted by signal {exc.signum} for PR #{cfg.pr_number} "
-            f"({cfg.head_sha[:12]}); active runs cancelled and temp refs will be cleaned up.",
+            f"({effective_head_sha[:12]}); active runs cancelled and temp refs will be cleaned up.",
             file=sys.stderr,
         )
         return EX_TEMPFAIL
@@ -1077,6 +1531,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("BATON_WORKTREE_PATH") or os.environ.get("BATON_WORKTREE") or "",
         help="Optional candidate worktree path (reused only when clean and at exact HEAD_SHA).",
     )
+    parser.add_argument(
+        "--synthetic-merge",
+        action="store_true",
+        default=_parse_bool_env(os.environ.get("BATON_SYNTHETIC_MERGE")),
+        help="Enable read-only git merge-tree synthetic merge preview (default: $BATON_SYNTHETIC_MERGE).",
+    )
+    parser.add_argument(
+        "--target-base-sha",
+        default=os.environ.get("BATON_TARGET_BASE_SHA", ""),
+        help="Target base branch commit SHA for synthetic merge (default: $BATON_TARGET_BASE_SHA).",
+    )
+    parser.add_argument(
+        "--batch-head-shas",
+        default=os.environ.get("BATON_BATCH_HEAD_SHAS", ""),
+        help="Comma- or whitespace-separated ordered PR head SHAs for batch synthetic merge "
+        "(default: $BATON_BATCH_HEAD_SHAS).",
+    )
     return parser
 
 
@@ -1101,6 +1572,9 @@ def main(argv: list[str] | None = None) -> int:
         allow_red_master=bool(args.allow_red_master),
         report_github_status=bool(args.report_github_status),
         worktree_path=Path(worktree_raw) if worktree_raw else None,
+        synthetic_merge=bool(args.synthetic_merge),
+        target_base_sha=str(args.target_base_sha).strip().lower(),
+        batch_head_shas=_parse_batch_head_shas(args.batch_head_shas),
     )
     try:
         return execute_gate(cfg)
