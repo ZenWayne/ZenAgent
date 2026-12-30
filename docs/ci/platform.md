@@ -27,14 +27,14 @@
 ## Runner 与任务容器
 
 - Forgejo：`http://100.121.231.24:3001/`（本机回环入口 `http://127.0.0.1:3001/`），仓库 `wayne/zenagent`。
-- Runner：K3s `vm-ci` 命名空间内的 `forgejo-runner`（标签 `k3s-local`，无 `docker.sock`）。轻量静态检查/分类/聚合步骤在 runner Pod 内直接运行（不接触编译器）；所有 Bazel 编译、单测与覆盖率统一经 `deploy/ci/k3s_ci_job.py` 派发为 `vm-ci` 命名空间内的一次性隔离 K3s Job（镜像 `registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2`，通过 `initContainer` 上传源码快照到 `emptyDir`、通过 `output-collector` sidecar 回收 `/ci-output` 并在退出/中断时清理 Job）。
+- Runner：K3s `vm-ci` 命名空间内的 `forgejo-runner-cpp`（标签 `k3s-cpp`，与 `k3s-local` 常规池隔离，无 `docker.sock`）。`quality.yml` 收敛为单 Job `quality`（`--depth=1` 浅克隆 + 顺序执行同树去重、分类、静态契约/单测与 K3s Job 派发）；所有 Bazel 编译、单测与覆盖率统一经 `deploy/ci/k3s_ci_job.py` 派发为 `vm-ci` 命名空间内的一次性隔离 K3s Job（镜像 `registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2`，通过 `initContainer` 上传源码快照到 `emptyDir`、通过 `output-collector` sidecar 回收 `/ci-output` 并在退出/中断时清理 Job）。
 - 任务容器上限（由 `deploy/ci/k3s_ci_job.py` 的 K3s Job `resources.limits` 固定）：内存 3 GiB、4 CPU；任务超时 45 分钟（`nightly-coverage` 60 分钟）。
 - Runner 代理透传：`k3s_ci_job.py` 仅透传非回环代理地址至 K3s Job 容器（过滤 `127.0.0.1`/`localhost` 避免指向 Pod 自身），并设置 `NO_PROXY`。
 - 工作区隔离：K3s Job 将 `emptyDir` 挂在 `/workspace`（设置 `GITHUB_WORKSPACE=/workspace`），源码解压到 `/workspace/source`（`CI_WORKSPACE=/workspace/source`），`CI_SCRATCH=/workspace/.ci`、`CI_RESULTS=/ci-output`。`container-guard.sh` 允许 `/workspace/source` 位于 `/workspace` 之下，拒绝工作区本身成为挂载点或落入其它宿主机挂载之下，且校验 `/opt/zen-ci-toolchain/cxx-abi.sha256` 等容器标记。
 - 并发组按事件隔离：`zenagent-quality-${{ ... }}`，`master`/`main` push 保持 `cancel-in-progress: false` 串行排队不取消（防止增量 diff 漏检及 Baton 将 `cancelled` 判红）；`workflow_dispatch` 按 `source_ref` 隔离，与主干队列和其他 PR 解耦。
 - 跨仓 `compile.lock` 资源准入与共享仓库缓存：K3s Job 默认挂载 `vm-ci-deps-cache` PVC 至 `/ci-coordination`（设置 `CI_COORDINATION_DIR=/ci-coordination` 与 `CI_BAZEL_REPO_CACHE_DIR=/ci-coordination/bazel-repo-cache`），`checks.sh` 自动对 `/ci-coordination/compile.lock` 加独占 `flock` 与 `video_maker` 串行化 C++ 编译；未挂载时（如本地 `reproduce.sh`）平滑降级为单仓并发组 + 容器内存/磁盘预检，不破坏 `container-guard.sh` 的工作区隔离边界。
 
-Bazel 的运行预算必须装进 3 GiB：`--jobs=2`、`--local_resources=memory=2048`、`--local_test_jobs=1`、JVM `-Xmx1g`。调大任何一个之前先按 [排障](#排障) 复现一次峰值，不要把"能跑完一次"当作余量证明。
+Bazel 的运行预算必须装进 3 GiB：`--jobs=2`（编译并发）、`--local_resources=memory=2048`、`--local_test_jobs=4`（GTest 并行测试并发）、JVM `-Xmx1g`。调大任何一个之前先按 [排障](#排障) 复现一次峰值，不要把"能跑完一次"当作余量证明。
 
 ### 磁盘、内存门槛与阶段耗时指标
 
@@ -75,9 +75,9 @@ podman build --network host -t localhost/zen-ci:ubuntu24.04-bazel8.4.2 \
 
 `deploy/ci/bazel-ci-config.json` 是**唯一**的启动/构建/测试参数来源，`checks.sh` 从它读参数，不在工作流里另写一份：
 
-- `startup_options`：`--batch`（一次性服务器，避免遗留 daemon）、`--nosystem_rc`/`--nohome_rc`（不受宿主或镜像里未知 bazelrc 影响）、JVM 堆与 CPU 数。
-- `build_options`：`--jobs=2`、`--local_ram_resources=2048`、`--verbose_failures`。
-- `test_options`：`--nocache_test_results`（必须真实执行）、`--local_test_jobs=1`、`--test_output=errors`、`--test_summary=detailed`。
+- `startup_options`：`--nosystem_rc`/`--nohome_rc`（不受宿主或镜像里未知 bazelrc 影响）、JVM 堆与 CPU 数（容器生命周期内复用单一驻留 Bazel Server 并在 `checks.sh` 退出时通过 `trap` 执行 `bazel shutdown`，消除 `all` 的双次 `--batch` 冷启动）。
+- `build_options`：`--jobs=2`、`--local_resources=memory=2048`、`--verbose_failures`。
+- `test_options`：`--nocache_test_results`（必须真实执行）、`--local_test_jobs=4`、`--test_output=errors`、`--test_summary=detailed`。
 
 Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Bazel 服务器 JVM，不认 `http_proxy`。`deploy/ci/proxy-bazelrc.sh` 把 Runner 注入的代理环境变量转成 `startup --host_jvm_args=-Dhttps.proxyHost=...`，并始终写入 JVM 下载连接/读取超时参数（`defaultConnectTimeout`/`defaultReadTimeout`），**不把任何机器地址写进仓库**。没有代理时它仅写入超时参数，构建照常进行。
 
@@ -89,9 +89,10 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 | --- | --- | --- |
 | `build` | `bazel build //agentflow/...` | 框架全部 C++ 库、proto、JNI/Kotlin 目标编译通过 |
 | `test` | `bazel test //tests/unit/...` | 单元测试全部执行且通过 |
-| `all`（默认） | 先 build 后 test | 推送分支和合并前的标准检查 |
+| `all`（默认） | 单次 `bazel test --build_tests_only=false` | 单次 Skyframe 分析图同时完成构建与测试 |
 
-目前不做按改动路径的选测：完整 `//agentflow/...` + `//tests/unit/...` 实测一次约 15 分钟（run #4：构建 11.5 分钟、31 个目标 / 1286 actions / 776 编译动作；随后 55 个测试目标 531 用例 3.5 分钟，因为共用同一个输出基），比维护一套易错的路径映射更可靠。等实测稳定超过 35 分钟再引入选测，并同时补"选择原因"证据。
+- **全量兜底（`master` push、`conservative`、`nightly-coverage`）**：始终执行完整 `//agentflow/...` 与 `//tests/unit/...`。
+- **`pre_merge` Scoped `rdeps` 选测（`deploy/ci/bazel_target_selector.py`）**：仅当 `workflow_dispatch` 且 `classification_mode=scoped`、`CI_COMPARISON_BASE` 可达且未触及全局构建/工具链/CI 配置（`MODULE.bazel`、`WORKSPACE*`、`.bazelrc`、`.bazelversion`、`bazel/**`、`.bcr-override/**`、`third_party/**`、`deploy/ci/**`、`.forgejo/**`、`*.bzl`）时，通过 `bazel query` `rdeps` 计算受影响的 `//agentflow/...` 与 `//tests/unit/...` 子集；任何异常、空测试集或全局变更均 Fail-Closed 回退全量，完整选测记录写入 `results/target-selection.json` 随 `ci-bazel-evidence` 上传。
 
 新增/移动测试目标不需要改 CI；只要在 `//tests/unit/` 下，就会自动纳入。`//tests/integration`、`//tests/smoke`、`//tests/repro` 依赖模型文件或外部服务，不在普通 CI 范围。
 

@@ -44,6 +44,8 @@ class K3sCiJobTests(unittest.TestCase):
                 "HTTPS_PROXY": "http://192.168.10.217:10809",
                 "ACTIONS_ID_TOKEN_REQUEST_URL": "http://forgejo/oidc",
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "tok-123",
+                "CI_CLASSIFICATION_MODE": "scoped",
+                "CI_TARGET_SELECTION_MODE": "scoped",
                 "GITHUB_ACTIONS": "true",
                 "UNRELATED_SECRET": "must-not-pass",
             },
@@ -68,9 +70,12 @@ class K3sCiJobTests(unittest.TestCase):
         self.assertEqual(env_map["CI_BAZEL_REPO_CACHE_DIR"], "/ci-coordination/bazel-repo-cache")
         self.assertEqual(env_map["CI_ZEN_CACHE_ORIGIN"], kcj.DEFAULT_K3S_CACHE_ORIGIN)
         self.assertEqual(env_map["FORGEJO_ACTIONS"], "true")
+        self.assertEqual(env_map["CI_CLASSIFICATION_MODE"], "scoped")
+        self.assertEqual(env_map["CI_TARGET_SELECTION_MODE"], "scoped")
         self.assertEqual(env_map["HTTPS_PROXY"], "http://192.168.10.217:10809")
         self.assertNotIn("HTTP_PROXY", env_map)
         self.assertNotIn("UNRELATED_SECRET", env_map)
+        self.assertIn("--local_test_jobs=4", ci_task["command"][2])
 
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertEqual(vol_names, {"workspace", "transfer", "output", "ci-coordination"})

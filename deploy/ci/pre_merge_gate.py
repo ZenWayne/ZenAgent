@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,19 +45,32 @@ DEFAULT_GITHUB_REPO = "ZenWayne/ZenAgent"
 DEFAULT_BASE_BRANCH = "master"
 DEFAULT_POLL_INTERVAL_SEC = 10.0
 DEFAULT_TIMEOUT_SEC = 1680.0
+DEFAULT_STALL_TIMEOUT_SEC = 300.0
 DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC = 30.0
 DEFAULT_RED_MASTER_LABELS: tuple[str, ...] = ("ci-fix", "hotfix")
 DEFAULT_SUITE = "quality"
+DEFAULT_RUNNER = "k3s-cpp"
+EX_TEMPFAIL = 75
 
 _ACTIVE_RUN_STATUSES: frozenset[str] = frozenset(
     {"waiting", "running", "queued", "in_progress", "pending", "blocked"}
 )
+_RUNNING_STALL_STATUSES: frozenset[str] = frozenset({"running", "in_progress"})
+_CANCELLED_RUN_STATUSES: frozenset[str] = frozenset({"cancelled", "canceled"})
 _SUCCESS_RUN_STATUSES: frozenset[str] = frozenset({"success", "succeeded", "passed"})
 _FAILURE_STATUS_STATES: frozenset[str] = frozenset(
     {"failure", "failed", "error", "timed_out", "cancelled", "canceled"}
 )
 
 CmdRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+class _GateInterrupted(BaseException):
+    """Raised internally when pre_merge_gate receives SIGTERM/SIGINT."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"received signal {signum}")
+        self.signum = signum
 
 
 @dataclass(frozen=True)
@@ -71,7 +86,9 @@ class GateConfig:
     origin_remote: str = DEFAULT_ORIGIN_REMOTE
     poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
+    stall_timeout_sec: float = DEFAULT_STALL_TIMEOUT_SEC
     dispatch_locate_timeout_sec: float = DEFAULT_DISPATCH_LOCATE_TIMEOUT_SEC
+    runner: str = DEFAULT_RUNNER
     check_master_health: bool = True
     allow_red_master: bool = False
     allow_red_master_labels: tuple[str, ...] = DEFAULT_RED_MASTER_LABELS
@@ -87,6 +104,7 @@ class ForgejoRun:
     status: str
     html_url: str
     title: str
+    updated_at: str = ""
     reused: bool = False
 
 
@@ -462,6 +480,7 @@ def find_matching_run(
         status=str(top.get("status") or "").strip().lower(),
         html_url=str(top.get("html_url") or ""),
         title=str(top.get("title") or ""),
+        updated_at=str(top.get("updated") or top.get("updated_at") or "").strip(),
     )
 
 
@@ -495,6 +514,8 @@ def _dispatch_workflow(
         "-f",
         "scope=all",
     ]
+    if cfg.runner:
+        cmd.extend(["-f", f"runner={cfg.runner}"])
     res = run_cmd(cmd, cwd=cfg.repo_root, timeout=60.0)
     combined_out = f"{res.stdout}\n{res.stderr}".lower()
     if res.returncode != 0 and "could not find the triggered run" not in combined_out:
@@ -537,8 +558,43 @@ def _get_run_status(
         status=str(data.get("status") or "").strip().lower(),
         html_url=str(data.get("html_url") or run.html_url),
         title=str(data.get("title") or run.title),
+        updated_at=str(data.get("updated") or data.get("updated_at") or run.updated_at).strip(),
         reused=run.reused,
     )
+
+
+def _fetch_run_log_fingerprint(
+    cfg: GateConfig,
+    run: ForgejoRun,
+    *,
+    run_cmd: CmdRunner,
+) -> str:
+    """Return a SHA-256 fingerprint of `fj run logs` output, or empty string if unavailable."""
+    if run.index_in_repo <= 0:
+        return ""
+    try:
+        res = run_cmd(
+            [
+                "fj",
+                "run",
+                "logs",
+                str(run.index_in_repo),
+                "--host",
+                cfg.forgejo_host,
+                "-R",
+                cfg.forgejo_repo,
+            ],
+            cwd=cfg.repo_root,
+            timeout=30.0,
+        )
+    except Exception:
+        return ""
+    if res.returncode != 0:
+        return ""
+    payload = (res.stdout or "") + "\n" + (res.stderr or "")
+    if not payload.strip():
+        return ""
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _cancel_run_best_effort(
@@ -681,6 +737,7 @@ def execute_gate(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     doc_check_fn: Callable[..., dict[str, object]] | None = None,
+    install_signals: bool = True,
 ) -> int:
     """Run the complete pre-merge Forgejo CI gate. Returns process exit code."""
     if not _SHA40_RE.match(cfg.head_sha):
@@ -741,6 +798,21 @@ def execute_gate(
     temp_refs = sync_pr_to_forgejo(cfg, base_sha=base_sha, run_cmd=run_cmd)
 
     tracked: ForgejoRun | None = None
+    prev_handlers: dict[int, Any] = {}
+    interrupted = False
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        if interrupted:
+            return
+        interrupted = True
+        raise _GateInterrupted(signum)
+
+    if install_signals:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+
     try:
         # 5. Reuse existing or dispatch quality.yml
         recent_runs = _list_recent_runs(cfg, run_cmd=run_cmd, limit=50)
@@ -755,6 +827,7 @@ def execute_gate(
                 status=existing.status,
                 html_url=existing.html_url,
                 title=existing.title,
+                updated_at=existing.updated_at,
                 reused=True,
             )
         else:
@@ -769,13 +842,29 @@ def execute_gate(
             )
 
         # 6. Poll until terminal state
-        deadline = monotonic_fn() + cfg.timeout_sec
+        start_mono = monotonic_fn()
+        deadline = start_mono + cfg.timeout_sec
+        in_running = False
+        last_progress_mono = start_mono
+        last_updated_at = tracked.updated_at
+        last_log_fingerprint: str | None = None
+
         while True:
             if tracked.status in _ACTIVE_RUN_STATUSES:
                 tracked = _get_run_status(cfg, tracked, run_cmd=run_cmd)
 
             if tracked.status in _SUCCESS_RUN_STATUSES:
                 break
+
+            if tracked.status in _CANCELLED_RUN_STATUSES:
+                url_part = f" {tracked.html_url}" if tracked.html_url else ""
+                print(
+                    f"Forgejo pre_merge CI externally cancelled for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                    f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
+                    f"status={tracked.status}{url_part}",
+                    file=sys.stderr,
+                )
+                return EX_TEMPFAIL
 
             if tracked.status not in _ACTIVE_RUN_STATUSES:
                 report_github_commit_status(cfg, tracked, run_cmd=run_cmd)
@@ -788,7 +877,8 @@ def execute_gate(
                 )
                 return 1
 
-            if monotonic_fn() >= deadline:
+            now = monotonic_fn()
+            if now >= deadline:
                 _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
                 report_github_commit_status(
                     cfg,
@@ -805,6 +895,40 @@ def execute_gate(
                     file=sys.stderr,
                 )
                 return 124
+
+            if tracked.status in _RUNNING_STALL_STATUSES:
+                if not in_running:
+                    in_running = True
+                    last_progress_mono = now
+                    last_updated_at = tracked.updated_at
+                    last_log_fingerprint = None
+                elif tracked.updated_at and tracked.updated_at != last_updated_at:
+                    last_updated_at = tracked.updated_at
+                    last_progress_mono = now
+                elif cfg.stall_timeout_sec > 0 and (now - last_progress_mono) >= cfg.stall_timeout_sec:
+                    fp = _fetch_run_log_fingerprint(cfg, tracked, run_cmd=run_cmd)
+                    if fp and fp != last_log_fingerprint:
+                        last_log_fingerprint = fp
+                        last_progress_mono = now
+                    else:
+                        _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
+                        report_github_commit_status(
+                            cfg,
+                            tracked,
+                            run_cmd=run_cmd,
+                            state_override=("error", f"Forgejo pre_merge {tracked.suite}: stalled"),
+                        )
+                        url_part = f" {tracked.html_url}" if tracked.html_url else ""
+                        print(
+                            f"Forgejo pre_merge CI stalled in running state for >= {cfg.stall_timeout_sec:g}s "
+                            f"for PR #{cfg.pr_number} ({cfg.head_sha[:12]}):\n"
+                            f"  - {tracked.suite}.yml #{tracked.index_in_repo} (id={tracked.api_id}): "
+                            f"status={tracked.status}{url_part}",
+                            file=sys.stderr,
+                        )
+                        return EX_TEMPFAIL
+            else:
+                in_running = False
 
             sleep_fn(cfg.poll_interval_sec)
 
@@ -836,10 +960,20 @@ def execute_gate(
         }
         print(json.dumps(summary, ensure_ascii=False))
         return 0
+    except _GateInterrupted as exc:
+        _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
+        print(
+            f"Forgejo pre_merge CI interrupted by signal {exc.signum} for PR #{cfg.pr_number} "
+            f"({cfg.head_sha[:12]}); active runs cancelled and temp refs will be cleaned up.",
+            file=sys.stderr,
+        )
+        return EX_TEMPFAIL
     except Exception:
         _cancel_run_best_effort(cfg, tracked, run_cmd=run_cmd)
         raise
     finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
         cleanup_temp_forgejo_refs(cfg, refs=temp_refs, run_cmd=run_cmd)
 
 
@@ -901,6 +1035,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overall pre-merge gate timeout in seconds.",
     )
     parser.add_argument(
+        "--stall-timeout",
+        type=float,
+        default=float(os.environ.get("PRE_MERGE_STALL_TIMEOUT_SEC") or DEFAULT_STALL_TIMEOUT_SEC),
+        help="Seconds in running state without updated/log progress before cancelling (0 disables).",
+    )
+    parser.add_argument(
+        "--runner",
+        default=os.environ.get("PRE_MERGE_RUNNER") or DEFAULT_RUNNER,
+        help="Forgejo runner label passed as workflow_dispatch input (default: k3s-cpp).",
+    )
+    parser.add_argument(
         "--skip-master-health-check",
         action="store_true",
         help="Disable Forgejo master red circuit-breaker.",
@@ -940,6 +1085,8 @@ def main(argv: list[str] | None = None) -> int:
         origin_remote=str(args.origin_remote).strip(),
         poll_interval_sec=max(0.5, float(args.poll_interval)),
         timeout_sec=max(10.0, float(args.timeout)),
+        stall_timeout_sec=max(0.0, float(args.stall_timeout)),
+        runner=str(args.runner).strip(),
         check_master_health=not bool(args.skip_master_health_check),
         allow_red_master=bool(args.allow_red_master),
         report_github_status=bool(args.report_github_status),

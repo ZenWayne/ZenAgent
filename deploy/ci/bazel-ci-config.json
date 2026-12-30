@@ -8,7 +8,6 @@
   "download_connect_timeout_ms": 30000,
   "download_read_timeout_ms": 120000,
   "startup_options": [
-    "--batch",
     "--nosystem_rc",
     "--nohome_rc",
     "--host_jvm_args=-Xmx1g",
@@ -22,7 +21,7 @@
   "test_options": [
     "--jobs=2",
     "--local_resources=memory=2048",
-    "--local_test_jobs=1",
+    "--local_test_jobs=4",
     "--nocache_test_results",
     "--modify_execution_info=^TestRunner$=+no-cache",
     "--runs_per_test=1",
