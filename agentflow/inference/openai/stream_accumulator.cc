@@ -6,6 +6,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agentflow/core/json_text.h"
+
 namespace agentflow::openai {
 namespace {
 using json = nlohmann::json;
@@ -17,55 +19,56 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
   // Read usage BEFORE the choices guard: the include_usage frame carries an
   // empty choices array, which that guard rejects. Type-checked per field so
   // a null/wrong-typed usage is ignored, not a crash.
-  if (f.is_object() && model_.empty() && f.contains("model") && f["model"].is_string()) {
-    model_ = f["model"].get<std::string>();
-  }
-  if (f.is_object() && f.contains("usage") && f["usage"].is_object()) {
-    const json& u = f["usage"];
-    if (u.contains("prompt_tokens") && ValidTokenCount(u["prompt_tokens"])) {
-      usage_.input_tokens = u["prompt_tokens"].get<long long>();
+  if (model_.empty()) {
+    if (auto model = JsonStringOpt(f, "model")) {
+      model_.assign(*model);
     }
-    if (auto output = OutputTokenCount(u, provider_)) {
+  }
+  if (const json* u = JsonObjectPtr(f, "usage")) {
+    if (const auto prompt = JsonInt64Opt(*u, "prompt_tokens");
+        prompt && *prompt >= 0) {
+      usage_.input_tokens = *prompt;
+    }
+    if (auto output = OutputTokenCount(*u, provider_)) {
       usage_.output_tokens = *output;
     }
-    if (auto cached = CachedInputTokenCount(u, provider_)) {
+    if (auto cached = CachedInputTokenCount(*u, provider_)) {
       usage_.cached_input_tokens = *cached;
     }
   }
-  if (!f.contains("choices") || !f["choices"].is_array() ||
-      f["choices"].empty()) {
+  const json* choices = JsonArrayPtr(f, "choices");
+  if (choices == nullptr || choices->empty()) {
     return {};
   }
-  const json& choice = f["choices"][0];
+  const json& choice = (*choices)[0];
   if (!choice.is_object()) return {};
 
   // finish_reason hangs off the CHOICE, not the delta, and the chunk carrying
   // it usually has an empty delta -- or, from some providers, no delta key at
   // all. Read it BEFORE the delta guard below, or that guard swallows it.
-  // is_string() also screens out the null every non-final chunk sends.
-  if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
-    finish_reason_ = choice["finish_reason"].get<std::string>();
+  // JsonStringOpt also screens out the null every non-final chunk sends.
+  if (auto finish_reason = JsonStringOpt(choice, "finish_reason")) {
+    finish_reason_.assign(*finish_reason);
   }
 
-  if (!choice.contains("delta") || !choice["delta"].is_object()) return {};
-  const json& delta = choice["delta"];
+  const json* delta = JsonObjectPtr(choice, "delta");
+  if (delta == nullptr) return {};
 
   std::string text_delta;
-  if (delta.contains("content") && delta["content"].is_string()) {
-    text_delta = delta["content"].get<std::string>();
-    text_.append(text_delta);
+  if (auto content = JsonStringOpt(*delta, "content")) {
+    text_delta.assign(*content);
+    text_.append(*content);
   }
 
   // Thinking mode: reasoning_content arrives as its own delta field, parallel
   // to content. Accumulate it so the canonical assistant message can carry it
   // back — DeepSeek rejects a follow-up request (with tools) that drops it.
-  if (delta.contains("reasoning_content") &&
-      delta["reasoning_content"].is_string()) {
-    reasoning_.append(delta["reasoning_content"].get<std::string>());
+  if (auto reasoning = JsonStringOpt(*delta, "reasoning_content")) {
+    reasoning_.append(*reasoning);
   }
 
-  if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-    for (const auto& tc : delta["tool_calls"]) {
+  if (const json* tool_calls = JsonArrayPtr(*delta, "tool_calls")) {
+    for (const auto& tc : *tool_calls) {
       // Guard: an element of tool_calls that is not an object (stray
       // number/string/null from a malformed frame) would make
       // tc.value() throw type_error.306 — skip it instead of crashing.
@@ -80,25 +83,27 @@ std::string StreamAccumulator::Feed(std::string_view frame_json) {
       // that collides the junk with a genuine index-0 call, overwriting its
       // id and name and concatenating its arguments into invalid JSON. A
       // malformed frame must never corrupt a valid tool call.
-      if (tc.contains("index") && !tc["index"].is_number_integer()) continue;
-      const int index = tc.contains("index") ? tc["index"].get<int>() : 0;
+      int index = 0;
+      if (const json* idx_field = JsonField(tc, "index")) {
+        if (!idx_field->is_number_integer()) continue;
+        index = idx_field->get<int>();
+      }
       PartialCall& call = calls_[index];
       if (auto metadata = ReadToolHistoryMetadata(family_, tc); !metadata.is_null()) {
         call.history_metadata = std::move(metadata);
       }
       // id and name appear only in this index's FIRST frame; never overwrite
       // them with a later frame's absent value.
-      if (tc.contains("id") && tc["id"].is_string()) {
-        call.id = tc["id"].get<std::string>();
+      if (auto id = JsonStringOpt(tc, "id")) {
+        call.id.assign(*id);
       }
-      if (tc.contains("function") && tc["function"].is_object()) {
-        const json& fn = tc["function"];
-        if (fn.contains("name") && fn["name"].is_string()) {
-          call.name = fn["name"].get<std::string>();
+      if (const json* fn = JsonObjectPtr(tc, "function")) {
+        if (auto name = JsonStringOpt(*fn, "name")) {
+          call.name.assign(*name);
         }
-        if (fn.contains("arguments") && fn["arguments"].is_string()) {
+        if (auto args = JsonStringOpt(*fn, "arguments")) {
           // Fragment — append, never replace.
-          call.arguments.append(fn["arguments"].get<std::string>());
+          call.arguments.append(*args);
         }
       }
     }

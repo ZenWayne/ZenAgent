@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agentflow/core/json_text.h"
+
 namespace agentflow::openai {
 
 // Selected by the host's provider configuration, never inferred from a model.
@@ -33,19 +35,19 @@ inline bool ValidTokenCount(const nlohmann::json& count) {
 
 inline std::optional<long long> OutputTokenCount(
     const nlohmann::json& usage, UsageProvider provider) {
-  if (!usage.contains("completion_tokens") ||
-      !ValidTokenCount(usage["completion_tokens"])) return std::nullopt;
+  const auto completion_opt = JsonInt64Opt(usage, "completion_tokens");
+  if (!completion_opt || *completion_opt < 0) return std::nullopt;
 
-  const auto completion = usage["completion_tokens"].get<long long>();
+  const long long completion = *completion_opt;
   switch (provider) {
     case UsageProvider::kGoogle: {
       // Vertex's completion count excludes thinking tokens.
-      if (!usage.contains("completion_tokens_details") ||
-          !usage["completion_tokens_details"].is_object()) return completion;
-      const auto& details = usage["completion_tokens_details"];
-      if (!details.contains("reasoning_tokens") ||
-          !ValidTokenCount(details["reasoning_tokens"])) return completion;
-      const auto thinking = details["reasoning_tokens"].get<long long>();
+      const nlohmann::json* details =
+          JsonObjectPtr(usage, "completion_tokens_details");
+      if (details == nullptr) return completion;
+      const auto thinking_opt = JsonInt64Opt(*details, "reasoning_tokens");
+      if (!thinking_opt || *thinking_opt < 0) return completion;
+      const long long thinking = *thinking_opt;
       if (thinking > std::numeric_limits<long long>::max() - completion)
         return completion;
       return completion + thinking;
@@ -70,24 +72,18 @@ inline std::optional<long long> CachedInputTokenCount(
   if (!usage.is_object()) return std::nullopt;
 
   auto read_openai_cached = [&]() -> std::optional<long long> {
-    if (!usage.contains("prompt_tokens_details") ||
-        !usage["prompt_tokens_details"].is_object()) {
-      return std::nullopt;
-    }
-    const auto& details = usage["prompt_tokens_details"];
-    if (!details.contains("cached_tokens") ||
-        !ValidTokenCount(details["cached_tokens"])) {
-      return std::nullopt;
-    }
-    return details["cached_tokens"].get<long long>();
+    const nlohmann::json* details =
+        JsonObjectPtr(usage, "prompt_tokens_details");
+    if (details == nullptr) return std::nullopt;
+    const auto cached = JsonInt64Opt(*details, "cached_tokens");
+    if (!cached || *cached < 0) return std::nullopt;
+    return static_cast<long long>(*cached);
   };
 
   auto read_deepseek_cached = [&]() -> std::optional<long long> {
-    if (!usage.contains("prompt_cache_hit_tokens") ||
-        !ValidTokenCount(usage["prompt_cache_hit_tokens"])) {
-      return std::nullopt;
-    }
-    return usage["prompt_cache_hit_tokens"].get<long long>();
+    const auto cached = JsonInt64Opt(usage, "prompt_cache_hit_tokens");
+    if (!cached || *cached < 0) return std::nullopt;
+    return static_cast<long long>(*cached);
   };
 
   if (provider == UsageProvider::kDeepSeek) {
@@ -103,9 +99,9 @@ inline TokenUsage ParseTokenUsage(
     UsageProvider provider = UsageProvider::kOpenAi) {
   TokenUsage out;
   if (!usage.is_object()) return out;
-  if (usage.contains("prompt_tokens") &&
-      ValidTokenCount(usage["prompt_tokens"])) {
-    out.input_tokens = usage["prompt_tokens"].get<long long>();
+  if (const auto prompt = JsonInt64Opt(usage, "prompt_tokens");
+      prompt && *prompt >= 0) {
+    out.input_tokens = *prompt;
   }
   if (auto output = OutputTokenCount(usage, provider)) {
     out.output_tokens = *output;
