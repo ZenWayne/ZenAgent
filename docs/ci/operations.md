@@ -64,6 +64,7 @@ fj workflow run quality.yml \
 2. **Baton Merge Queue 合并前门禁**：PR 合入前由宿主机 Baton 调用 `./scripts/ops/pre-merge-gate.sh`（底层委托 `python3 deploy/ci/pre_merge_gate.py`）：
    - 主干红灯熔断：当 Forgejo `master` 最新提交状态为失败/取消时阻断非修复 PR（返回码 `2`），给 PR 添加 `ci-fix` 或 `hotfix` 标签（或传入 `--allow-red-master`）可放行；
    - 纯非业务改动在干净 worktree 或临时 detached worktree 中校验精确 `BATON_HEAD_SHA`（`git diff --check` + Markdown 相对链接检查）通过后秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `quality.yml`（默认 `runner=k3s-cpp`、`classification_mode=scoped`），通过后推送 `refs/ci-verified/quality/<tree_sha>` 实现主干同树去重；
+   - 合成合并树预检与批次叠合：支持 `--synthetic-merge`（`$BATON_SYNTHETIC_MERGE`）、`--target-base-sha`（`$BATON_TARGET_BASE_SHA`）与 `--batch-head-shas`（`$BATON_BATCH_HEAD_SHAS`），在不触碰工作树的前提下通过 `git merge-tree --write-tree` + `git commit-tree` 依次合成 `S_1..S_k` / `T_1..T_k`，遇到冲突时区分 `conflicted_with_base` 输出结构化 JSON 并以退出码 `3` 秒级退出；验证通过后向 Forgejo 推送累计 `refs/ci-verified/quality/<T_i>`；
    - 信号与停滞回收：拦截 `SIGTERM`/`SIGINT` 主动取消在途 Forgejo run 并清理临时 `refs/pre-merge/*`；`running` 状态停滞超过 `300s`（结合 `updated` 与 `fj run logs` 指纹）或观测到外部取消时统一返回 `75`（`EX_TEMPFAIL`）供 Baton 退避重试。
 3. **主干失败自动建单**：`master` push 失败后 `report` job 调用 `deploy/ci/report_ci_issue.py` 创建/更新带 `ci-failure` 标签的脱敏 GitHub Issue，后续转绿自动关闭（忽略 `cancelled`）。需在 Forgejo 仓库配置 Secret：`GH_ISSUE_TOKEN`。
 4. **宿主机 Baton 配置（`~/.config/baton/config.yaml` 与 `runner.yaml`）**：
