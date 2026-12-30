@@ -139,6 +139,7 @@ cc_test(
         "//agentflow/tools",
         "//proto:agentflow_proto",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@asio",
         "@googletest//:gtest",
         "@googletest//:gtest_main",

@@ -78,6 +78,7 @@ class McpStdioTransport
 
   std::deque<std::string> write_queue_;
   bool write_active_ = false;
+  bool shutdown_ = false;
   InboundEventHandler inbound_event_handler_;
 };
 

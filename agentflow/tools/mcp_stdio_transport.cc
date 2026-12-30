@@ -21,6 +21,7 @@
 #include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
+#include <asio/experimental/channel_error.hpp>
 #include <asio/post.hpp>
 #include <asio/read_until.hpp>
 #include <asio/use_awaitable.hpp>
@@ -41,26 +42,14 @@ void ClosePipePair(int fds[2]) {
   fds[1] = -1;
 }
 
-[[noreturn]] void ExecChildProcess(const proto::McpServerSpec& spec,
+[[noreturn]] void ExecChildProcess(const char* cmd, char* const* argv,
                                    int to_child[2], int from_child[2]) {
   ::dup2(to_child[0], STDIN_FILENO);
   ::dup2(from_child[1], STDOUT_FILENO);
   ClosePipePair(to_child);
   ClosePipePair(from_child);
 
-  std::vector<std::string> argv_storage;
-  argv_storage.push_back(spec.command_or_url());
-  for (const auto& arg : spec.args()) {
-    argv_storage.push_back(arg);
-  }
-  std::vector<char*> argv;
-  argv.reserve(argv_storage.size() + 1);
-  for (auto& s : argv_storage) {
-    argv.push_back(s.data());
-  }
-  argv.push_back(nullptr);
-
-  ::execvp(spec.command_or_url().c_str(), argv.data());
+  ::execvp(cmd, argv);
   // execvp only returns on failure. Stay strictly async-signal-safe after
   // fork() (no heap allocation or mutexes).
   static constexpr char kExecErrJson[] =
@@ -97,6 +86,20 @@ asio::awaitable<absl::Status> McpStdioTransport::Start() {
         absl::StrCat("pipe() failed: ", std::strerror(err)));
   }
 
+  // Prepare argv before fork() so the child performs zero heap allocations.
+  std::vector<std::string> argv_storage;
+  argv_storage.reserve(static_cast<std::size_t>(spec_.args_size()) + 1);
+  argv_storage.push_back(spec_.command_or_url());
+  for (const auto& arg : spec_.args()) {
+    argv_storage.push_back(arg);
+  }
+  std::vector<char*> argv;
+  argv.reserve(argv_storage.size() + 1);
+  for (auto& s : argv_storage) {
+    argv.push_back(s.data());
+  }
+  argv.push_back(nullptr);
+
   const pid_t pid = ::fork();
   if (pid < 0) {
     const int err = errno;
@@ -106,7 +109,8 @@ asio::awaitable<absl::Status> McpStdioTransport::Start() {
         absl::StrCat("fork() failed: ", std::strerror(err)));
   }
   if (pid == 0) {
-    ExecChildProcess(spec_, to_child, from_child);
+    ExecChildProcess(argv_storage[0].c_str(), argv.data(), to_child,
+                     from_child);
   }
 
   // Parent: close child's ends of the pipes and bind descriptors to io_context.
@@ -142,19 +146,22 @@ asio::awaitable<absl::StatusOr<json>> McpStdioTransport::SendRequest(
 
   // Wire cancellation to closing the per-request channel + best-effort
   // notify the server. The OnCancel callback may run on any thread (per
-  // CancelSource semantics), so post onto our io_context.
-  cancel.OnCancel([self = shared_from_this(), id, gen]() {
-    asio::post(self->io_, [self, id, gen]() {
-      if (self->generation_ != gen) return;
-      auto it = self->pending_.find(id);
-      if (it == self->pending_.end()) return;
-      auto resp_ch = std::move(it->second);
-      self->pending_.erase(it);
-      resp_ch->close();
-      self->SendNotificationNow(
-          "notifications/cancelled",
-          {{"requestId", id}, {"reason", "client cancelled"}});
-    });
+  // CancelSource semantics), so post onto our io_context. Scoped registration
+  // prevents completed calls from pinning the transport on a shared token.
+  auto cancel_reg = cancel.OnCancelScoped([weak = weak_from_this(), id, gen]() {
+    if (auto self = weak.lock()) {
+      asio::post(self->io_, [self, id, gen]() {
+        if (self->generation_ != gen) return;
+        auto it = self->pending_.find(id);
+        if (it == self->pending_.end()) return;
+        auto resp_ch = std::move(it->second);
+        self->pending_.erase(it);
+        resp_ch->close();
+        self->SendNotificationNow(
+            "notifications/cancelled",
+            {{"requestId", id}, {"reason", "client cancelled"}});
+      });
+    }
   });
 
   json msg = {
@@ -167,8 +174,14 @@ asio::awaitable<absl::StatusOr<json>> McpStdioTransport::SendRequest(
 
   auto [ec, payload] =
       co_await ch->async_receive(asio::as_tuple(asio::use_awaitable));
+  cancel_reg.Reset();
   if (ec) {
-    if (ec == asio::error::operation_aborted) {
+    if (generation_ == gen) {
+      pending_.erase(id);
+    }
+    if (ec == asio::error::operation_aborted ||
+        ec == asio::experimental::error::channel_cancelled ||
+        cancel.IsCancelled() || shutdown_) {
       co_return absl::CancelledError("MCP call cancelled");
     }
     co_return absl::UnavailableError(
@@ -199,7 +212,8 @@ void McpStdioTransport::SetInboundEventHandler(InboundEventHandler handler) {
   inbound_event_handler_ = std::move(handler);
 }
 
-void McpStdioTransport::Shutdown(bool /*permanent*/) {
+void McpStdioTransport::Shutdown(bool permanent) {
+  if (permanent) shutdown_ = true;
   ++generation_;
   if (child_in_) {
     child_in_->close();
