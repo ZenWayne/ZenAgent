@@ -127,7 +127,8 @@ asio::awaitable<DecisionBranchOutcome> RunDecisionBranch(
   DecisionBranchOutcome outcome;
 
   CandidateRecallBatchResult recall_batch;
-  if (HasValidDecisionInput(request.decision_input)) {
+  if (config.decision_backend != nullptr &&
+      HasValidDecisionInput(request.decision_input)) {
     recall_batch = co_await RecallAsyncCandidates(
         config.warmup_rules, request.decision_input, request.state,
         request.turn_id, branch_cancel);
