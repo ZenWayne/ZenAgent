@@ -26,6 +26,8 @@ ARG BAZEL_VERSION=8.4.2
 # https://releases.bazel.build/8.4.2/release/bazel-8.4.2-linux-x86_64.sha256
 ARG BAZEL_SHA256=4dc8e99dfa802e252dac176d08201fd15c542ae78c448c8a89974b6f387c282c
 
+ARG UBUNTU_MIRROR=https://mirrors.tencent.com/ubuntu
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 # git: git_override of protobuf + submodule-aware worktrees
@@ -36,8 +38,36 @@ ENV DEBIAN_FRONTEND=noninteractive
 # lcov: LCOV coverage report combining for Bazel coverage runs (pipeline-standard §4)
 # openjdk-21: //agentflow/jni has Kotlin targets; @local_jdk resolves the
 #   system JDK, and without one analysis fails before any C++ compile
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+# Note: ubuntu:24.04 ships without ca-certificates, and mirrors.tencent.com
+# redirects HTTP to HTTPS. Bootstrap ca-certificates first (APT still verifies
+# packages via ubuntu-archive-keyring.gpg), then run full TLS-verified install.
+RUN set -eu \
+    && mirror_host=$(printf '%s' "${UBUNTU_MIRROR}" | sed -nE 's|^https?://([A-Za-z0-9._-]+)(:[0-9]+)?(/[^[:space:]|&\\]*)?$|\1|p') \
+    && { [ -n "${mirror_host}" ] || { echo "invalid UBUNTU_MIRROR: ${UBUNTU_MIRROR}" >&2; exit 1; }; } \
+    && for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then \
+            sed -i -E \
+                -e "s|^URIs:.*|URIs: ${UBUNTU_MIRROR}|g" \
+                -e "s|https?://[^[:space:]]*ubuntu\.com/ubuntu/?|${UBUNTU_MIRROR}|g" \
+                "$f"; \
+        fi; \
+    done \
+    && apt-get -o "Acquire::http::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Verify-Peer=false" \
+               -o "Acquire::https::Verify-Host=false" \
+               update \
+    && apt-get -o "Acquire::http::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Verify-Peer=false" \
+               -o "Acquire::https::Verify-Host=false" \
+               install -y --no-install-recommends ca-certificates \
+    && apt-get -o "Acquire::http::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Proxy::${mirror_host}=DIRECT" \
+               update \
+    && apt-get -o "Acquire::http::Proxy::${mirror_host}=DIRECT" \
+               -o "Acquire::https::Proxy::${mirror_host}=DIRECT" \
+               install -y --no-install-recommends \
         bash binutils ca-certificates curl file g++ gcc git lcov libc6-dev make \
         openjdk-21-jdk-headless patch python3 tini tzdata unzip xz-utils zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
