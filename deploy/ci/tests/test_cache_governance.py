@@ -76,7 +76,7 @@ class CacheGovernanceTest(unittest.TestCase):
             os.utime(old_f, (1000, 1000))
             os.utime(new_f, (2000, 2000))
 
-            # At 86% >= 80% warn_percent, 2 MiB quota halves to 1 MiB -> old_f evicted.
+            # At 86% >= 80% warn_percent with floor disabled, 2 MiB quota halves to 1 MiB -> old_f evicted.
             with mock.patch.object(cg, "disk_usage_stats", return_value=(86, 32)):
                 res_pruned = cg.evaluate_cache_and_watermark(
                     workspace=ws,
@@ -84,10 +84,50 @@ class CacheGovernanceTest(unittest.TestCase):
                     bazel_version="8.4.2",
                     repo_cache_dir=str(repo_cache),
                     repo_cache_max_mib=2,
+                    repo_cache_warn_floor_mib=0,
                 )
             self.assertEqual(res_pruned["pruned_files"], 1)
             self.assertFalse(old_f.exists())
             self.assertTrue(new_f.exists())
+
+    def test_warn_watermark_preserves_active_working_set_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            scratch = Path(tmp) / "scratch"
+            repo_cache = Path(tmp) / "mount" / "bazel-repo-cache"
+            ws.mkdir()
+            scratch.mkdir()
+            repo_cache.mkdir(parents=True)
+
+            recorded_targets: list[int] = []
+
+            def fake_prune(cache_root: Path, target_max_bytes: int) -> tuple[int, int]:
+                recorded_targets.append(target_max_bytes)
+                return 0, 0
+
+            with (
+                mock.patch.object(cg, "disk_usage_stats", return_value=(83, 32)),
+                mock.patch.object(cg, "prune_lru_cache", side_effect=fake_prune),
+            ):
+                res_3072 = cg.evaluate_cache_and_watermark(
+                    workspace=ws,
+                    scratch=scratch,
+                    bazel_version="8.4.2",
+                    repo_cache_dir=str(repo_cache),
+                    repo_cache_max_mib=3072,
+                )
+                res_2048 = cg.evaluate_cache_and_watermark(
+                    workspace=ws,
+                    scratch=scratch,
+                    bazel_version="8.4.2",
+                    repo_cache_dir=str(repo_cache),
+                    repo_cache_max_mib=2048,
+                )
+
+            self.assertTrue(res_3072["preflight_ok"])
+            self.assertTrue(res_2048["preflight_ok"])
+            expected_floor = 1792 * 1024 * 1024
+            self.assertEqual(recorded_targets, [expected_floor, expected_floor])
 
     def test_lru_pruning_evicts_oldest_files_first(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

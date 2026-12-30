@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Prepared ordinary-CI runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
+        description: 'Prepared C++ CI runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
         type: string
-        default: k3s-local
+        default: k3s-cpp
       source_ref:
         description: 'Source ref to verify; use a full SHA already synced to Forgejo'
         type: string
@@ -27,7 +27,7 @@ on:
         type: string
         required: false
       classification_mode:
-        description: 'Change classification mode for workflow_dispatch (conservative runs full CI; scoped classifies comparison_base..HEAD)'
+        description: 'Change classification mode for workflow_dispatch (conservative runs full CI; scoped classifies comparison_base..HEAD and enables rdeps selection)'
         type: choice
         default: conservative
         options: [conservative, scoped]
@@ -43,10 +43,11 @@ concurrency:
   group: zenagent-quality-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || (github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number || github.ref) || 'push-master') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  classify:
-    name: CI contracts & classification
-    runs-on: ${{ inputs.runner || 'k3s-local' }}
-    timeout-minutes: 10
+  quality:
+    name: quality
+    enable-openid-connect: true
+    runs-on: ${{ inputs.runner || 'k3s-cpp' }}
+    timeout-minutes: 45
     outputs:
       premerge_verified: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
       skip_all: ${{ steps.classify.outputs.skip_all || 'false' }}
@@ -57,12 +58,26 @@ jobs:
     env:
       CI: 'true'
       GIT_TERMINAL_PROMPT: '0'
+      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || 'registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
+      CI_DEPS_CACHE_PVC: ${{ vars.CI_DEPS_CACHE_PVC || 'vm-ci-deps-cache' }}
+      CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
+      CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
+      CI_ZEN_CACHE_CAPTURE: ${{ vars.CI_ZEN_CACHE_CAPTURE || '1' }}
+      SCOPE: ${{ inputs.scope || 'all' }}
       CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.pull_request.base.sha || github.event.before || '' }}
+      CI_CLASSIFICATION_MODE: ${{ inputs.classification_mode || 'conservative' }}
+      CI_TARGET_SELECTION_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.classification_mode == 'scoped' && 'scoped' || 'full' }}
+      CI_DIFF_COVERAGE_MODE: ${{ vars.CI_DIFF_COVERAGE_MODE || 'warn' }}
+      CI_DIFF_COVERAGE_THRESHOLD: ${{ vars.CI_DIFF_COVERAGE_THRESHOLD || '70.0' }}
+      CI_WITH_DIFF_COVERAGE: ${{ (inputs.with_diff_coverage == true || vars.CI_ENABLE_DIFF_COVERAGE == 'true') && 'true' || 'false' }}
+      # Compilation happens only inside an isolated, disposable K3s Job
+      # launched by deploy/ci/k3s_ci_job.py using CI_IMAGE. Disk and memory
+      # floors live in deploy/ci/bazel-ci-config.json.
     steps:
-      # Plain git clone instead of actions/checkout: this repository carries
+      # Plain shallow git clone instead of actions/checkout: this repository carries
       # gitlinks (edge-agent-workspace, rig) that cause actions/checkout's
       # submodule handling to fail. CI needs no submodule at all.
-      - name: Clone source at the requested revision
+      - name: Shallow clone source at the requested revision
         env:
           GH_TOKEN: ${{ github.token }}
           SERVER_URL: ${{ github.server_url }}
@@ -74,9 +89,9 @@ jobs:
           AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::${AUTH_B64}"
           git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
+              clone --quiet --no-tags --depth=1 "$SERVER_URL/$REPOSITORY.git" source
           git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              fetch --quiet --no-tags origin "$SOURCE_REF"
+              fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
 
@@ -152,8 +167,32 @@ jobs:
             python3 -m unittest discover -s deploy/ci/tests -p 'test_*.py' -v
           } 2>&1 | tee "$RESULTS_DIR/ci.log"
 
-      - name: Write identity for short-circuited or quality-only run
-        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
+      - name: Locked Bazel build and unit tests in isolated K3s Job
+        if: steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true' && steps.classify.outputs.run_verify == 'true'
+        env:
+          FORGEJO_FETCH_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          # Archive static-check log so k3s_ci_job.py starts with a clean
+          # results/ci.log path and never leaves stale passing static-check logs
+          # shadowing a K3s Job failure or crash.
+          mv -f results/ci.log results/static-checks.log 2>/dev/null || true
+          rc=0
+          python3 source/deploy/ci/k3s_ci_job.py \
+            --mode quality \
+            --scope "$SCOPE" \
+            --source source \
+            --output results \
+            --image "$CI_IMAGE" 2>&1 | tee results/k3s-runner.log || rc=$?
+          if [[ ! -s results/ci.log && -s results/k3s-runner.log ]]; then
+            cp -f results/k3s-runner.log results/ci.log
+          fi
+          exit "$rc"
+
+      - name: Write identity for short-circuited, quality-only, or early-failed run
+        if: always()
         env:
           PREMERGE_VERIFIED: ${{ steps.premerge.outputs.premerge_verified || 'false' }}
           SKIP_ALL: ${{ steps.classify.outputs.skip_all || 'false' }}
@@ -162,6 +201,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
+          if [[ -f results/identity.json ]]; then
+            exit 0
+          fi
           source_sha=$(git -C source rev-parse HEAD 2>/dev/null || echo unknown)
           args=(
             --output results/identity.json
@@ -176,91 +218,6 @@ jobs:
           fi
           python3 source/deploy/ci/write_identity.py "${args[@]}"
 
-      - name: Retain quality or short-circuit log
-        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
-        uses: actions/upload-artifact@v3
-        with:
-          name: ci-log
-          path: results/ci.log
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Retain quality or short-circuit identity
-        if: always() && (failure() || steps.premerge.outputs.premerge_verified == 'true' || steps.classify.outputs.skip_all == 'true' || steps.classify.outputs.run_verify != 'true')
-        uses: actions/upload-artifact@v3
-        with:
-          name: ci-source-identity
-          path: results/identity.json
-          retention-days: 7
-          if-no-files-found: warn
-
-  verify:
-    name: Build and test
-    enable-openid-connect: true
-    needs: classify
-    if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_all != 'true' && needs.classify.outputs.run_verify == 'true'
-    runs-on: ${{ inputs.runner || 'k3s-local' }}
-    timeout-minutes: 45
-    env:
-      CI: 'true'
-      CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || 'registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
-      CI_DEPS_CACHE_PVC: ${{ vars.CI_DEPS_CACHE_PVC || 'vm-ci-deps-cache' }}
-      CI_ZEN_CACHE_ORIGIN: ${{ vars.CI_ZEN_CACHE_ORIGIN || '' }}
-      CI_ZEN_CACHE_CA_B64: ${{ vars.CI_ZEN_CACHE_CA_B64 || '' }}
-      CI_ZEN_CACHE_CAPTURE: ${{ vars.CI_ZEN_CACHE_CAPTURE || '1' }}
-      GIT_TERMINAL_PROMPT: '0'
-      SCOPE: ${{ inputs.scope || 'all' }}
-      CI_COMPARISON_BASE: ${{ inputs.comparison_base || github.event.pull_request.base.sha || github.event.before || '' }}
-      CI_DIFF_COVERAGE_MODE: ${{ vars.CI_DIFF_COVERAGE_MODE || 'warn' }}
-      CI_DIFF_COVERAGE_THRESHOLD: ${{ vars.CI_DIFF_COVERAGE_THRESHOLD || '70.0' }}
-      CI_WITH_DIFF_COVERAGE: ${{ (inputs.with_diff_coverage == true || vars.CI_ENABLE_DIFF_COVERAGE == 'true') && 'true' || 'false' }}
-      # Compilation happens only inside an isolated, disposable K3s Job
-      # launched by deploy/ci/k3s_ci_job.py using CI_IMAGE. Disk and memory
-      # floors live in deploy/ci/bazel-ci-config.json.
-    steps:
-      - name: Clone source at the requested revision
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SERVER_URL: ${{ github.server_url }}
-          REPOSITORY: ${{ github.repository }}
-          SOURCE_REF: ${{ inputs.source_ref || github.sha }}
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory '*'
-          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          echo "::add-mask::${AUTH_B64}"
-          git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
-          git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              fetch --quiet --no-tags origin "$SOURCE_REF"
-          git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
-          git -C source log -1 --format='source_sha=%H %s'
-
-      - name: Fetch comparison base commit for diff coverage
-        if: env.CI_WITH_DIFF_COVERAGE == 'true' && env.CI_DIFF_COVERAGE_MODE != 'off' && (env.SCOPE == 'all' || env.SCOPE == 'test') && env.CI_COMPARISON_BASE != '' && env.CI_COMPARISON_BASE != '0000000000000000000000000000000000000000'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
-          echo "::add-mask::${AUTH_B64}"
-          timeout 60 git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-            fetch --quiet --no-tags --depth=1 -- origin "$CI_COMPARISON_BASE" || true
-
-      - name: Locked Bazel build and unit tests in isolated K3s Job
-        env:
-          FORGEJO_FETCH_TOKEN: ${{ github.token }}
-          FORGEJO_SERVER_URL: ${{ github.server_url }}
-        run: |
-          set -euo pipefail
-          mkdir -p results
-          python3 source/deploy/ci/k3s_ci_job.py \
-            --mode quality \
-            --scope "$SCOPE" \
-            --source source \
-            --output results \
-            --image "$CI_IMAGE"
-
       - name: Retain check log
         if: always()
         uses: actions/upload-artifact@v3
@@ -269,6 +226,7 @@ jobs:
           path: results/ci.log
           retention-days: 7
           if-no-files-found: warn
+
       - name: Retain resolved source identity
         if: always()
         uses: actions/upload-artifact@v3
@@ -277,8 +235,9 @@ jobs:
           path: results/identity.json
           retention-days: 7
           if-no-files-found: warn
+
       - name: Retain Bazel evidence
-        if: always()
+        if: always() && steps.premerge.outputs.premerge_verified != 'true' && steps.classify.outputs.skip_all != 'true' && steps.classify.outputs.run_verify == 'true'
         uses: actions/upload-artifact@v3
         with:
           name: ci-bazel-evidence
@@ -289,6 +248,7 @@ jobs:
             results/build-cache-report.json
             results/test-cache-report.json
             results/test-report.json
+            results/target-selection.json
             results/phase-metrics.jsonl
             results/testlogs/
             results/diff-coverage.json
@@ -296,44 +256,11 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  quality:
-    name: quality
-    needs: [classify, verify]
-    if: always() && !cancelled() && needs.classify.result != 'cancelled' && needs.verify.result != 'cancelled'
-    runs-on: ${{ inputs.runner || 'k3s-local' }}
-    timeout-minutes: 5
-    env:
-      CI: 'true'
-      GIT_TERMINAL_PROMPT: '0'
-      CLASSIFY_RESULT: ${{ needs.classify.result }}
-      VERIFY_RESULT: ${{ needs.verify.result }}
-      PREMERGE_VERIFIED: ${{ needs.classify.outputs.premerge_verified || 'false' }}
-      SKIP_ALL: ${{ needs.classify.outputs.skip_all || 'false' }}
-      RUN_VERIFY: ${{ needs.classify.outputs.run_verify || 'true' }}
-      REASON: ${{ needs.classify.outputs.reason || '' }}
-    steps:
-      - name: Aggregate required quality gate
-        run: |
-          set -euo pipefail
-          echo "quality gate: classify=$CLASSIFY_RESULT verify=$VERIFY_RESULT premerge_verified=$PREMERGE_VERIFIED skip_all=$SKIP_ALL run_verify=$RUN_VERIFY reason=$REASON"
-          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
-            echo "quality gate failed: classify job result is $CLASSIFY_RESULT" >&2
-            exit 1
-          fi
-          if [[ "$VERIFY_RESULT" != "success" && "$VERIFY_RESULT" != "skipped" ]]; then
-            echo "quality gate failed: verify job result is $VERIFY_RESULT" >&2
-            exit 1
-          fi
-          if [[ "$PREMERGE_VERIFIED" != "true" && "$SKIP_ALL" != "true" && "$RUN_VERIFY" == "true" && "$VERIFY_RESULT" != "success" ]]; then
-            echo "quality gate failed: verify was required (run_verify=true) but result is $VERIFY_RESULT" >&2
-            exit 1
-          fi
-
   report:
     name: Report master CI status
-    needs: [classify, verify, quality]
+    needs: [quality]
     if: always() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
-    runs-on: ${{ inputs.runner || 'k3s-local' }}
+    runs-on: ${{ inputs.runner || 'k3s-cpp' }}
     timeout-minutes: 5
     continue-on-error: true
     env:
@@ -357,7 +284,7 @@ jobs:
               fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
       - name: Download check log on failure
-        if: needs.classify.result == 'failure' || needs.verify.result == 'failure' || needs.quality.result == 'failure'
+        if: needs.quality.result == 'failure'
         continue-on-error: true
         uses: actions/download-artifact@v3
         with:
@@ -366,19 +293,17 @@ jobs:
       - name: Report master CI status to GitHub Issue
         env:
           GH_ISSUE_TOKEN: ${{ secrets.GH_ISSUE_TOKEN }}
-          CLASSIFY_RESULT: ${{ needs.classify.result }}
-          VERIFY_RESULT: ${{ needs.verify.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
-          PREMERGE_VERIFIED: ${{ needs.classify.outputs.premerge_verified || 'false' }}
+          PREMERGE_VERIFIED: ${{ needs.quality.outputs.premerge_verified || 'false' }}
+          SKIP_ALL: ${{ needs.quality.outputs.skip_all || 'false' }}
+          RUN_VERIFY: ${{ needs.quality.outputs.run_verify || 'true' }}
         run: |
           set -euo pipefail
-          if [[ "$CLASSIFY_RESULT" == "failure" || "$VERIFY_RESULT" == "failure" ]]; then
+          if [[ "$QUALITY_RESULT" == "failure" ]]; then
             overall="failure"
-          elif [[ "$CLASSIFY_RESULT" == "cancelled" || "$VERIFY_RESULT" == "cancelled" || "$QUALITY_RESULT" == "cancelled" ]]; then
+          elif [[ "$QUALITY_RESULT" == "cancelled" ]]; then
             overall="cancelled"
-          elif [[ "$QUALITY_RESULT" == "failure" ]]; then
-            overall="failure"
-          elif [[ "$VERIFY_RESULT" == "success" || "$PREMERGE_VERIFIED" == "true" ]]; then
+          elif [[ "$PREMERGE_VERIFIED" == "true" || ("$SKIP_ALL" != "true" && "$RUN_VERIFY" == "true") ]]; then
             overall="success"
           else
             # Short-circuited non-business or quality-only push: do not auto-close

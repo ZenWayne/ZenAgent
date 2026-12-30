@@ -44,6 +44,8 @@ class K3sCiJobTests(unittest.TestCase):
                 "HTTPS_PROXY": "http://192.168.10.217:10809",
                 "ACTIONS_ID_TOKEN_REQUEST_URL": "http://forgejo/oidc",
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "tok-123",
+                "CI_CLASSIFICATION_MODE": "scoped",
+                "CI_TARGET_SELECTION_MODE": "scoped",
                 "GITHUB_ACTIONS": "true",
                 "UNRELATED_SECRET": "must-not-pass",
             },
@@ -68,9 +70,12 @@ class K3sCiJobTests(unittest.TestCase):
         self.assertEqual(env_map["CI_BAZEL_REPO_CACHE_DIR"], "/ci-coordination/bazel-repo-cache")
         self.assertEqual(env_map["CI_ZEN_CACHE_ORIGIN"], kcj.DEFAULT_K3S_CACHE_ORIGIN)
         self.assertEqual(env_map["FORGEJO_ACTIONS"], "true")
+        self.assertEqual(env_map["CI_CLASSIFICATION_MODE"], "scoped")
+        self.assertEqual(env_map["CI_TARGET_SELECTION_MODE"], "scoped")
         self.assertEqual(env_map["HTTPS_PROXY"], "http://192.168.10.217:10809")
         self.assertNotIn("HTTP_PROXY", env_map)
         self.assertNotIn("UNRELATED_SECRET", env_map)
+        self.assertIn("--local_test_jobs=4", ci_task["command"][2])
 
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertEqual(vol_names, {"workspace", "transfer", "output", "ci-coordination"})
@@ -261,6 +266,44 @@ class K3sCiJobTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((out / "identity.json").is_file())
             self.assertTrue((out / "ci.log").is_file())
+            self.assertTrue(any("delete" in c and "job" in c for c in calls))
+
+    def test_run_k3s_ci_job_deletes_job_on_sigterm(self) -> None:
+        import os
+        import signal
+
+        calls: list[list[str]] = []
+
+        def fake_runner(
+            cmd: list[str],
+            *,
+            input_text: str | None = None,
+            input_bytes: bytes | None = None,
+            env: dict[str, str] | None = None,
+        ) -> subprocess.CompletedProcess[object]:
+            calls.append(cmd)
+            if "create" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="job.batch/test created\n", stderr="")
+            if "get" in cmd and "pods" in cmd:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"items": []}), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            out = Path(tmp) / "out"
+            src.mkdir()
+            (src / "README.md").write_text("hi\n", encoding="utf-8")
+            rc = kcj.run_k3s_ci_job(
+                mode="quality",
+                scope="all",
+                source_dir=src,
+                output_dir=out,
+                runner=fake_runner,
+                target=kcj.ClusterTarget(kubeconfig="/tmp/fake", context="in-cluster", in_cluster=True),
+                install_signals=True,
+            )
+            self.assertEqual(rc, 128 + signal.SIGTERM)
             self.assertTrue(any("delete" in c and "job" in c for c in calls))
 
 

@@ -32,6 +32,7 @@ BUILD_INPUT_CI_FILES: frozenset[str] = frozenset(
         "deploy/ci/Containerfile.lite",
         "deploy/ci/bazel-ci-config.json",
         "deploy/ci/bazel_remote_cache.py",
+        "deploy/ci/bazel_target_selector.py",
         "deploy/ci/cache_governance.py",
         "deploy/ci/change_classifier.py",
         "deploy/ci/check_premerge_verified.py",
