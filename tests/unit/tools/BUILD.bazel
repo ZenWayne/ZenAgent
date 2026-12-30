@@ -131,6 +131,22 @@ cc_test(
 )
 
 cc_test(
+    name = "mcp_stdio_client_test",
+    size = "small",
+    srcs = ["mcp_stdio_client_test.cc"],
+    deps = [
+        "//agentflow/core",
+        "//agentflow/tools",
+        "//proto:agentflow_proto",
+        "@abseil-cpp//absl/status",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
     name = "tavily_tools_test",
     size = "small",
     srcs = ["tavily_tools_test.cc"],
