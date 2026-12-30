@@ -79,11 +79,11 @@ long long EstimateTextTokens(std::string_view text) {
 }
 
 std::string_view RoleOf(const json& message) {
-  return JsonStringView(message, "role").value_or(std::string_view{});
+  return JsonStringView(message, "role");
 }
 
 std::string ExtractReadableContent(const json& message) {
-  const json* content = JsonFieldPtr(message, "content");
+  const json* content = JsonField(message, "content");
   if (content == nullptr) return {};
   if (content->is_string()) return content->get<std::string>();
   if (!content->is_array()) return {};
@@ -91,10 +91,9 @@ std::string ExtractReadableContent(const json& message) {
   std::string out;
   for (const auto& part : *content) {
     if (!part.is_object()) continue;
-    const std::string_view type =
-        JsonStringView(part, "type").value_or(std::string_view{});
+    const std::string_view type = JsonStringView(part, "type");
     if (type == "text") {
-      if (auto text = JsonStringView(part, "text")) {
+      if (auto text = JsonStringOpt(part, "text")) {
         if (!out.empty()) out.push_back(' ');
         out.append(*text);
       }
@@ -145,7 +144,7 @@ bool IsSyntheticUserMessage(const json& message,
     const json parsed = json::parse(trimmed, nullptr, false);
     if (parsed.is_object()) {
       for (const char* key : {"type", "event_type"}) {
-        if (auto kind_raw = JsonStringView(parsed, key)) {
+        if (auto kind_raw = JsonStringOpt(parsed, key)) {
           const std::string kind = absl::AsciiStrToLower(*kind_raw);
           if (kind == "async_event" || kind == "system_event") {
             return true;
@@ -161,24 +160,20 @@ bool IsSyntheticUserMessage(const json& message,
 
 long long EstimateMessageTokens(const json& message) {
   using compaction_internal::EstimateTextTokens;
-  using compaction_internal::JsonArrayPtr;
-  using compaction_internal::JsonFieldPtr;
-  using compaction_internal::JsonObjectPtr;
-  using compaction_internal::JsonStringView;
 
   if (!message.is_object()) return 0;
   // Base per-message framing overhead (role + structural tokens).
   long long total = 4;
 
-  if (const json* content = JsonFieldPtr(message, "content")) {
+  if (const json* content = JsonField(message, "content")) {
     if (content->is_string()) {
       total += EstimateTextTokens(content->get_ref<const std::string&>());
     } else if (content->is_array()) {
       for (const auto& part : *content) {
         if (!part.is_object()) continue;
-        if (auto text = JsonStringView(part, "text")) {
+        if (auto text = JsonStringOpt(part, "text")) {
           total += EstimateTextTokens(*text);
-        } else if (auto type = JsonStringView(part, "type")) {
+        } else if (auto type = JsonStringOpt(part, "type")) {
           if (*type == "image_ref" || *type == "image_url") {
             // Conservative placeholder budget for an inline image reference.
             total += 85;
@@ -188,24 +183,24 @@ long long EstimateMessageTokens(const json& message) {
     }
   }
 
-  if (auto reasoning = JsonStringView(message, "reasoning_content")) {
+  if (auto reasoning = JsonStringOpt(message, "reasoning_content")) {
     total += EstimateTextTokens(*reasoning);
   }
-  if (auto tool_call_id = JsonStringView(message, "tool_call_id")) {
+  if (auto tool_call_id = JsonStringOpt(message, "tool_call_id")) {
     total += EstimateTextTokens(*tool_call_id);
   }
   if (const json* tool_calls = JsonArrayPtr(message, "tool_calls")) {
     for (const auto& call : *tool_calls) {
       if (!call.is_object()) continue;
       total += 4;
-      if (auto id = JsonStringView(call, "id")) {
+      if (auto id = JsonStringOpt(call, "id")) {
         total += EstimateTextTokens(*id);
       }
       if (const json* fn = JsonObjectPtr(call, "function")) {
-        if (auto name = JsonStringView(*fn, "name")) {
+        if (auto name = JsonStringOpt(*fn, "name")) {
           total += EstimateTextTokens(*name);
         }
-        if (auto args = JsonStringView(*fn, "arguments")) {
+        if (auto args = JsonStringOpt(*fn, "arguments")) {
           total += EstimateTextTokens(*args);
         }
       }

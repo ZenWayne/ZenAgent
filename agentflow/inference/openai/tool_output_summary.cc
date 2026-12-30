@@ -63,7 +63,7 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
 
 std::string UnwrapStringField(const json& obj, const char* key, bool is_error,
                               int depth) {
-  auto v = JsonStringView(obj, key);
+  auto v = JsonStringOpt(obj, key);
   if (!v.has_value() || v->empty()) return {};
   return ExtractToolOutputSummaryText(*v, is_error, depth + 1);
 }
@@ -98,7 +98,7 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
     const json parsed = json::parse(trimmed, nullptr, false);
     if (parsed.is_object()) {
       if (is_error) {
-        if (const json* err = JsonFieldPtr(parsed, "error")) {
+        if (const json* err = JsonField(parsed, "error")) {
           if (std::string s = UnwrapJsonNode(*err, {"message"}, true, depth);
               !s.empty()) {
             return s;
@@ -115,7 +115,7 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
       if (const json* content_arr = JsonArrayPtr(parsed, "content")) {
         for (const auto& item : *content_arr) {
           if (!item.is_object()) continue;
-          const json* type_field = JsonFieldPtr(item, "type");
+          const json* type_field = JsonField(item, "type");
           const bool is_text_item =
               type_field == nullptr ||
               (type_field->is_string() && *type_field == "text");
@@ -128,7 +128,7 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
         }
       }
 
-      if (const json* sc = JsonFieldPtr(parsed, "structuredContent")) {
+      if (const json* sc = JsonField(parsed, "structuredContent")) {
         if (std::string s = UnwrapJsonNode(
                 *sc,
                 {"summary", "message", "text", "output", "result", "stdout",
@@ -148,7 +148,7 @@ std::string ExtractToolOutputSummaryText(std::string_view orig_content,
         }
       }
 
-      if (const json* data = JsonFieldPtr(parsed, "data")) {
+      if (const json* data = JsonField(parsed, "data")) {
         if (std::string s = UnwrapJsonNode(
                 *data,
                 {"summary", "message", "text", "output", "result", "status",
@@ -187,7 +187,7 @@ bool IsToolErrorContent(std::string_view text) {
   if (trimmed.front() == '{') {
     const json parsed = json::parse(trimmed, nullptr, false);
     if (parsed.is_object()) {
-      if (const json* err = JsonFieldPtr(parsed, "error")) {
+      if (const json* err = JsonField(parsed, "error")) {
         if ((err->is_string() && !err->get_ref<const std::string&>().empty()) ||
             (err->is_boolean() && err->get<bool>()) ||
             (err->is_object() && !err->empty())) {
@@ -195,13 +195,13 @@ bool IsToolErrorContent(std::string_view text) {
         }
       }
       for (const char* key : {"is_error", "isError"}) {
-        if (JsonBool(parsed, key).value_or(false)) return true;
+        if (JsonBool(parsed, key)) return true;
       }
       for (const char* key : {"ok", "success"}) {
-        if (auto v = JsonBool(parsed, key); v.has_value() && !*v) return true;
+        if (auto v = JsonBoolOpt(parsed, key); v.has_value() && !*v) return true;
       }
       for (const char* key : {"exit_code", "returncode"}) {
-        if (auto v = JsonInt64(parsed, key); v.has_value() && *v != 0) {
+        if (auto v = JsonInt64Opt(parsed, key); v.has_value() && *v != 0) {
           return true;
         }
       }
@@ -254,7 +254,7 @@ std::string ExtractToolArgPointers(std::string_view canonical_args,
   };
 
   for (std::string_view key : kCoreKeys) {
-    if (const json* v = JsonFieldPtr(parsed, key)) {
+    if (const json* v = JsonField(parsed, key)) {
       if (!try_append(key, *v)) break;
     }
   }
@@ -266,7 +266,7 @@ std::string ExtractToolArgPointers(std::string_view canonical_args,
   }
   if (count < 3) {
     for (std::string_view key : kSecondaryKeys) {
-      if (const json* v = JsonFieldPtr(parsed, key)) {
+      if (const json* v = JsonField(parsed, key)) {
         if (!try_append(key, *v)) break;
       }
     }
