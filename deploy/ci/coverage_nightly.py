@@ -256,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--summary-json", type=Path)
     parser.add_argument("--summary-md", type=Path)
     parser.add_argument("--alert-md", type=Path)
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow zero executable business lines without failing (for testing empty inputs only).",
+    )
     return parser
 
 
@@ -272,6 +277,24 @@ def main(argv: list[str] | None = None) -> int:
         "run_url": args.run_url,
         **agg,
     }
+
+    if agg["executable_lines"] == 0 and not args.allow_empty:
+        entry["regressions"] = []
+        summary_md = render_summary_md(entry, [])
+        if args.summary_json:
+            args.summary_json.parent.mkdir(parents=True, exist_ok=True)
+            args.summary_json.write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.summary_md:
+            args.summary_md.parent.mkdir(parents=True, exist_ok=True)
+            args.summary_md.write_text(summary_md, encoding="utf-8")
+        print(json.dumps(entry, ensure_ascii=False))
+        print(
+            "coverage-nightly: ERROR: zero executable business C++ lines found in LCOV report "
+            "(check Bazel --instrumentation_filter); refusing to archive empty 0.0% baseline "
+            "(pass --allow-empty to override)",
+            file=sys.stderr,
+        )
+        return 1
 
     baseline: dict[str, Any] | None = None
     if args.push_history:

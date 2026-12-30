@@ -79,6 +79,7 @@ class K3sCiJobTests(unittest.TestCase):
 
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertEqual(vol_names, {"workspace", "transfer", "output", "ci-coordination"})
+        self.assertIn("--instrumentation_filter=^//agentflow[/:]", ci_task["command"][2])
 
     def test_build_job_manifest_without_pvc_and_nightly_mode(self) -> None:
         manifest = kcj.build_job_manifest(
@@ -96,6 +97,7 @@ class K3sCiJobTests(unittest.TestCase):
         env_map = {item["name"]: item["value"] for item in ci_task["env"]}
         self.assertNotIn("CI_COORDINATION_DIR", env_map)
         self.assertIn("nightly.lcov", ci_task["command"][2])
+        self.assertIn("--instrumentation_filter=^//agentflow[/:]", ci_task["command"][2])
 
     def test_resolve_cluster_target_in_cluster(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

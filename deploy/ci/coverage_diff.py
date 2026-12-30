@@ -17,6 +17,8 @@ import sys
 from typing import Any
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_PROC_SELF_CWD_PREFIX = "/proc/self/cwd/"
+_EXECROOT_RE = re.compile(r"^(?:/(?:.*/)?|)execroot/[^/]+/")
 _CPP_EXTS = frozenset({".cc", ".cpp", ".cxx", ".c", ".h", ".hpp"})
 _EXCLUDED_SUFFIXES = ("_test.cc", "_test.cpp", ".pb.cc", ".pb.h")
 
@@ -27,6 +29,9 @@ def normalize_lcov_path(raw: str, repo_root: Path | None = None) -> str:
         prefix = str(repo_root.resolve()).replace("\\", "/").rstrip("/") + "/"
         if norm.startswith(prefix):
             norm = norm[len(prefix) :]
+    if norm.startswith(_PROC_SELF_CWD_PREFIX):
+        norm = norm[len(_PROC_SELF_CWD_PREFIX) :]
+    norm = _EXECROOT_RE.sub("", norm, count=1)
     while norm.startswith("./"):
         norm = norm[2:]
     return norm
