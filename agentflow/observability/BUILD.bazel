@@ -7,6 +7,7 @@ cc_library(
     name = "trace_context",
     hdrs = ["trace_context.h"],
     deps = [
+        "@abseil-cpp//absl/strings",
         "@nlohmann_json//:json",
     ],
 )

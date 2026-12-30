@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -82,13 +81,6 @@ std::string_view TimeoutPhaseName(TimeoutPhase phase) {
       return "none";
   }
   return "none";
-}
-
-double ElapsedMs(std::chrono::steady_clock::time_point start) {
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  return std::round(static_cast<double>(us) / 100.0) / 10.0;
 }
 
 // One request's connection. Held by shared_ptr so the cancellation hook stays
@@ -323,7 +315,7 @@ class HttpsClient::Impl {
           {{"phase", TimeoutPhaseName(phase)},
            {"host", url->host},
            {"timeout_ms", conn->timeout_for(phase).count()},
-           {"duration_ms", ElapsedMs(start_tp)}});
+           {"duration_ms", observability::ElapsedMs(start_tp)}});
     };
 
     // A cancel closes the socket, so the in-flight co_await returns an error

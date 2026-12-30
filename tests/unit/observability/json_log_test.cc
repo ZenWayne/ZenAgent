@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -86,8 +87,7 @@ TEST(JsonLogTest, TraceContextHeadersSynthesizeTraceparentAndRejectCrlf) {
 
   auto find_header = [&](std::string_view name) -> std::string {
     for (const auto& [k, v] : headers) {
-      if (RequestTraceContext::ToLowerAscii(k) ==
-          RequestTraceContext::ToLowerAscii(name)) {
+      if (absl::EqualsIgnoreCase(k, name)) {
         return v;
       }
     }
@@ -192,6 +192,20 @@ TEST(JsonLogTest, TruncateUtf8RespectsCodepointBoundaries) {
   // Must serialize cleanly as valid UTF-8 JSON without replacement chars.
   const std::string dumped = json(out).dump();
   EXPECT_FALSE(dumped.empty());
+}
+
+TEST(JsonLogTest, ElapsedMsRoundsToTenthOfMillisecond) {
+  const auto base = std::chrono::steady_clock::time_point{};
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base), 0.0);
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base + std::chrono::microseconds(49)), 0.0);
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base + std::chrono::microseconds(50)), 0.1);
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base + std::chrono::microseconds(1234)), 1.2);
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base + std::chrono::microseconds(1250)), 1.3);
+  EXPECT_DOUBLE_EQ(ElapsedMs(base, base + std::chrono::milliseconds(1000)),
+                   1000.0);
+
+  const auto before = std::chrono::steady_clock::now();
+  EXPECT_GE(ElapsedMs(before), 0.0);
 }
 
 TEST(JsonLogTest, ConcurrentLoggingIsThreadSafe) {
