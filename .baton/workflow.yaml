@@ -12,6 +12,7 @@ paths:
     worktree_dir: .worktree
     plan_dir: docs/superpowers/specs
     review_reports_dir: test-results/reviews
+    dev_rules: docs/dev-rules/README.md
     ci_docs: docs/ci/README.md
 commands:
     execution_policy: forgejo-ci-only
