@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "proxy-bazelrc.sh"
+CI_DIR = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = CI_DIR / "proxy-bazelrc.sh"
+CHECKS_PATH = CI_DIR / "checks.sh"
+sys.path.insert(0, str(CI_DIR))
+import k3s_ci_job as kcj
 
 EXPECTED_NON_PROXY_HOSTS: tuple[str, ...] = (
     "localhost",
@@ -102,6 +108,34 @@ class ProxyBazelrcTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("unsupported proxy form", res.stderr)
+
+    def test_direct_mirror_domains_stay_aligned_across_ci_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "proxy.bazelrc"
+            res = subprocess.run(
+                ["bash", str(SCRIPT_PATH), str(out)],
+                env=self._clean_env({"HTTPS_PROXY": "http://host.containers.internal:10809"}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            non_proxy_prefix = "startup --host_jvm_args=-Dhttp.nonProxyHosts="
+            non_proxy_line = next(
+                line for line in out.read_text(encoding="utf-8").splitlines() if line.startswith(non_proxy_prefix)
+            )
+            jvm_hosts = set(non_proxy_line[len(non_proxy_prefix) :].split("|"))
+
+        checks_text = CHECKS_PATH.read_text(encoding="utf-8")
+        match = re.search(r'^append_no_proxy\s+"([^"]+)"', checks_text, re.MULTILINE)
+        self.assertIsNotNone(match, "checks.sh must invoke append_no_proxy with default direct domains")
+        assert match is not None
+        checks_hosts = set(match.group(1).split(","))
+
+        for domain in kcj.DIRECT_NO_PROXY_DOMAINS:
+            self.assertIn(domain, checks_hosts, f"checks.sh missing {domain}")
+            jvm_pattern = f"*{domain}" if domain.startswith(".") else domain
+            self.assertIn(jvm_pattern, jvm_hosts, f"proxy-bazelrc.sh missing {jvm_pattern}")
 
 
 if __name__ == "__main__":

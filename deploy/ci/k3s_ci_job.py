@@ -288,7 +288,6 @@ def _merge_no_proxy(existing: str, extra: tuple[str, ...] = DEFAULT_NO_PROXY_ENT
 
 
 def _quality_task_script(scope: str) -> str:
-    default_no_proxy = ",".join(DEFAULT_NO_PROXY_ENTRIES)
     return (
         "set -euo pipefail\n"
         "trap 'touch /transfer/task-done' EXIT\n"
@@ -306,8 +305,6 @@ def _quality_task_script(scope: str) -> str:
         '  if [[ -f "$CI_SCRATCH/bazel-remote-cache.rc" ]]; then\n'
         '    rc_extra=("--bazelrc=$CI_SCRATCH/bazel-remote-cache.rc")\n'
         "  fi\n"
-        f'  export NO_PROXY="${{NO_PROXY:+${{NO_PROXY}},}}{default_no_proxy}"\n'
-        f'  export no_proxy="${{no_proxy:+${{no_proxy}},}}{default_no_proxy}"\n'
         "  unset FORGEJO_FETCH_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64\n"
         "  bazel --batch --nosystem_rc --nohome_rc \\\n"
         '    --output_user_root="$CI_SCRATCH/bazel" \\\n'
@@ -335,7 +332,6 @@ def _quality_task_script(scope: str) -> str:
 
 
 def _nightly_coverage_task_script() -> str:
-    default_no_proxy = ",".join(DEFAULT_NO_PROXY_ENTRIES)
     return (
         "set -euo pipefail\n"
         "trap 'touch /transfer/task-done' EXIT\n"
@@ -358,8 +354,6 @@ def _nightly_coverage_task_script() -> str:
         '  --bazelrc-out "$CI_SCRATCH/remote-cache.bazelrc" \\\n'
         "  --status-out /ci-output/remote-cache-status.json >/dev/null\n"
         "unset FORGEJO_FETCH_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64\n"
-        f'export NO_PROXY="${{NO_PROXY:+${{NO_PROXY}},}}{default_no_proxy}"\n'
-        f'export no_proxy="${{no_proxy:+${{no_proxy}},}}{default_no_proxy}"\n'
         "bazel --batch --nosystem_rc --nohome_rc \\\n"
         "  --host_jvm_args=-Xmx1g --host_jvm_args=-XX:ActiveProcessorCount=4 \\\n"
         '  --output_user_root="$CI_SCRATCH/bazel-root" \\\n'

@@ -24,7 +24,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # HTTP to HTTPS. Bootstrap ca-certificates first (APT still verifies packages
 # via ubuntu-archive-keyring.gpg), then run full TLS-verified install.
 RUN set -eu \
-    && mirror_host=$(printf '%s' "${UBUNTU_MIRROR}" | sed -E 's|^https?://([^/:]+).*|\1|') \
+    && mirror_host=$(printf '%s' "${UBUNTU_MIRROR}" | sed -nE 's|^https?://([A-Za-z0-9._-]+)(:[0-9]+)?(/[^[:space:]|&\\]*)?$|\1|p') \
+    && { [ -n "${mirror_host}" ] || { echo "invalid UBUNTU_MIRROR: ${UBUNTU_MIRROR}" >&2; exit 1; }; } \
     && for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do \
         if [ -f "$f" ]; then \
             sed -i -E \

@@ -80,8 +80,7 @@ class K3sCiJobTests(unittest.TestCase):
         for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
             self.assertIn(expected_host, no_proxy_entries)
         self.assertIn("--local_test_jobs=4", ci_task["command"][2])
-        for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
-            self.assertIn(expected_host, ci_task["command"][2])
+        self.assertNotIn("export NO_PROXY=", ci_task["command"][2])
 
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertEqual(vol_names, {"workspace", "transfer", "output", "ci-coordination"})
@@ -102,8 +101,11 @@ class K3sCiJobTests(unittest.TestCase):
         env_map = {item["name"]: item["value"] for item in ci_task["env"]}
         self.assertNotIn("CI_COORDINATION_DIR", env_map)
         self.assertIn("nightly.lcov", ci_task["command"][2])
+        no_proxy_entries = env_map["NO_PROXY"].split(",")
+        self.assertEqual(no_proxy_entries, env_map["no_proxy"].split(","))
         for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
-            self.assertIn(expected_host, ci_task["command"][2])
+            self.assertIn(expected_host, no_proxy_entries)
+        self.assertNotIn("export NO_PROXY=", ci_task["command"][2])
 
     def test_build_job_manifest_merges_and_deduplicates_no_proxy(self) -> None:
         manifest = kcj.build_job_manifest(
