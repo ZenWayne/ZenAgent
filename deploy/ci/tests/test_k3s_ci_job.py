@@ -75,7 +75,13 @@ class K3sCiJobTests(unittest.TestCase):
         self.assertEqual(env_map["HTTPS_PROXY"], "http://192.168.10.217:10809")
         self.assertNotIn("HTTP_PROXY", env_map)
         self.assertNotIn("UNRELATED_SECRET", env_map)
+        no_proxy_entries = env_map["NO_PROXY"].split(",")
+        self.assertEqual(no_proxy_entries, env_map["no_proxy"].split(","))
+        for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
+            self.assertIn(expected_host, no_proxy_entries)
         self.assertIn("--local_test_jobs=4", ci_task["command"][2])
+        for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
+            self.assertIn(expected_host, ci_task["command"][2])
 
         vol_names = {v["name"] for v in pod_spec["volumes"]}
         self.assertEqual(vol_names, {"workspace", "transfer", "output", "ci-coordination"})
@@ -96,6 +102,31 @@ class K3sCiJobTests(unittest.TestCase):
         env_map = {item["name"]: item["value"] for item in ci_task["env"]}
         self.assertNotIn("CI_COORDINATION_DIR", env_map)
         self.assertIn("nightly.lcov", ci_task["command"][2])
+        for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:
+            self.assertIn(expected_host, ci_task["command"][2])
+
+    def test_build_job_manifest_merges_and_deduplicates_no_proxy(self) -> None:
+        manifest = kcj.build_job_manifest(
+            job_name="zen-ci-quality-noproxy",
+            namespace="vm-ci",
+            mode="quality",
+            scope="build",
+            image=kcj.DEFAULT_TOOLCHAIN_IMAGE,
+            env_overrides={
+                "NO_PROXY": "custom.internal,cdn.azul.com,127.0.0.1",
+                "no_proxy": "other.internal,custom.internal",
+            },
+        )
+        pod_spec = manifest["spec"]["template"]["spec"]
+        ci_task = next(c for c in pod_spec["containers"] if c["name"] == "ci-task")
+        env_map = {item["name"]: item["value"] for item in ci_task["env"]}
+        entries = env_map["NO_PROXY"].split(",")
+        self.assertEqual(entries, env_map["no_proxy"].split(","))
+        self.assertEqual(len(entries), len(set(entries)))
+        self.assertIn("custom.internal", entries)
+        self.assertIn("other.internal", entries)
+        for expected_host in kcj.DEFAULT_NO_PROXY_ENTRIES:
+            self.assertIn(expected_host, entries)
 
     def test_resolve_cluster_target_in_cluster(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
