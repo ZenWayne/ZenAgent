@@ -1,32 +1,24 @@
 // agentflow/runtime/session_mailbox.h
 //
-// Per-session bounded event queue IO pipeline built on standalone Asio 1.30.2:
+// Per-session bounded event queue built on standalone Asio 1.30.2:
 //
-//   1. SessionMailbox<T>: Thread-safe multi-producer bounded mailbox backed by
-//      asio::experimental::concurrent_channel, supporting fast-path + wakeup
-//      batch draining via ReceiveBatch(), bounded backpressure via AsyncSend(),
-//      graceful Close-and-Drain EOF semantics, and per-operation CancelToken
-//      isolation with zero message loss.
-//   2. SessionPipeline<InEvent, OutFrame>: Inbound + outbound bounded channel
-//      pair bound to a session's ActorStrand, decoupling upstream event ingest
-//      from downstream client batch flushing with end-to-end backpressure.
-//   3. FanOutGather / GatherTuple: Structured-concurrency helpers that dispatch
-//      multiple read-only async IO operations concurrently on the caller's
-//      ActorStrand and gather results in input order with 0 std::mutex.
+//   SessionMailbox<T>: Thread-safe multi-producer bounded mailbox backed by
+//   asio::experimental::concurrent_channel, supporting fast-path + wakeup
+//   batch draining via ReceiveBatch(), bounded backpressure via AsyncSend(),
+//   graceful Close-and-Drain EOF semantics, and per-operation CancelToken
+//   isolation with zero message loss.
+//
+// For backward compatibility, this header also re-exports SessionPipeline
+// (session_pipeline.h) and FanOutGather / GatherTuple
+// (structured_concurrency.h). New callers should include the focused header
+// directly.
 #ifndef AGENTFLOW_RUNTIME_SESSION_MAILBOX_H_
 #define AGENTFLOW_RUNTIME_SESSION_MAILBOX_H_
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
-#include <exception>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <stdexcept>
-#include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -39,18 +31,15 @@
 #include <asio/cancellation_signal.hpp>
 #include <asio/cancellation_state.hpp>
 #include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
 #include <asio/error.hpp>
 #include <asio/error_code.hpp>
 #include <asio/experimental/concurrent_channel.hpp>
 #include <asio/post.hpp>
-#include <asio/steady_timer.hpp>
 #include <asio/strand.hpp>
 #include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 
 #include "agentflow/core/cancel.h"
-#include "agentflow/runtime/actor_scheduler.h"
 
 namespace agentflow::runtime {
 
@@ -60,22 +49,6 @@ struct SessionMailboxOptions {
   // Default upper bound on items drained per ReceiveBatch() call (clamped >= 1)
   // to prevent a single hot session from starving peer sessions on the pool.
   std::size_t max_batch_size = 64;
-};
-
-struct SessionPipelineOptions {
-  SessionMailboxOptions inbound;
-  SessionMailboxOptions outbound;
-};
-
-struct FanOutOptions {
-  // Maximum concurrent in-flight child tasks. 0 = launch all tasks concurrently.
-  std::size_t max_concurrency = 0;
-  // Overall deadline budget. 0ms = no timeout. On expiry, unfinished tasks
-  // receive cancellation and report absl::DeadlineExceededError.
-  std::chrono::milliseconds timeout{0};
-  // false (default, Fail-Open): per-task failure does not cancel siblings.
-  // true: first non-OK task cancels all remaining unfinished sibling tasks.
-  bool fail_fast = false;
 };
 
 namespace detail {
@@ -92,32 +65,56 @@ absl::Status MapChannelReceiveError(const asio::error_code& ec);
 
 bool IsChannelClosedError(const asio::error_code& ec) noexcept;
 
-// Event-driven (non-polling) wait for CancelToken using a 1-slot
-// concurrent_channel and RAII CancelRegistration (zero callback accumulation).
-inline asio::awaitable<void> WaitForCancelSignal(CancelToken cancel) {
-  if (cancel.IsCancelled()) co_return;
-  auto exec = co_await asio::this_coro::executor;
-  auto ch = std::make_shared<
-      asio::experimental::concurrent_channel<void(asio::error_code)>>(exec, 1);
-  auto reg = cancel.OnCancelScoped(
-      [w = std::weak_ptr<
-           asio::experimental::concurrent_channel<void(asio::error_code)>>(
-           ch)]() {
-        if (auto c = w.lock()) {
-          c->try_send(asio::error_code{});
+// Serializes cancellation_signal::slot() installation and emit() on a
+// dedicated strand so bridging CancelToken and coroutine cancellation_state
+// is TSan-clean even when awaited on a raw multi-threaded io_context executor.
+template <typename Result, typename OpFn, typename CancelledFn>
+asio::awaitable<Result> RunCancellableOnStrand(CancelToken cancel, OpFn op,
+                                               CancelledFn cancelled_result) {
+  auto caller_exec = co_await asio::this_coro::executor;
+  auto op_strand = asio::make_strand(caller_exec);
+  co_return co_await asio::co_spawn(
+      op_strand,
+      [op_strand, cancel, op = std::move(op),
+       cancelled_result = std::move(cancelled_result)]() mutable
+          -> asio::awaitable<Result> {
+        if (cancel.IsCancelled()) {
+          co_return cancelled_result();
         }
-      });
-  co_await ch->async_receive(asio::as_tuple(asio::use_awaitable));
-  co_return;
+        auto coro_cs = co_await asio::this_coro::cancellation_state;
+        if (coro_cs.cancelled() != asio::cancellation_type::none) {
+          co_return cancelled_result();
+        }
+        auto sig = std::make_shared<asio::cancellation_signal>();
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        if (coro_cs.slot().is_connected()) {
+          coro_cs.slot().assign(
+              [op_strand, sig, done](asio::cancellation_type type) {
+                if (done->load(std::memory_order_acquire)) return;
+                asio::post(op_strand, [sig, done, type]() {
+                  if (!done->load(std::memory_order_acquire)) {
+                    sig->emit(type);
+                  }
+                });
+              });
+        }
+        auto reg = cancel.OnCancelScoped([op_strand, sig, done]() {
+          if (done->load(std::memory_order_acquire)) return;
+          asio::post(op_strand, [sig, done]() {
+            if (!done->load(std::memory_order_acquire)) {
+              sig->emit(asio::cancellation_type::terminal);
+            }
+          });
+        });
+        Result result = co_await op(sig->slot());
+        done->store(true, std::memory_order_release);
+        if (coro_cs.slot().is_connected()) {
+          coro_cs.slot().clear();
+        }
+        co_return result;
+      },
+      asio::use_awaitable);
 }
-
-template <typename Awaitable>
-struct AwaitableValueType;
-
-template <typename T>
-struct AwaitableValueType<asio::awaitable<T>> {
-  using type = T;
-};
 
 }  // namespace detail
 
@@ -170,54 +167,18 @@ class SessionMailbox {
           asio::as_tuple(asio::use_awaitable));
       ec = send_ec;
     } else {
-      // Serialize cancellation_signal::slot() installation and emit() on a
-      // dedicated strand so AsyncSend is TSan-clean even when awaited on a
-      // raw multi-threaded io_context executor.
-      auto caller_exec = co_await asio::this_coro::executor;
-      auto op_strand = asio::make_strand(caller_exec);
-      ec = co_await asio::co_spawn(
-          op_strand,
-          [this, op_strand, item = std::move(item), cancel]() mutable
+      ec = co_await detail::RunCancellableOnStrand<asio::error_code>(
+          cancel,
+          [this, item = std::move(item)](
+              asio::cancellation_slot slot) mutable
               -> asio::awaitable<asio::error_code> {
-            if (cancel.IsCancelled()) {
-              co_return asio::error::operation_aborted;
-            }
-            auto coro_cs = co_await asio::this_coro::cancellation_state;
-            if (coro_cs.cancelled() != asio::cancellation_type::none) {
-              co_return asio::error::operation_aborted;
-            }
-            auto sig = std::make_shared<asio::cancellation_signal>();
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            if (coro_cs.slot().is_connected()) {
-              coro_cs.slot().assign(
-                  [op_strand, sig, done](asio::cancellation_type type) {
-                    if (done->load(std::memory_order_acquire)) return;
-                    asio::post(op_strand, [sig, done, type]() {
-                      if (!done->load(std::memory_order_acquire)) {
-                        sig->emit(type);
-                      }
-                    });
-                  });
-            }
-            auto reg = cancel.OnCancelScoped([op_strand, sig, done]() {
-              if (done->load(std::memory_order_acquire)) return;
-              asio::post(op_strand, [sig, done]() {
-                if (!done->load(std::memory_order_acquire)) {
-                  sig->emit(asio::cancellation_type::terminal);
-                }
-              });
-            });
             auto [send_ec] = co_await channel_.async_send(
                 asio::error_code{}, std::move(item),
                 asio::bind_cancellation_slot(
-                    sig->slot(), asio::as_tuple(asio::use_awaitable)));
-            done->store(true, std::memory_order_release);
-            if (coro_cs.slot().is_connected()) {
-              coro_cs.slot().clear();
-            }
+                    slot, asio::as_tuple(asio::use_awaitable)));
             co_return send_ec;
           },
-          asio::use_awaitable);
+          []() { return asio::error::operation_aborted; });
     }
 
     if (!ec) {
@@ -274,57 +235,24 @@ class SessionMailbox {
         first_item.emplace(std::move(value));
       }
     } else {
-      auto caller_exec = co_await asio::this_coro::executor;
-      auto op_strand = asio::make_strand(caller_exec);
-      auto [recv_ec, value] = co_await asio::co_spawn(
-          op_strand,
-          [this, op_strand, cancel]()
-              -> asio::awaitable<std::pair<asio::error_code, std::optional<T>>> {
-            if (cancel.IsCancelled()) {
-              co_return std::pair<asio::error_code, std::optional<T>>{
-                  asio::error::operation_aborted, std::nullopt};
-            }
-            auto coro_cs = co_await asio::this_coro::cancellation_state;
-            if (coro_cs.cancelled() != asio::cancellation_type::none) {
-              co_return std::pair<asio::error_code, std::optional<T>>{
-                  asio::error::operation_aborted, std::nullopt};
-            }
-            auto sig = std::make_shared<asio::cancellation_signal>();
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            if (coro_cs.slot().is_connected()) {
-              coro_cs.slot().assign(
-                  [op_strand, sig, done](asio::cancellation_type type) {
-                    if (done->load(std::memory_order_acquire)) return;
-                    asio::post(op_strand, [sig, done, type]() {
-                      if (!done->load(std::memory_order_acquire)) {
-                        sig->emit(type);
-                      }
-                    });
-                  });
-            }
-            auto reg = cancel.OnCancelScoped([op_strand, sig, done]() {
-              if (done->load(std::memory_order_acquire)) return;
-              asio::post(op_strand, [sig, done]() {
-                if (!done->load(std::memory_order_acquire)) {
-                  sig->emit(asio::cancellation_type::terminal);
+      using RecvResult = std::pair<asio::error_code, std::optional<T>>;
+      auto [recv_ec, value] =
+          co_await detail::RunCancellableOnStrand<RecvResult>(
+              cancel,
+              [this](asio::cancellation_slot slot)
+                  -> asio::awaitable<RecvResult> {
+                auto [inner_ec, val] = co_await channel_.async_receive(
+                    asio::bind_cancellation_slot(
+                        slot, asio::as_tuple(asio::use_awaitable)));
+                if (inner_ec) {
+                  co_return RecvResult{inner_ec, std::nullopt};
                 }
+                co_return RecvResult{inner_ec,
+                                     std::optional<T>(std::move(val))};
+              },
+              []() {
+                return RecvResult{asio::error::operation_aborted, std::nullopt};
               });
-            });
-            auto [inner_ec, val] = co_await channel_.async_receive(
-                asio::bind_cancellation_slot(
-                    sig->slot(), asio::as_tuple(asio::use_awaitable)));
-            done->store(true, std::memory_order_release);
-            if (coro_cs.slot().is_connected()) {
-              coro_cs.slot().clear();
-            }
-            if (inner_ec) {
-              co_return std::pair<asio::error_code, std::optional<T>>{
-                  inner_ec, std::nullopt};
-            }
-            co_return std::pair<asio::error_code, std::optional<T>>{
-                inner_ec, std::optional<T>(std::move(val))};
-          },
-          asio::use_awaitable);
       ec = recv_ec;
       first_item = std::move(value);
     }
@@ -390,354 +318,10 @@ class SessionMailbox {
   std::atomic<std::ptrdiff_t> approx_size_{0};
 };
 
-// Bidirectional bounded session IO pipeline pairing an inbound event mailbox
-// and an outbound streaming frame mailbox on the session's ActorStrand.
-template <typename InEvent, typename OutFrame>
-class SessionPipeline {
- public:
-  explicit SessionPipeline(ActorStrand strand,
-                           SessionPipelineOptions options = {})
-      : strand_(std::move(strand)),
-        inbound_(strand_, options.inbound),
-        outbound_(strand_, options.outbound) {}
-
-  SessionPipeline(const SessionPipeline&) = delete;
-  SessionPipeline& operator=(const SessionPipeline&) = delete;
-
-  [[nodiscard]] ActorStrand strand() const noexcept { return strand_; }
-  SessionMailbox<InEvent>& inbound() noexcept { return inbound_; }
-  const SessionMailbox<InEvent>& inbound() const noexcept { return inbound_; }
-  SessionMailbox<OutFrame>& outbound() noexcept { return outbound_; }
-  const SessionMailbox<OutFrame>& outbound() const noexcept {
-    return outbound_;
-  }
-
-  void CloseInbound() { inbound_.Close(); }
-  void CloseOutbound() { outbound_.Close(); }
-  void CloseAll() {
-    inbound_.Close();
-    outbound_.Close();
-  }
-
- private:
-  ActorStrand strand_;
-  SessionMailbox<InEvent> inbound_;
-  SessionMailbox<OutFrame> outbound_;
-};
-
-template <typename T>
-using FanOutTask =
-    std::function<asio::awaitable<absl::StatusOr<T>>(CancelToken)>;
-
-// Dispatches `tasks` concurrently on the caller's current executor (typically
-// a session's ActorStrand) and gathers results in input order.
-//
-// Guarantees:
-//   - All child coroutines resume on the caller's executor (0 std::mutex).
-//   - Works with both copyable and move-only T.
-//   - Structured concurrency: never returns until every launched child
-//     coroutine has exited (even under outer Asio cancellation).
-//   - Per-task exception/error isolation (unless options.fail_fast == true).
-template <typename T>
-asio::awaitable<std::vector<absl::StatusOr<T>>> FanOutGather(
-    std::vector<FanOutTask<T>> tasks, FanOutOptions options = {},
-    CancelToken parent_cancel = {}) {
-  const std::size_t total = tasks.size();
-  if (total == 0) {
-    co_return std::vector<absl::StatusOr<T>>{};
-  }
-
-  auto exec = co_await asio::this_coro::executor;
-  auto results = std::make_shared<std::vector<absl::StatusOr<T>>>();
-  results->reserve(total);
-  for (std::size_t i = 0; i < total; ++i) {
-    results->emplace_back(absl::CancelledError("fan-out task not started"));
-  }
-
-  auto child_cancel = std::make_shared<CancelSource>();
-  auto timed_out = std::make_shared<std::atomic<bool>>(false);
-  auto done_ch = std::make_shared<
-      asio::experimental::concurrent_channel<void(asio::error_code,
-                                                  std::size_t)>>(exec, total);
-
-  CancelRegistration parent_reg;
-  if (parent_cancel.IsCancelled()) {
-    child_cancel->Cancel();
-  } else {
-    parent_reg = parent_cancel.OnCancelScoped(
-        [w = std::weak_ptr<CancelSource>(child_cancel)]() {
-          if (auto c = w.lock()) c->Cancel();
-        });
-  }
-
-  std::shared_ptr<asio::steady_timer> deadline_timer;
-  if (options.timeout > std::chrono::milliseconds::zero()) {
-    deadline_timer = std::make_shared<asio::steady_timer>(exec);
-    deadline_timer->expires_after(options.timeout);
-    deadline_timer->async_wait(
-        [timed_out, child_cancel](const asio::error_code& ec) {
-          if (!ec) {
-            timed_out->store(true, std::memory_order_release);
-            child_cancel->Cancel();
-          }
-        });
-  }
-
-  const std::size_t concurrency_limit =
-      (options.max_concurrency == 0 || options.max_concurrency > total)
-          ? total
-          : options.max_concurrency;
-  const bool fail_fast = options.fail_fast;
-
-  auto launch = [&](std::size_t idx) {
-    auto task_fn = std::move(tasks[idx]);
-    asio::co_spawn(
-        exec,
-        [idx, task_fn = std::move(task_fn), results, child_cancel, timed_out,
-         fail_fast, done_ch]() mutable -> asio::awaitable<void> {
-          absl::StatusOr<T> outcome = absl::InternalError("uninitialized");
-          if (!task_fn) {
-            outcome = absl::InvalidArgumentError("null fan-out task");
-          } else if (child_cancel->IsCancelled()) {
-            outcome = timed_out->load(std::memory_order_acquire)
-                          ? absl::DeadlineExceededError("fan-out timed out")
-                          : absl::CancelledError("fan-out cancelled");
-          } else {
-            try {
-              outcome = co_await task_fn(child_cancel->Token());
-              if (!outcome.ok() && absl::IsCancelled(outcome.status()) &&
-                  timed_out->load(std::memory_order_acquire)) {
-                outcome = absl::DeadlineExceededError("fan-out timed out");
-              }
-            } catch (const std::exception& e) {
-              outcome = absl::InternalError(e.what());
-            } catch (...) {
-              outcome =
-                  absl::InternalError("unknown exception in fan-out task");
-            }
-          }
-
-          (*results)[idx] = std::move(outcome);
-          if (fail_fast && !(*results)[idx].ok()) {
-            child_cancel->Cancel();
-          }
-          done_ch->try_send(asio::error_code{}, idx);
-          co_return;
-        },
-        asio::detached);
-  };
-
-  std::size_t next_idx = 0;
-  std::size_t in_flight = 0;
-  std::size_t completed = 0;
-
-  if (child_cancel->IsCancelled()) {
-    const absl::Status reason =
-        timed_out->load(std::memory_order_acquire)
-            ? absl::DeadlineExceededError("fan-out timed out")
-            : absl::CancelledError("fan-out cancelled");
-    for (std::size_t i = 0; i < total; ++i) {
-      (*results)[i] = reason;
-    }
-    if (deadline_timer) deadline_timer->cancel();
-    co_return std::move(*results);
-  }
-
-  while (in_flight < concurrency_limit && next_idx < total) {
-    launch(next_idx++);
-    ++in_flight;
-  }
-
-  bool aborted_unjoined = false;
-  while (completed < total) {
-    if (in_flight == 0) {
-      const absl::Status reason =
-          timed_out->load(std::memory_order_acquire)
-              ? absl::DeadlineExceededError("fan-out timed out")
-              : absl::CancelledError("fan-out cancelled");
-      while (next_idx < total) {
-        (*results)[next_idx++] = reason;
-        ++completed;
-      }
-      break;
-    }
-
-    auto [ec, finished_idx] =
-        co_await done_ch->async_receive(asio::as_tuple(asio::use_awaitable));
-    (void)finished_idx;
-    if (ec) {
-      // Outer Asio cancellation: propagate to children, reset & disable
-      // cancellation state on this coroutine, and drain all in-flight children
-      // so structured concurrency holds.
-      child_cancel->Cancel();
-      co_await asio::this_coro::reset_cancellation_state(
-          asio::disable_cancellation());
-      while (in_flight > 0) {
-        auto [drain_ec, drained_idx] = co_await done_ch->async_receive(
-            asio::as_tuple(asio::use_awaitable));
-        (void)drained_idx;
-        if (drain_ec) {
-          aborted_unjoined = true;
-          break;
-        }
-        --in_flight;
-        ++completed;
-      }
-      if (!aborted_unjoined) {
-        while (next_idx < total) {
-          (*results)[next_idx++] = absl::CancelledError("fan-out cancelled");
-          ++completed;
-        }
-      }
-      break;
-    }
-
-    ++completed;
-    --in_flight;
-
-    while (in_flight < concurrency_limit && next_idx < total) {
-      if (child_cancel->IsCancelled()) {
-        const absl::Status reason =
-            timed_out->load(std::memory_order_acquire)
-                ? absl::DeadlineExceededError("fan-out timed out")
-                : absl::CancelledError("fan-out cancelled");
-        (*results)[next_idx++] = reason;
-        ++completed;
-      } else {
-        launch(next_idx++);
-        ++in_flight;
-      }
-    }
-  }
-
-  if (deadline_timer) {
-    deadline_timer->cancel();
-  }
-
-  if (aborted_unjoined) {
-    // Do not move *results while unjoined child coroutines may still reference
-    // the shared vector on force-stopped io_context teardown.
-    std::vector<absl::StatusOr<T>> fallback;
-    fallback.reserve(total);
-    for (std::size_t i = 0; i < total; ++i) {
-      fallback.emplace_back(absl::CancelledError("fan-out aborted"));
-    }
-    co_return fallback;
-  }
-
-  co_return std::move(*results);
-}
-
-// Dispatches heterogeneous read-only async tasks concurrently on the caller's
-// current executor (e.g. ActorStrand) and returns their results as a tuple.
-// Each callable has signature `asio::awaitable<R_i>(CancelToken)`.
-template <typename... TaskFns>
-auto GatherTuple(CancelToken parent_cancel, TaskFns&&... fns)
-    -> asio::awaitable<std::tuple<typename detail::AwaitableValueType<
-        std::invoke_result_t<TaskFns&, CancelToken>>::type...>> {
-  static_assert(sizeof...(TaskFns) > 0,
-                "GatherTuple requires at least one task");
-  using TupleType = std::tuple<typename detail::AwaitableValueType<
-      std::invoke_result_t<TaskFns&, CancelToken>>::type...>;
-  using OptTupleType = std::tuple<std::optional<
-      typename detail::AwaitableValueType<
-          std::invoke_result_t<TaskFns&, CancelToken>>::type>...>;
-
-  constexpr std::size_t kCount = sizeof...(TaskFns);
-  auto exec = co_await asio::this_coro::executor;
-  auto results = std::make_shared<OptTupleType>();
-  struct ErrorBox {
-    std::mutex mu;
-    std::exception_ptr first_error;
-  };
-  auto error_box = std::make_shared<ErrorBox>();
-  auto child_cancel = std::make_shared<CancelSource>();
-  CancelRegistration parent_reg;
-  if (parent_cancel.IsCancelled()) {
-    child_cancel->Cancel();
-  } else {
-    parent_reg = parent_cancel.OnCancelScoped(
-        [w = std::weak_ptr<CancelSource>(child_cancel)]() {
-          if (auto c = w.lock()) c->Cancel();
-        });
-  }
-
-  auto done_ch = std::make_shared<
-      asio::experimental::concurrent_channel<void(asio::error_code,
-                                                  std::size_t)>>(exec, kCount);
-  auto fn_tuple = std::make_shared<std::tuple<std::decay_t<TaskFns>...>>(
-      std::forward<TaskFns>(fns)...);
-
-  auto spawn_all = [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-    (asio::co_spawn(
-         exec,
-         [fn_tuple, results, error_box, done_ch,
-          child_cancel]() -> asio::awaitable<void> {
-           try {
-             auto val =
-                 co_await std::get<Is>(*fn_tuple)(child_cancel->Token());
-             std::get<Is>(*results).emplace(std::move(val));
-           } catch (...) {
-             {
-               std::lock_guard<std::mutex> lock(error_box->mu);
-               if (!error_box->first_error) {
-                 error_box->first_error = std::current_exception();
-               }
-             }
-             child_cancel->Cancel();
-           }
-           done_ch->try_send(asio::error_code{}, Is);
-           co_return;
-         },
-         asio::detached),
-     ...);
-  };
-  spawn_all(std::make_index_sequence<kCount>{});
-
-  std::size_t completed = 0;
-  bool aborted_unjoined = false;
-  while (completed < kCount) {
-    auto [ec, idx] =
-        co_await done_ch->async_receive(asio::as_tuple(asio::use_awaitable));
-    (void)idx;
-    if (ec) {
-      child_cancel->Cancel();
-      co_await asio::this_coro::reset_cancellation_state(
-          asio::disable_cancellation());
-      while (completed < kCount) {
-        auto [drain_ec, drained_idx] = co_await done_ch->async_receive(
-            asio::as_tuple(asio::use_awaitable));
-        (void)drained_idx;
-        if (drain_ec) {
-          aborted_unjoined = true;
-          break;
-        }
-        ++completed;
-      }
-      break;
-    }
-    ++completed;
-  }
-
-  if (aborted_unjoined) {
-    throw std::runtime_error("GatherTuple aborted before all tasks completed");
-  }
-
-  std::exception_ptr err;
-  {
-    std::lock_guard<std::mutex> lock(error_box->mu);
-    err = error_box->first_error;
-  }
-  if (err) {
-    std::rethrow_exception(err);
-  }
-
-  auto unwrap = [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-    return TupleType(std::move(*std::get<Is>(*results))...);
-  };
-  co_return unwrap(std::make_index_sequence<kCount>{});
-}
-
 }  // namespace agentflow::runtime
+
+// Backward-compatibility re-exports for callers including session_mailbox.h.
+#include "agentflow/runtime/session_pipeline.h"
+#include "agentflow/runtime/structured_concurrency.h"
 
 #endif  // AGENTFLOW_RUNTIME_SESSION_MAILBOX_H_
