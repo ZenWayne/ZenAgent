@@ -8,9 +8,10 @@ shared `zen-bazel-cache` (`deploy/ci/bazel_remote_cache.py`), eliminating repeat
 Responsibilities:
   - Validate and auto-create out-of-workspace `--repository_cache` directories
     (refusing symlinks or paths inside `CI_WORKSPACE`).
-  - Bound `--repository_cache` to `repo_cache_max_mib` (default 2048 MiB, halved
-    to 1024 MiB when scratch or cache disk usage >= `warn_percent` 80%) via mtime
-    LRU pruning.
+  - Bound `--repository_cache` to `repo_cache_max_mib` (default 3072 MiB; when
+    scratch or cache disk usage >= `warn_percent` 80%, shrink to
+    `min(max_bytes, max(max_bytes // 2, 1792 MiB))` so the ~1.35 GiB active
+    Bzlmod working set is never evicted) via mtime LRU pruning.
   - Reject legacy `--disk-cache-dir` / `CI_BAZEL_DISK_CACHE_DIR` with an explicit
     deprecation warning and always return `"disk_cache": ""`.
   - Enforce `min_disk_gib` and 80%/85% disk watermark preflight checks.
@@ -34,6 +35,9 @@ _LOCK_INPUTS: tuple[str, ...] = (
     ".bazelversion",
     ".bazelrc",
 )
+
+DEFAULT_REPO_CACHE_MAX_MIB = 3072
+DEFAULT_REPO_CACHE_WARN_FLOOR_MIB = 1792
 
 
 def is_outside_workspace(candidate: Path, workspace: Path) -> bool:
@@ -145,7 +149,8 @@ def evaluate_cache_and_watermark(
     warn_percent: int = 80,
     hard_limit_percent: int = 85,
     min_disk_gib: int = 6,
-    repo_cache_max_mib: int = 2048,
+    repo_cache_max_mib: int = DEFAULT_REPO_CACHE_MAX_MIB,
+    repo_cache_warn_floor_mib: int = DEFAULT_REPO_CACHE_WARN_FLOOR_MIB,
     repo_cache_dir: str = "",
     disk_cache_dir: str = "",
 ) -> dict[str, object]:
@@ -184,7 +189,11 @@ def evaluate_cache_and_watermark(
                 repo_used_before, _ = disk_usage_stats(resolved_path)
                 effective_used = max(used_pct_before, repo_used_before)
                 max_bytes = max(0, repo_cache_max_mib) * 1024 * 1024
-                target_bytes = (max_bytes // 2) if effective_used >= warn_percent else max_bytes
+                warn_floor_bytes = max(0, repo_cache_warn_floor_mib) * 1024 * 1024
+                if effective_used >= warn_percent:
+                    target_bytes = min(max_bytes, max(max_bytes // 2, warn_floor_bytes))
+                else:
+                    target_bytes = max_bytes
                 pruned_files, pruned_bytes = prune_lru_cache(resolved_path, target_bytes)
                 resolved_repo_cache = str(resolved_path)
             else:
@@ -235,7 +244,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warn-percent", type=int, default=80)
     parser.add_argument("--hard-limit-percent", type=int, default=85)
     parser.add_argument("--min-disk-gib", type=int, default=6)
-    parser.add_argument("--repo-cache-max-mib", type=int, default=2048)
+    parser.add_argument("--repo-cache-max-mib", type=int, default=DEFAULT_REPO_CACHE_MAX_MIB)
+    parser.add_argument("--repo-cache-warn-floor-mib", type=int, default=DEFAULT_REPO_CACHE_WARN_FLOOR_MIB)
     parser.add_argument("--repo-cache-dir", default="")
     parser.add_argument("--disk-cache-dir", default="")
     return parser
@@ -251,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         hard_limit_percent=args.hard_limit_percent,
         min_disk_gib=args.min_disk_gib,
         repo_cache_max_mib=args.repo_cache_max_mib,
+        repo_cache_warn_floor_mib=args.repo_cache_warn_floor_mib,
         repo_cache_dir=args.repo_cache_dir,
         disk_cache_dir=args.disk_cache_dir,
     )

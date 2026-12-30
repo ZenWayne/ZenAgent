@@ -9,7 +9,7 @@ GitHub `origin` 是代码与 PR 主仓库；私有 Forgejo `wayne/zenagent` 保�
 - Forgejo 页面：<http://100.121.231.24:3001/wayne/zenagent>
 - 本机 API / CLI 入口：`http://127.0.0.1:3001`
 - Git remote：`forgejo`（`git remote -v` 核对，不覆盖已有 remote）
-- 运行标签：`k3s-local`
+- 运行标签：`k3s-cpp`（C++ 专池，支持 `--field runner=...` 覆盖）
 
 日常查询、派发、等待、下载 artifacts 一律走 `fj`（v0.7.0，认证交给 `fj auth`）：
 
@@ -63,7 +63,8 @@ fj workflow run quality.yml \
 1. **GitHub → Forgejo 主干自动同步**：`.github/workflows/sync-master-to-forgejo.yml` 在 `master` push 时经 Tailscale 自动推送至 `wayne/zenagent`。需在 GitHub 仓库配置 Secrets：`TS_OAUTH_CLIENT_ID`、`TS_OAUTH_SECRET`、`FORGEJO_TOKEN`。
 2. **Baton Merge Queue 合并前门禁**：PR 合入前由宿主机 Baton 调用 `./scripts/ops/pre-merge-gate.sh`（底层委托 `python3 deploy/ci/pre_merge_gate.py`）：
    - 主干红灯熔断：当 Forgejo `master` 最新提交状态为失败/取消时阻断非修复 PR（返回码 `2`），给 PR 添加 `ci-fix` 或 `hotfix` 标签（或传入 `--allow-red-master`）可放行；
-   - 纯非业务改动在干净 worktree 或临时 detached worktree 中校验精确 `BATON_HEAD_SHA`（`git diff --check` + Markdown 相对链接检查）通过后秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `quality.yml`，全量 `verify` 通过后推送 `refs/ci-verified/quality/<tree_sha>` 实现主干同树去重。
+   - 纯非业务改动在干净 worktree 或临时 detached worktree 中校验精确 `BATON_HEAD_SHA`（`git diff --check` + Markdown 相对链接检查）通过后秒级放行，业务改动同步 `refs/pre-merge/*` 并派发/复用 `quality.yml`（默认 `runner=k3s-cpp`、`classification_mode=scoped`），通过后推送 `refs/ci-verified/quality/<tree_sha>` 实现主干同树去重；
+   - 信号与停滞回收：拦截 `SIGTERM`/`SIGINT` 主动取消在途 Forgejo run 并清理临时 `refs/pre-merge/*`；`running` 状态停滞超过 `300s`（结合 `updated` 与 `fj run logs` 指纹）或观测到外部取消时统一返回 `75`（`EX_TEMPFAIL`）供 Baton 退避重试。
 3. **主干失败自动建单**：`master` push 失败后 `report` job 调用 `deploy/ci/report_ci_issue.py` 创建/更新带 `ci-failure` 标签的脱敏 GitHub Issue，后续转绿自动关闭（忽略 `cancelled`）。需在 Forgejo 仓库配置 Secret：`GH_ISSUE_TOKEN`。
 4. **宿主机 Baton 配置（`~/.config/baton/config.yaml` 与 `runner.yaml`）**：
    - `config.yaml` 的 `projects[name=zen]` 配置 `ci.required_jobs: ["quality"]`、`timeouts.pre_merge_timeout_sec: 1800` 与 `hooks.pre_merge: ./scripts/ops/pre-merge-gate.sh`（或 `[python3, deploy/ci/pre_merge_gate.py]`）；
@@ -87,7 +88,7 @@ fj run download <run_number> --host 127.0.0.1:3001 --repo wayne/zenagent
 | artifact | 用途 |
 | --- | --- |
 | `ci-source-identity` | `identity.json`：实际 checkout 的 `source_sha`、`configuration_sha`、镜像 tag、`image_id`/`image_digest`、Bazel 版本、run/job/attempt（短路运行时附带 `short_circuited` 与原因） |
-| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`remote-cache-status.json`、`build-cache-report.json`、`test-cache-report.json`、`test-report.json`、`phase-metrics.jsonl`；`testlogs/`：每个已执行目标的原始 GTest `test.xml` |
+| `ci-bazel-evidence` | `build.bep.jsonl`、`test.bep.jsonl`、`remote-cache-status.json`、`build-cache-report.json`、`test-cache-report.json`、`test-report.json`、`target-selection.json`、`phase-metrics.jsonl`；`testlogs/`：每个已执行目标的原始 GTest `test.xml` |
 | `ci-log` | 完整执行日志（含预检、参数、失败原因或短路审计日志） |
 
 `status=success` 与 commit 显示都不算证据。结论要求：`identity.json` 的 `source_sha` 等于待验证 SHA；`test-report.json` 的 `targets` 覆盖本次应有目标且 `test_cases > 0`；`testlogs/` 里有对应目标的原始 XML；日志里没有 skip/缓存命中。

@@ -31,7 +31,7 @@
 ## 目录
 
 - `.github/workflows/sync-master-to-forgejo.yml` — GitHub `master` push 经 Tailscale 自动同步至 Forgejo `wayne/zenagent`
-- `.forgejo/workflows/quality.yml` — 工作流定义（`classify` + `verify`（`enable-openid-connect: true` + 统一工具链镜像 `127.0.0.1:30500/zen-ci-toolchain:ubuntu24-bazel8.4.2`）+ 聚合门禁 `quality` + `report`，轻量 Job 使用 `localhost/zen-ci:lite-v1`）
+- `.forgejo/workflows/quality.yml` — 单 Job 浅克隆收敛工作流（`quality` 单 Job 顺序执行同树去重、分类、静态契约/单测与隔离 K3s Job Bazel 构建测试 + 仅 `master` 触发的 `report`，默认路由至 `k3s-cpp` 专池）
 - `.forgejo/workflows/nightly-coverage.yml` — 每日 03:00 CST 错峰全量 Bazel LCOV 覆盖率、趋势归档与劣化告警（只读复用 K3s 共享 `zen-bazel-cache`）
 - `deploy/ci/Containerfile` — 本地回退 Bazel 任务镜像构建定义（与 K3s 统一工具链镜像 `/opt/zen-ci-toolchain` ABI 指纹契约对齐）
 - `deploy/ci/Containerfile.lite` — 轻量任务镜像 `localhost/zen-ci:lite-v1`（服务 `classify`/`quality`/`report`）
@@ -41,6 +41,7 @@
 - `deploy/ci/check_premerge_verified.py` — 主干同树去重（`refs/ci-verified/quality/<tree_sha>`）
 - `deploy/ci/pre_merge_gate.py` + `scripts/ops/pre-merge-gate.sh` — Baton Merge Queue 合并前门禁、精确 `BATON_HEAD_SHA` 隔离校验与主干红灯熔断
 - `deploy/ci/bazel_remote_cache.py` — K3s `vm-local-infra/zen-bazel-cache` 远端缓存鉴权配置（Forgejo OIDC / 本地只读挂载、`403` 防投毒探针、过期自动续签与执行日志命中率统计）
+- `deploy/ci/bazel_target_selector.py` — `pre_merge` Scoped `rdeps` 精准选测引擎（Fail-Closed 回退全量，输出 `target-selection.json` 证据）
 - `deploy/ci/cache_governance.py` — 共享 `--repository_cache`（2 GiB 上限 / 80% 水位减半 LRU 裁剪）与磁盘水位预检（15 GiB 本地 `--disk_cache` 已退役）
 - `deploy/ci/report_ci_issue.py` — `master` push 失败自动创建/更新脱敏 `ci-failure` GitHub Issue、恢复自动关单
 - `deploy/ci/write_identity.py` — 写入 `identity.json`（含 `/run/.containerenv` 镜像 ID/digest）
