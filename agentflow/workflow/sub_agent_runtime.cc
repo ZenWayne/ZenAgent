@@ -209,25 +209,25 @@ asio::awaitable<nlohmann::ordered_json> SubAgentRuntime::RunAsync(
             const CancelToken& cancel) -> asio::awaitable<std::string> {
           auto args = nlohmann::ordered_json::parse(args_json, nullptr, false);
           if (args.is_discarded()) co_return R"({"error":"bad_args"})";
-          if (!args.is_object() || !args.contains("agent") ||
-              !args["agent"].is_string() || !args.contains("goal") ||
-              !args["goal"].is_string()) {
+          const auto agent = JsonStringOpt(args, "agent");
+          const auto child_goal = JsonStringOpt(args, "goal");
+          if (!agent || !child_goal) {
             co_return R"({"error":"bad_args"})";
           }
           // Nested delegation cannot fork; reject an explicit request rather
           // than silently running the grandchild without inherited history.
-          if (args.contains("fork")) {
-            if (!args["fork"].is_boolean()) {
+          if (const auto* fork_field = JsonField(args, "fork")) {
+            if (!fork_field->is_boolean()) {
               co_return R"({"error":"bad_args"})";
             }
-            if (args["fork"].get<bool>()) {
+            if (fork_field->get<bool>()) {
               co_return R"({"error":"fork_not_allowed"})";
             }
           }
           SubAgentContext next = nested_ctx;
           next.parent_cancel = &cancel;
-          auto result = co_await RunAsync(parent, args["agent"].get<std::string>(),
-                                          args["goal"].get<std::string>(), std::move(next));
+          auto result =
+              co_await RunAsync(parent, *agent, *child_goal, std::move(next));
           co_return result.is_string() ? result.get<std::string>() : DumpJsonLenient(result);
         }));
   }
@@ -384,12 +384,11 @@ asio::awaitable<nlohmann::ordered_json> SubAgentRuntime::RunAsync(
         nlohmann::ordered_json::parse(raw_response, nullptr, false);
     if (resp_json.is_discarded()) break;  // raw text — no further dispatch
 
-    if (resp_json.contains("tool_calls") &&
-        resp_json["tool_calls"].is_array() &&
-        !resp_json["tool_calls"].empty()) {
+    if (const auto* tool_calls = JsonArrayPtr(resp_json, "tool_calls");
+        tool_calls != nullptr && !tool_calls->empty()) {
       nlohmann::ordered_json tool_content =
           nlohmann::ordered_json::array();
-      for (const auto& tc : resp_json["tool_calls"]) {
+      for (const auto& tc : *tool_calls) {
         // json::value() THROWS type_error.306 on a non-object and
         // type_error.302 when a present key has the wrong type. Model
         // output is untrusted — never read a field without proving BOTH
@@ -398,13 +397,13 @@ asio::awaitable<nlohmann::ordered_json> SubAgentRuntime::RunAsync(
         // SKIPPED entry, never an uncaught exception. Same shape as
         // StreamAccumulator::Feed / AgentNode::Run's twin guard.
         if (!tc.is_object()) continue;
+        const auto* fn = JsonObjectPtr(tc, "function");
         std::string name;
-        if (tc.contains("name") && tc["name"].is_string()) {
-          name = tc["name"].get<std::string>();
-        } else if (tc.contains("function") && tc["function"].is_object()) {
-          const auto& fn = tc["function"];
-          if (fn.contains("name") && fn["name"].is_string()) {
-            name = fn["name"].get<std::string>();
+        if (const auto n = JsonStringOpt(tc, "name")) {
+          name.assign(*n);
+        } else if (fn != nullptr) {
+          if (const auto fn_name = JsonStringOpt(*fn, "name")) {
+            name.assign(*fn_name);
           }
         }
         // The originating call's id. LiteRT-LM does not need it (the Gemma
@@ -412,20 +411,15 @@ asio::awaitable<nlohmann::ordered_json> SubAgentRuntime::RunAsync(
         // must echo it back as tool_call_id — message_map.cc's
         // ToOpenAiMessages rejects a tool-result entry with no id. Same
         // extraction as AgentNode::Run's twin loop (design spec §3.2).
-        std::string call_id;
-        if (tc.contains("id") && tc["id"].is_string()) {
-          call_id = tc["id"].get<std::string>();
-        }
+        std::string call_id(JsonStringView(tc, "id"));
         std::string args;
-        if (tc.contains("arguments")) {
-          args = tc["arguments"].is_string()
-                     ? tc["arguments"].get<std::string>()
-                     : tc["arguments"].dump();
-        } else if (tc.contains("function") && tc["function"].is_object() &&
-                   tc["function"].contains("arguments")) {
-          args = tc["function"]["arguments"].is_string()
-                     ? tc["function"]["arguments"].get<std::string>()
-                     : tc["function"]["arguments"].dump();
+        if (const auto* a = JsonField(tc, "arguments")) {
+          args = a->is_string() ? a->get<std::string>() : a->dump();
+        } else if (fn != nullptr) {
+          if (const auto* fn_args = JsonField(*fn, "arguments")) {
+            args = fn_args->is_string() ? fn_args->get<std::string>()
+                                        : fn_args->dump();
+          }
         }
         // The invocation-local view is a hard boundary: names outside the
         // child slice (or blocked by policy) cannot reach host_tools_.

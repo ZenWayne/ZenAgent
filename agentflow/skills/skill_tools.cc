@@ -21,6 +21,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
+#include "agentflow/core/json_text.h"
 #include "agentflow/skills/skill_utf8.h"
 #include "agentflow/tools/native_fn_tool.h"
 
@@ -279,18 +280,19 @@ std::string LoadSkill(const SkillLibrary& library,
   if (!args.is_object()) {
     return ErrorJson("bad_args", "arguments must be a JSON object");
   }
-  if (!args.contains("name") || !args["name"].is_string() ||
-      args["name"].get<std::string>().empty()) {
+  const auto name_opt = JsonStringOpt(args, "name");
+  if (!name_opt || name_opt->empty()) {
     return ErrorJson("bad_args", "'name' must be a non-empty string");
   }
-  const std::string name = args["name"].get<std::string>();
+  const std::string name(*name_opt);
   bool has_path = false;
   std::string path;
-  if (args.contains("path") && !args["path"].is_null()) {
-    if (!args["path"].is_string()) {
+  if (const json* path_field = JsonField(args, "path");
+      path_field != nullptr && !path_field->is_null()) {
+    if (!path_field->is_string()) {
       return ErrorJson("bad_args", "'path' must be a string");
     }
-    path = args["path"].get<std::string>();
+    path = path_field->get<std::string>();
     // Strict-mode tool calls must include every declared property, so a model
     // that only wants the skill body sends path:"" — there is no file to name.
     // A blank path therefore means "no path", not a file request.
@@ -328,19 +330,21 @@ std::string FindSkill(const SkillLibrary& library,
   if (!args.is_object()) {
     return ErrorJson("bad_args", "arguments must be a JSON object");
   }
-  if (!args.contains("query") || !args["query"].is_string()) {
+  const auto query_opt = JsonStringOpt(args, "query");
+  if (!query_opt) {
     return ErrorJson("bad_args", "'query' must be a string");
   }
-  const std::string query = args["query"].get<std::string>();
+  const std::string query(*query_opt);
   if (absl::StripAsciiWhitespace(query).empty()) {
     return ErrorJson("bad_args", "'query' must not be empty");
   }
   std::size_t limit = static_cast<std::size_t>(kDefaultFindLimit);
-  if (args.contains("limit") && !args["limit"].is_null()) {
-    if (!args["limit"].is_number_integer()) {
+  if (const json* limit_field = JsonField(args, "limit");
+      limit_field != nullptr && !limit_field->is_null()) {
+    if (!limit_field->is_number_integer()) {
       return ErrorJson("bad_args", "'limit' must be an integer");
     }
-    const int value = args["limit"].get<int>();
+    const int value = limit_field->get<int>();
     if (value < 1) return ErrorJson("bad_args", "'limit' must be at least 1");
     limit = std::min<std::size_t>(static_cast<std::size_t>(value),
                                   static_cast<std::size_t>(kMaxFindLimit));
@@ -362,18 +366,19 @@ std::string ReadSkillFile(const SkillLibrary& library,
   if (!args.is_object()) {
     return ErrorJson("bad_args", "arguments must be a JSON object");
   }
-  if (!args.contains("skill") || !args["skill"].is_string()) {
+  const auto skill_opt = JsonStringOpt(args, "skill");
+  if (!skill_opt) {
     return ErrorJson("bad_args", "'skill' must be a string");
   }
-  const std::string skill_name = args["skill"].get<std::string>();
-  const Skill* skill = VisibleSkill(library, visible, skill_name);
+  const Skill* skill = VisibleSkill(library, visible, *skill_opt);
   if (skill == nullptr) {
-    return ErrorJson("unknown_skill", UnknownSkillMessage(visible, skill_name));
+    return ErrorJson("unknown_skill", UnknownSkillMessage(visible, *skill_opt));
   }
-  if (!args.contains("path") || !args["path"].is_string()) {
+  const auto path_opt = JsonStringOpt(args, "path");
+  if (!path_opt) {
     return ErrorJson("bad_args", "'path' must be a string");
   }
-  auto content = ReadSkillFileContent(*skill, args["path"].get<std::string>());
+  auto content = ReadSkillFileContent(*skill, *path_opt);
   if (!content.ok()) return StatusToErrorJson(content.status());
   return *content;
 }
