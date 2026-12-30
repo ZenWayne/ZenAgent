@@ -19,6 +19,7 @@
 #define AGENTFLOW_INFERENCE_DECISION_BACKEND_H_
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -246,7 +247,16 @@ struct GeminiDecisionOptions {
   std::chrono::milliseconds timeout{180};
 };
 
-// Pure wire-mapping helpers exposed for direct unit testing.
+// Pure validation and wire-mapping helpers exposed for shared reuse and direct
+// unit testing.
+inline bool IsValidUnitProbability(double v) noexcept {
+  return std::isfinite(v) && v >= 0.0 && v <= 1.0;
+}
+
+absl::Status ValidateDecisionInputPart(
+    const DecisionInputPart& part,
+    std::string_view context_prefix = "decision");
+
 absl::StatusOr<std::string> BuildDecisionRequestBody(
     std::string_view model, const DecisionRequest& req,
     DecisionWireProtocol protocol = DecisionWireProtocol::kGeminiDecisions);
