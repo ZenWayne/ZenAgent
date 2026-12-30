@@ -3,6 +3,7 @@
 #define AGENTFLOW_OBSERVABILITY_JSON_LOG_H_
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <optional>
@@ -52,6 +53,17 @@ void SetLogServiceName(std::string service);
 // "2026-12-18T00:15:02.341Z".
 std::string FormatUtcTimestampMs(
     std::chrono::system_clock::time_point tp = std::chrono::system_clock::now());
+
+// Returns elapsed milliseconds between `start` and `end`, rounded to 0.1ms.
+inline double ElapsedMs(
+    std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end =
+        std::chrono::steady_clock::now()) {
+  const auto us =
+      std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+          .count();
+  return std::round(static_cast<double>(us) / 100.0) / 10.0;
+}
 
 // Truncates `text` to at most `max_bytes` UTF-8 bytes without splitting a
 // multi-byte UTF-8 sequence, appending "...[truncated]" when truncated.

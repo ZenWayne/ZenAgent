@@ -54,6 +54,26 @@ OUTPUT_COLLECTOR_GRACE_SECONDS = 120
 VALID_MODES: tuple[str, ...] = ("quality", "nightly-coverage")
 VALID_SCOPES: tuple[str, ...] = ("build", "test", "all")
 
+DIRECT_NO_PROXY_DOMAINS: tuple[str, ...] = (
+    "maven.aliyun.com",
+    ".aliyun.com",
+    "mirrors.tencent.com",
+    "mirrors.cloud.tencent.com",
+    "cdn.azul.com",
+    ".azul.com",
+    "bcr.bazel.build",
+    "releases.bazel.build",
+)
+DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
+    "127.0.0.1",
+    "localhost",
+    "host.containers.internal",
+    "zen-bazel-cache",
+    ".svc",
+    ".cluster.local",
+    *DIRECT_NO_PROXY_DOMAINS,
+)
+
 _LOOPBACK_REGISTRY_PREFIXES: tuple[str, ...] = (
     "127.0.0.1:30500/",
     "localhost:30500/",
@@ -255,6 +275,18 @@ def resolve_cluster_target(
     )
 
 
+def _merge_no_proxy(existing: str, extra: tuple[str, ...] = DEFAULT_NO_PROXY_ENTRIES) -> str:
+    entries: list[str] = []
+    seen: set[str] = set()
+    for raw in (*existing.split(","), *extra):
+        item = raw.strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        entries.append(item)
+    return ",".join(entries)
+
+
 def _quality_task_script(scope: str) -> str:
     return (
         "set -euo pipefail\n"
@@ -272,8 +304,6 @@ def _quality_task_script(scope: str) -> str:
         "  rc_extra=()\n"
         '  if [[ -f "$CI_SCRATCH/bazel-remote-cache.rc" ]]; then\n'
         '    rc_extra=("--bazelrc=$CI_SCRATCH/bazel-remote-cache.rc")\n'
-        '    export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache,.svc,.cluster.local"\n'
-        '    export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache,.svc,.cluster.local"\n'
         "  fi\n"
         "  unset FORGEJO_FETCH_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64\n"
         "  bazel --batch --nosystem_rc --nohome_rc \\\n"
@@ -281,6 +311,7 @@ def _quality_task_script(scope: str) -> str:
         '    --bazelrc="$CI_SCRATCH/proxy.bazelrc" \\\n'
         '    "${rc_extra[@]}" \\\n'
         "    coverage //tests/unit/... \\\n"
+        "    '--instrumentation_filter=^//agentflow[/:]' \\\n"
         "    --combined_report=lcov \\\n"
         "    --disk_cache= \\\n"
         "    --jobs=2 --local_resources=memory=2048 --local_test_jobs=4 \\\n"
@@ -324,14 +355,13 @@ def _nightly_coverage_task_script() -> str:
         '  --bazelrc-out "$CI_SCRATCH/remote-cache.bazelrc" \\\n'
         "  --status-out /ci-output/remote-cache-status.json >/dev/null\n"
         "unset FORGEJO_FETCH_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL CI_ZEN_CACHE_CA_B64\n"
-        'export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache,.svc,.cluster.local"\n'
-        'export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,host.containers.internal,zen-bazel-cache,.svc,.cluster.local"\n'
         "bazel --batch --nosystem_rc --nohome_rc \\\n"
         "  --host_jvm_args=-Xmx1g --host_jvm_args=-XX:ActiveProcessorCount=4 \\\n"
         '  --output_user_root="$CI_SCRATCH/bazel-root" \\\n'
         '  --bazelrc="$CI_SCRATCH/proxy.bazelrc" \\\n'
         '  --bazelrc="$CI_SCRATCH/remote-cache.bazelrc" \\\n'
         "  coverage //tests/unit/... \\\n"
+        "  '--instrumentation_filter=^//agentflow[/:]' \\\n"
         "  --combined_report=lcov \\\n"
         "  --disk_cache= \\\n"
         '  "${repo_cache_args[@]}" \\\n'
@@ -390,6 +420,12 @@ def build_job_manifest(
         env_map.get("GITEA_ACTIONS") == "true" or env_map.get("GITHUB_ACTIONS") == "true"
     ):
         env_map["FORGEJO_ACTIONS"] = "true"
+
+    merged_no_proxy = _merge_no_proxy(
+        ",".join(filter(None, (env_map.get("NO_PROXY", ""), env_map.get("no_proxy", ""))))
+    )
+    env_map["NO_PROXY"] = merged_no_proxy
+    env_map["no_proxy"] = merged_no_proxy
 
     env_list = [{"name": k, "value": v} for k, v in sorted(env_map.items())]
 

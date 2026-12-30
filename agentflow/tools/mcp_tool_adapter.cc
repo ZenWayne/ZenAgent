@@ -5,7 +5,6 @@
 #include "agentflow/tools/mcp_tool_adapter.h"
 
 #include <chrono>
-#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -26,13 +25,6 @@ namespace agentflow::mcp {
 namespace {
 
 using json = nlohmann::json;
-
-double ElapsedMs(std::chrono::steady_clock::time_point start) {
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  return std::round(static_cast<double>(us) / 100.0) / 10.0;
-}
 
 std::string McpErrorJson(std::string_view message) {
   json err = {
@@ -106,7 +98,7 @@ asio::awaitable<std::string> McpToolAdapter::Invoke(
     observability::LogError(
         "mcp.call_failed", "MCP tool call timed out", trace,
         {{"tool", remote_name_},
-         {"duration_ms", ElapsedMs(start_tp)},
+         {"duration_ms", observability::ElapsedMs(start_tp)},
          {"timed_out", true},
          {"timeout_ms", timeout_.count()},
          {"status_code", "DEADLINE_EXCEEDED"},

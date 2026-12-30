@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
 #include <random>
 #include <string>
@@ -12,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include <nlohmann/json.hpp>
 
 namespace agentflow::observability {
@@ -82,14 +83,6 @@ struct RequestTraceContext {
     return !all_zero;
   }
 
-  static std::string ToLowerAscii(std::string_view value) {
-    std::string out(value);
-    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-      return static_cast<char>(std::tolower(c));
-    });
-    return out;
-  }
-
   // Extracts the 32-hex lowercase trace_id from a W3C traceparent header
   // ("00-<32hex>-<16hex>-<2hex>"), or returns empty string if invalid.
   static std::string ExtractTraceIdFromTraceparent(std::string_view tp) {
@@ -109,11 +102,13 @@ struct RequestTraceContext {
       }
       return true;
     };
-    if (!is_hex_pair(version) || ToLowerAscii(version) == "ff") return {};
+    if (!is_hex_pair(version) || absl::EqualsIgnoreCase(version, "ff")) {
+      return {};
+    }
     if (!IsValidHexId(tid, 32)) return {};
     if (!IsValidHexId(sid, 16)) return {};
     if (!is_hex_pair(flags)) return {};
-    return ToLowerAscii(tid);
+    return absl::AsciiStrToLower(tid);
   }
 
   // Returns true iff `tp` is a syntactically valid W3C traceparent header
@@ -133,7 +128,9 @@ struct RequestTraceContext {
   // W3C Trace Context format, otherwise synthesizes a valid W3C traceparent
   // from `trace_id` if `trace_id` is a valid 32-hex string.
   std::string EffectiveTraceparent() const {
-    if (IsValidTraceparent(traceparent)) return ToLowerAscii(traceparent);
+    if (IsValidTraceparent(traceparent)) {
+      return absl::AsciiStrToLower(traceparent);
+    }
     if (IsValidHexId(trace_id, 32)) {
       thread_local std::mt19937_64 rng([]() {
         std::random_device rd;
@@ -151,7 +148,7 @@ struct RequestTraceContext {
       std::string out;
       out.reserve(55);
       out.append("00-");
-      out.append(ToLowerAscii(trace_id));
+      out.append(absl::AsciiStrToLower(trace_id));
       out.push_back('-');
       out.append(span_hex.data(), span_hex.size());
       out.append("-01");
@@ -187,10 +184,9 @@ struct RequestTraceContext {
       std::vector<std::pair<std::string, std::string>>& headers,
       std::string_view name, std::string_view value) {
     if (!IsValidHeaderName(name) || !IsSafeHeaderValue(value)) return;
-    const std::string want = ToLowerAscii(name);
     const bool exists = std::any_of(
         headers.begin(), headers.end(),
-        [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
+        [name](const auto& kv) { return absl::EqualsIgnoreCase(kv.first, name); });
     if (!exists) {
       headers.emplace_back(std::string(name), std::string(value));
     }
@@ -203,17 +199,16 @@ struct RequestTraceContext {
       std::vector<std::pair<std::string, std::string>>& headers,
       std::string_view name, std::string_view value) {
     if (!IsValidHeaderName(name) || !IsSafeHeaderValue(value)) return;
-    const std::string want = ToLowerAscii(name);
     auto it = std::find_if(
         headers.begin(), headers.end(),
-        [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
+        [name](const auto& kv) { return absl::EqualsIgnoreCase(kv.first, name); });
     if (it != headers.end()) {
       it->first = std::string(name);
       it->second = std::string(value);
       headers.erase(
           std::remove_if(std::next(it), headers.end(),
-                         [&want](const auto& kv) {
-                           return ToLowerAscii(kv.first) == want;
+                         [name](const auto& kv) {
+                           return absl::EqualsIgnoreCase(kv.first, name);
                          }),
           headers.end());
     } else {

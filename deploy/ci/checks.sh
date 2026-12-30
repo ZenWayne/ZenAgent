@@ -259,11 +259,28 @@ print(
 )
 PY
 )
-if [[ $rc_enabled == "true" ]]; then
-  for proxy_var in NO_PROXY no_proxy; do
-    cur_np=${!proxy_var:-}
-    export "$proxy_var=${cur_np:+${cur_np},}${rc_host},127.0.0.1,localhost,host.containers.internal,zen-bazel-cache"
+append_no_proxy() {
+  local additions=$1 var cur entry
+  local -a items=()
+  IFS=',' read -r -a items <<<"$additions"
+  for var in NO_PROXY no_proxy; do
+    cur=${!var:-}
+    for entry in "${items[@]}"; do
+      [[ -n $entry ]] || continue
+      case ",$cur," in
+        *,"$entry",*) ;;
+        *) cur=${cur:+${cur},}$entry ;;
+      esac
+    done
+    export "$var=$cur"
   done
+}
+
+# Keep local/cluster services and fast domestic mirrors/CDNs off the egress proxy.
+append_no_proxy "127.0.0.1,localhost,host.containers.internal,zen-bazel-cache,.svc,.cluster.local,maven.aliyun.com,.aliyun.com,mirrors.tencent.com,mirrors.cloud.tencent.com,cdn.azul.com,.azul.com,bcr.bazel.build,releases.bazel.build"
+
+if [[ $rc_enabled == "true" ]]; then
+  append_no_proxy "$rc_host"
   log "remote cache: enabled mode=$rc_mode upload=$rc_upload probe_403=$rc_probe abi=$rc_abi endpoint=$rc_endpoint ($rc_reason)"
 else
   log "remote cache: disabled ($rc_reason); using private container scratch output tree"

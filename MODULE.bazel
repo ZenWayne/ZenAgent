@@ -197,5 +197,9 @@ maven.install(
         "com.google.protobuf:protobuf-java:4.31.1",
         "junit:junit:4.13.2",
     ],
+    repositories = [
+        "https://maven.aliyun.com/repository/public",
+        "https://mirrors.cloud.tencent.com/nexus/repository/maven-public/",
+    ],
 )
 use_repo(maven, "agentflow_maven")
