@@ -1103,5 +1103,149 @@ TEST(ContextCompactorTest,
   EXPECT_NE(find_tool("m2").find("status=error"), std::string::npos);
 }
 
+TEST(ContextCompactorTest,
+     TwoStageOnDemandRestoreKeepsArchivedRawWhilePreservingRecentMasks) {
+  const json system_msg = {{"role", "system"}, {"content", "Static sys."}};
+  const std::string raw_old_read_1 =
+      "old read v1\n" + std::string(1400, 'r');
+  const std::string raw_old_exec =
+      "old exec output\n" + std::string(1400, 'x');
+  const std::string raw_recent_stale =
+      "recent stale output\n" + std::string(1400, 's');
+  const std::string raw_recent_latest =
+      "recent latest output\n" + std::string(1400, 'l');
+
+  std::vector<json> history = {
+      system_msg,
+      // Turn 1 (archived): has both a superseded read and a stale exec result.
+      {{"role", "user"}, {"content", std::string(1200, 'u')}},
+      MakeToolCallMsg("old_r1", "read_file", R"({"path":"spec.md"})"),
+      MakeToolResultMsg("old_r1", raw_old_read_1),
+      MakeToolCallMsg("old_exec", "run_sandbox", R"({"step":1})"),
+      MakeToolResultMsg("old_exec", raw_old_exec),
+      {{"role", "assistant"}, {"content", std::string(1200, 'a')}},
+      // Turn 2 (kept recent): has a stale tool output outside the 1-batch
+      // protection window plus a newer protected read of spec.md.
+      {{"role", "user"}, {"content", std::string(1200, 'q')}},
+      MakeToolCallMsg("rec_stale", "run_sandbox", R"({"step":2})"),
+      MakeToolResultMsg("rec_stale", raw_recent_stale),
+      MakeToolCallMsg("rec_r2", "read_file", R"({"path":"spec.md"})"),
+      MakeToolResultMsg("rec_r2", raw_recent_latest),
+      {{"role", "assistant"}, {"content", "final recent reply"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 1200;  // soft threshold = 720
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 1;
+  cfg.protect_recent_tool_batches = 1;  // protects only rec_r2
+  cfg.protect_recent_tool_tokens = 50;
+  cfg.min_tool_prune_tokens = 200;
+  cfg.min_maskable_tool_chars = 512;
+
+  std::vector<json> archived_cb_capture;
+  auto res = CompactContext(
+      history, cfg, [&](const std::vector<json>& archived) {
+        archived_cb_capture = archived;
+        return std::string("archive://on-demand-restore");
+      });
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  // old_r1 (superseded), old_exec (masked), rec_stale (masked) => 3 masked.
+  EXPECT_EQ(res->masked_tool_messages, 3u);
+  EXPECT_EQ(res->archived_messages, archived_cb_capture);
+
+  auto find_content = [](const std::vector<json>& msgs,
+                         const std::string& call_id) -> std::string {
+    for (const auto& m : msgs) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == call_id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+
+  // Archived messages (both callback and result) hold 100% raw unmasked text.
+  EXPECT_EQ(find_content(archived_cb_capture, "old_r1"), raw_old_read_1);
+  EXPECT_EQ(find_content(archived_cb_capture, "old_exec"), raw_old_exec);
+  EXPECT_EQ(find_content(res->archived_messages, "old_r1"), raw_old_read_1);
+  EXPECT_EQ(find_content(res->archived_messages, "old_exec"), raw_old_exec);
+
+  // Recent turn's stale tool output stays masked, while protected latest stays raw.
+  const std::string rec_stale_out = find_content(res->messages, "rec_stale");
+  EXPECT_EQ(rec_stale_out.rfind("[Tool Output Masked", 0), 0u);
+  EXPECT_EQ(find_content(res->messages, "rec_r2"), raw_recent_latest);
+  EXPECT_TRUE(ValidateForkableHistory(StripLeadingSystem(res->messages)).ok());
+}
+
+TEST(ContextCompactorTest,
+     GenericSuffixAndPriorityToolArgPointerExtractionIsDomainAgnostic) {
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "invoke generic domain tools"}},
+      // Core key (file_path) must not duplicate when suffix pass checks *_path,
+      // and arbitrary domain *_id / *_path keys are extracted deterministically.
+      MakeToolCallMsg(
+          "g1", "custom_tool",
+          R"({"file_path":"src/main.cc","order_id":"ord_42","workspace_path":"/ws/a","query":"ignored_4th"})"),
+      MakeToolResultMsg("g1", "ok g1\n" + std::string(1000, 'a')),
+      // Pure generic suffix keys (*_dir, *_uri, *_url) without core keys.
+      MakeToolCallMsg(
+          "g2", "fetch_tool",
+          R"({"cache_dir":"/tmp/c","artifact_uri":"s3://b/k","callback_url":"https://cb.local","name":"secondary"})"),
+      MakeToolResultMsg("g2", "ok g2\n" + std::string(1000, 'b')),
+      // Fallback to secondary generic keys when no core/suffix keys exist.
+      MakeToolCallMsg(
+          "g3", "search_tool",
+          R"({"query":"context_compactor","target":"openai","extra":"x"})"),
+      MakeToolResultMsg("g3", "ok g3\n" + std::string(1000, 'c')),
+      // Protected recent batch.
+      MakeToolCallMsg("g4", "status_tool", R"({"id":"latest"})"),
+      MakeToolResultMsg("g4", "ok"),
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 1000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.protect_recent_tool_batches = 1;
+  cfg.protect_recent_tool_tokens = 50;
+  cfg.min_tool_prune_tokens = 200;
+  cfg.min_maskable_tool_chars = 512;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 3u);
+
+  auto find_tool = [&](const std::string& id) -> std::string {
+    for (const auto& m : res->messages) {
+      if (m.value("role", "") == "tool" &&
+          m.value("tool_call_id", "") == id) {
+        return m.at("content").get<std::string>();
+      }
+    }
+    return {};
+  };
+
+  const std::string m1 = find_tool("g1");
+  EXPECT_NE(m1.find("ref=file_path=src/main.cc,order_id=ord_42,"
+                    "workspace_path=/ws/a"),
+            std::string::npos);
+  // file_path appears once (not duplicated by *_path suffix scan).
+  const std::size_t first_fp = m1.find("file_path=");
+  ASSERT_NE(first_fp, std::string::npos);
+  EXPECT_EQ(m1.find("file_path=", first_fp + 1), std::string::npos);
+
+  const std::string m2 = find_tool("g2");
+  EXPECT_NE(m2.find("ref=artifact_uri=s3://b/k,cache_dir=/tmp/c,"
+                    "callback_url=https://cb.local"),
+            std::string::npos);
+
+  const std::string m3 = find_tool("g3");
+  EXPECT_NE(m3.find("ref=target=openai,query=context_compactor"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace agentflow::openai
