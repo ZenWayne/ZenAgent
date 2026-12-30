@@ -6,13 +6,13 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include <asio/as_tuple.hpp>
@@ -39,13 +39,6 @@ using json = nlohmann::json;
 bool IsRetryable(const absl::Status& s) {
   return s.code() == absl::StatusCode::kUnavailable ||
          s.code() == absl::StatusCode::kResourceExhausted;
-}
-
-double ElapsedMs(std::chrono::steady_clock::time_point start) {
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  return std::round(static_cast<double>(us) / 100.0) / 10.0;
 }
 
 std::string SanitizeUtf8(std::string_view text) {
@@ -114,7 +107,7 @@ class OpenAiConversation : public IConversation {
           effective_trace,
           {{"model", last_model},
            {"model_route", last_route},
-           {"duration_ms", ElapsedMs(send_start)},
+           {"duration_ms", observability::ElapsedMs(send_start)},
            {"retries", 0},
            {"status_code", "CANCELLED"}});
       co_return absl::CancelledError("cancelled");
@@ -179,7 +172,7 @@ class OpenAiConversation : public IConversation {
             effective_trace,
             {{"model", last_model},
              {"model_route", last_route},
-             {"duration_ms", ElapsedMs(send_start)},
+             {"duration_ms", observability::ElapsedMs(send_start)},
              {"retries", attempt},
              {"status_code", "CANCELLED"}});
         co_return absl::CancelledError("cancelled");
@@ -282,7 +275,7 @@ class OpenAiConversation : public IConversation {
       const bool effective_strict_tools =
           opts_.strict_tools &&
           (!has_override || effective_model == opts_.model ||
-           effective_model.rfind("deepseek", 0) == 0);
+           absl::StartsWith(effective_model, "deepseek"));
       const std::string_view body_cache_key =
           (opts_.prompt_cache.send_prompt_cache_key && !affinity_key.empty())
               ? std::string_view(affinity_key)
@@ -299,7 +292,7 @@ class OpenAiConversation : public IConversation {
           req,
           [&](std::string_view frame) -> asio::awaitable<void> {
             if (!ttft_ms.has_value()) {
-              ttft_ms = ElapsedMs(attempt_start);
+              ttft_ms = observability::ElapsedMs(attempt_start);
             }
             std::string delta = acc.Feed(frame);
             if (delta.empty()) co_return;
@@ -318,7 +311,7 @@ class OpenAiConversation : public IConversation {
         json telemetry = {
             {"model", origin.model},
             {"model_route", model_route},
-            {"duration_ms", ElapsedMs(send_start)},
+            {"duration_ms", observability::ElapsedMs(send_start)},
             {"prompt_tokens", acc.input_tokens()},
             {"cached_input_tokens", acc.cached_input_tokens()},
             {"completion_tokens", acc.output_tokens()},
@@ -355,7 +348,7 @@ class OpenAiConversation : public IConversation {
         json fail_fields = {
             {"model", origin.model},
             {"model_route", model_route},
-            {"duration_ms", ElapsedMs(send_start)},
+            {"duration_ms", observability::ElapsedMs(send_start)},
             {"retries", attempt},
             {"partial_output", emitted},
             {"status_code", "CANCELLED"},
@@ -376,7 +369,7 @@ class OpenAiConversation : public IConversation {
         json fail_fields = {
             {"model", origin.model},
             {"model_route", model_route},
-            {"duration_ms", ElapsedMs(send_start)},
+            {"duration_ms", observability::ElapsedMs(send_start)},
             {"retries", attempt},
             {"partial_output", true},
             {"status_code", absl::StatusCodeToString(status.code())},
@@ -392,7 +385,7 @@ class OpenAiConversation : public IConversation {
         json fail_fields = {
             {"model", origin.model},
             {"model_route", model_route},
-            {"duration_ms", ElapsedMs(send_start)},
+            {"duration_ms", observability::ElapsedMs(send_start)},
             {"retries", attempt},
             {"partial_output", false},
             {"status_code", absl::StatusCodeToString(status.code())},
@@ -415,7 +408,7 @@ class OpenAiConversation : public IConversation {
            {"attempt", attempt + 1},
            {"max_retries", opts_.max_retries},
            {"backoff_ms", backoff.count()},
-           {"duration_ms", ElapsedMs(attempt_start)},
+           {"duration_ms", observability::ElapsedMs(attempt_start)},
            {"status_code", absl::StatusCodeToString(status.code())},
            {"error", observability::TruncateUtf8(status.message(), 512)}});
 
@@ -430,7 +423,7 @@ class OpenAiConversation : public IConversation {
     json exhausted_fields = {
         {"model", last_model},
         {"model_route", last_route},
-        {"duration_ms", ElapsedMs(send_start)},
+        {"duration_ms", observability::ElapsedMs(send_start)},
         {"retries", last_attempt},
         {"partial_output", false},
         {"status_code", absl::StatusCodeToString(last.code())},

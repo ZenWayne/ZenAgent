@@ -5,7 +5,6 @@
 #include "agentflow/net/http_parse.h"
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 
 #include "absl/status/status.h"
@@ -21,16 +20,6 @@ std::pair<std::string_view, std::string_view> SplitOnce(std::string_view s,
   const auto pos = s.find(sep);
   if (pos == std::string_view::npos) return {s, {}};
   return {s.substr(0, pos), s.substr(pos + sep.size())};
-}
-
-std::string_view TrimAscii(std::string_view s) {
-  while (!s.empty() && absl::ascii_isspace(static_cast<unsigned char>(s.front()))) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && absl::ascii_isspace(static_cast<unsigned char>(s.back()))) {
-    s.remove_suffix(1);
-  }
-  return s;
 }
 
 }  // namespace
@@ -114,8 +103,8 @@ absl::StatusOr<ResponseHead> ParseResponseHead(std::string_view buf) {
     remaining = tail;
     if (line.empty()) continue;
     auto [name, value] = SplitOnce(line, ":");
-    std::string lname = absl::AsciiStrToLower(TrimAscii(name));
-    std::string lvalue(TrimAscii(value));
+    std::string lname = absl::AsciiStrToLower(absl::StripAsciiWhitespace(name));
+    std::string lvalue(absl::StripAsciiWhitespace(value));
     if (lname == "transfer-encoding" &&
         absl::AsciiStrToLower(lvalue).find("chunked") != std::string::npos) {
       head.chunked = true;

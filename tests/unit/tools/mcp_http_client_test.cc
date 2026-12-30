@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
@@ -814,10 +815,9 @@ TEST(McpHttpClient, AdapterTimeoutOverRealMcpClientEmitsSingleTimedOutLog) {
 
 std::size_t CountHeaderCaseInsensitive(const net::HttpRequest& req,
                                        std::string_view name) {
-  const std::string want = observability::RequestTraceContext::ToLowerAscii(name);
   std::size_t count = 0;
   for (const auto& [k, v] : req.headers) {
-    if (observability::RequestTraceContext::ToLowerAscii(k) == want) {
+    if (absl::EqualsIgnoreCase(k, name)) {
       ++count;
     }
   }
@@ -826,9 +826,8 @@ std::size_t CountHeaderCaseInsensitive(const net::HttpRequest& req,
 
 std::string HeaderOfCaseInsensitive(const net::HttpRequest& req,
                                     std::string_view name) {
-  const std::string want = observability::RequestTraceContext::ToLowerAscii(name);
   for (const auto& [k, v] : req.headers) {
-    if (observability::RequestTraceContext::ToLowerAscii(k) == want) {
+    if (absl::EqualsIgnoreCase(k, name)) {
       return v;
     }
   }

@@ -10,10 +10,8 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -24,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include <asio/as_tuple.hpp>
 #include <asio/cancellation_type.hpp>
 #include <asio/co_spawn.hpp>
@@ -58,20 +57,6 @@ constexpr const char* kClientVersion = "0.1.0";
 // Desktop default CA bundle, used when neither an injected http client nor
 // MCP_CA_PATH supplies one. Same fallback as examples/remote-llm/main.cc.
 constexpr const char* kDefaultCaPath = "/etc/ssl/certs/ca-certificates.crt";
-
-std::string ToLowerAscii(std::string_view s) {
-  std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return std::tolower(c); });
-  return out;
-}
-
-double ElapsedMs(std::chrono::steady_clock::time_point start) {
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - start)
-                      .count();
-  return std::round(static_cast<double>(us) / 100.0) / 10.0;
-}
 
 ToolSchema ToolSchemaFromMcp(const json& tool) {
   ToolSchema s;
@@ -174,7 +159,7 @@ class McpClient::Impl
           level, "mcp.call_failed", "MCP tool call failed", trace,
           {{"tool", std::string(name)},
            {"server", spec_.command_or_url()},
-           {"duration_ms", ElapsedMs(start_tp)},
+           {"duration_ms", observability::ElapsedMs(start_tp)},
            {"timed_out", false},
            {"status_code", absl::StatusCodeToString(s.code())},
            {"error", observability::TruncateUtf8(s.message(), 512)}});
@@ -261,14 +246,14 @@ class McpClient::Impl
       req.headers = BuildMcpHttpHeaders(http_session_id_);
       for (const auto& [name, value] : spec_.headers()) {
         auto it = std::find_if(req.headers.begin(), req.headers.end(), [&](const auto& h) {
-          return ToLowerAscii(h.first) == ToLowerAscii(name);
+          return absl::EqualsIgnoreCase(h.first, name);
         });
         if (it == req.headers.end()) req.headers.emplace_back(name, value);
         else it->second = value;
       }
       for (auto& [name, value] : req.headers) {
-        if (ToLowerAscii(name) == "accept") value = "text/event-stream";
-        if (ToLowerAscii(name) == "mcp-session-id") value = http_session_id_;
+        if (absl::EqualsIgnoreCase(name, "accept")) value = "text/event-stream";
+        if (absl::EqualsIgnoreCase(name, "mcp-session-id")) value = http_session_id_;
       }
       if (!http_last_event_id_.empty()) req.headers.emplace_back("Last-Event-ID", http_last_event_id_);
       net::HttpResponseHead head;
@@ -485,10 +470,9 @@ class McpClient::Impl
       // feature (mcp_http_codec.cc); doing a case-sensitive match here would
       // let e.g. a spec-provided "content-type" append a duplicate header
       // instead of overriding BuildMcpHttpHeaders's "Content-Type".
-      const std::string want = ToLowerAscii(k);
       auto it = std::find_if(
           req.headers.begin(), req.headers.end(),
-          [&want](const auto& kv) { return ToLowerAscii(kv.first) == want; });
+          [&k](const auto& kv) { return absl::EqualsIgnoreCase(kv.first, k); });
       if (it != req.headers.end()) {
         it->second = v;
       } else {
