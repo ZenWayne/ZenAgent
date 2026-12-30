@@ -89,7 +89,7 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 | --- | --- | --- |
 | `build` | `bazel build //agentflow/...` | 框架全部 C++ 库、proto、JNI/Kotlin 目标编译通过 |
 | `test` | `bazel test //tests/unit/...` | 单元测试全部执行且通过 |
-| `all`（默认） | 单次 `bazel test --build_tests_only=false` | 单次 Skyframe 分析图同时完成构建与测试 |
+| `all`（默认） | 容器内驻留 Bazel Server：`build --jobs=2` + `test --jobs=4 --local_test_jobs=4` | 单驻留 Server 零二次 JVM 冷启动与重复 Skyframe 分析，编译保 3Gi 并发红线、单测 4 路并行 |
 
 - **全量兜底（`master` push、`conservative`、`nightly-coverage`）**：始终执行完整 `//agentflow/...` 与 `//tests/unit/...`。
 - **`pre_merge` Scoped `rdeps` 选测（`deploy/ci/bazel_target_selector.py`）**：仅当 `workflow_dispatch` 且 `classification_mode=scoped`、`CI_COMPARISON_BASE` 可达且未触及全局构建/工具链/CI 配置（`MODULE.bazel`、`WORKSPACE*`、`.bazelrc`、`.bazelversion`、`bazel/**`、`.bcr-override/**`、`third_party/**`、`deploy/ci/**`、`.forgejo/**`、`*.bzl`）时，通过 `bazel query` `rdeps` 计算受影响的 `//agentflow/...` 与 `//tests/unit/...` 子集；任何异常、空测试集或全局变更均 Fail-Closed 回退全量，完整选测记录写入 `results/target-selection.json` 随 `ci-bazel-evidence` 上传。
