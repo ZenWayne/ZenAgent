@@ -117,14 +117,17 @@ cc_library(
     deps = [
         ":model_route_evaluator",
         ":pre_turn_rules",
+        ":warmup_candidates",
         "//agentflow/core",
         "//agentflow/inference:decision_backend",
         "//agentflow/observability:json_log",
         "//agentflow/runtime:structured_concurrency",
+        "//agentflow/tools",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@asio",
+        "@nlohmann_json//:json",
     ],
 )
 

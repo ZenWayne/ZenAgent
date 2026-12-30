@@ -129,9 +129,13 @@ asio::awaitable<DecisionBranchOutcome> RunDecisionBranch(
   CandidateRecallBatchResult recall_batch;
   if (config.decision_backend != nullptr &&
       HasValidDecisionInput(request.decision_input)) {
+    CandidateRecallToolContext tool_ctx;
+    tool_ctx.extra_tools = &request.extra_tools;
+    tool_ctx.tool_registry = request.tool_registry;
+    tool_ctx.is_read_only_tool = config.is_read_only_tool;
     recall_batch = co_await RecallAsyncCandidates(
         config.warmup_rules, request.decision_input, request.state,
-        request.turn_id, branch_cancel);
+        request.turn_id, branch_cancel, tool_ctx);
     outcome.candidate_recalls = std::move(recall_batch.records);
   }
 
@@ -384,6 +388,17 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
   }
   for (const auto& [qid, hit] : unique_hits) {
     result.resolved_choices.emplace(qid, hit.candidate.key);
+  }
+  for (const auto& sel : selected) {
+    if (config_.warmup_rules[sel.rule_index].action ==
+        WarmupAction::kSelectOnly) {
+      result.selected_candidates.push_back(SelectedCandidateRecord{
+          .rule_id = sel.rule_id,
+          .candidate = sel.candidate,
+          .confidence = sel.confidence,
+          .probability = sel.probability,
+      });
+    }
   }
   if (!result.ambiguous_resolutions.empty()) {
     result.ambiguous_context_prompt = result.FormatAmbiguousContextPrompt();

@@ -117,6 +117,13 @@ struct WarmupExecutionRecord {
   std::string upstream_rule_id;
 };
 
+struct SelectedCandidateRecord {
+  std::string rule_id;
+  WarmupCandidate candidate;
+  double confidence = 0.0;
+  double probability = 0.0;
+};
+
 // ── PreTurnAccelerator Config, Request & Result ──────────────────────────────
 
 struct PreTurnAcceleratorConfig {
@@ -207,6 +214,10 @@ struct PreTurnResult {
   // cascaded / dependent warmups).
   std::vector<WarmupExecutionRecord> warmups;
   std::size_t injected_warmup_count = 0;
+
+  // Selected candidates produced by WarmupAction::kSelectOnly rules (preserving
+  // WarmupCandidate::metadata without executing downstream tools).
+  std::vector<SelectedCandidateRecord> selected_candidates;
 
   // Winning candidate key per upstream rule that achieved a high-confidence
   // unique Direct Hit (rule_id -> candidate key).

@@ -333,4 +333,49 @@ absl::StatusOr<std::string> BuildDependentArgs(
   return std::string("{}");
 }
 
+std::shared_ptr<Tool> ResolveWarmupTool(
+    const std::shared_ptr<Tool>& direct_tool,
+    const std::vector<std::shared_ptr<Tool>>& extra_tools,
+    const std::shared_ptr<ToolRegistry>& tool_registry,
+    std::string_view tool_name) {
+  if (direct_tool &&
+      (tool_name.empty() || direct_tool->Schema().name == tool_name)) {
+    return direct_tool;
+  }
+  for (const auto& extra : extra_tools) {
+    if (extra && extra->Schema().name == tool_name) {
+      return extra;
+    }
+  }
+  if (tool_registry) {
+    return tool_registry->Find(tool_name);
+  }
+  return nullptr;
+}
+
+bool ValidateWarmupReadOnlyPolicy(
+    const std::function<bool(std::string_view)>& is_read_only_tool,
+    std::string_view tool_name, absl::Status* out_status) {
+  if (!is_read_only_tool) return true;
+  bool allowed = false;
+  std::string err_msg;
+  try {
+    allowed = is_read_only_tool(tool_name);
+  } catch (const std::exception& e) {
+    allowed = false;
+    err_msg = absl::StrCat("is_read_only_tool predicate threw: ", e.what());
+  } catch (...) {
+    allowed = false;
+    err_msg = "is_read_only_tool predicate threw unknown exception";
+  }
+  if (!allowed) {
+    *out_status = absl::PermissionDeniedError(
+        err_msg.empty()
+            ? absl::StrCat("tool '", tool_name, "' is not authorized read-only")
+            : err_msg);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace agentflow::accelerator

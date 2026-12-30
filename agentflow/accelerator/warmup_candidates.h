@@ -18,11 +18,14 @@
 #include <unordered_set>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 
 #include "agentflow/accelerator/pre_turn_rules.h"
 #include "agentflow/core/state.h"
 #include "agentflow/inference/decision_backend.h"
+#include "agentflow/tools/tool.h"
+#include "agentflow/tools/tool_registry.h"
 
 namespace agentflow::accelerator {
 
@@ -70,6 +73,20 @@ absl::StatusOr<std::string> BuildDependentArgs(
     const std::function<std::string(const WarmupCandidate&)>& args_builder,
     std::string_view upstream_rule_id,
     const WarmupCandidate& upstream_candidate);
+
+// Resolves a read-only tool with precedence: direct_tool -> extra_tools ->
+// tool_registry.
+std::shared_ptr<Tool> ResolveWarmupTool(
+    const std::shared_ptr<Tool>& direct_tool,
+    const std::vector<std::shared_ptr<Tool>>& extra_tools,
+    const std::shared_ptr<ToolRegistry>& tool_registry,
+    std::string_view tool_name);
+
+// Verifies `tool_name` against `is_read_only_tool` (Fail-Open: catches
+// exceptions and writes PermissionDeniedError into `out_status`).
+bool ValidateWarmupReadOnlyPolicy(
+    const std::function<bool(std::string_view)>& is_read_only_tool,
+    std::string_view tool_name, absl::Status* out_status);
 
 }  // namespace agentflow::accelerator
 

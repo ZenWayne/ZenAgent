@@ -222,6 +222,9 @@ void AppendPrimaryWarmups(
     std::vector<PendingWarmup>* pending) {
   for (const auto& sel : selected) {
     const ToolWarmupRule& rule = warmup_rules[sel.rule_index];
+    if (rule.action == WarmupAction::kSelectOnly) {
+      continue;
+    }
     const bool has_children = !rule.cascade_tools.empty() ||
                               rules_with_dependents.contains(sel.rule_id);
     // Pure upstream selector rules (no tool of their own, only driving
@@ -254,6 +257,7 @@ void AppendCascadeToolWarmups(
     if (hit_it == unique_hits.end()) continue;
     const auto& hit = hit_it->second;
     const ToolWarmupRule& upstream_rule = warmup_rules[prepared.rule_index];
+    if (upstream_rule.action == WarmupAction::kSelectOnly) continue;
 
     for (std::size_t ci = 0; ci < upstream_rule.cascade_tools.size(); ++ci) {
       const CascadeToolSpec& spec = upstream_rule.cascade_tools[ci];

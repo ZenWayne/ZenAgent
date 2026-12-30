@@ -96,6 +96,9 @@ struct WarmupCandidate {
   // Description fed into the DecisionQuestion criteria (non-empty; defaults to
   // `key` if left empty when building dynamic candidates).
   std::string description;
+  // Optional pass-through payload (e.g. formatted index line) returned verbatim
+  // in PreTurnResult::selected_candidates when selected.
+  std::string metadata;
   // Read-only tool name to invoke; if empty, falls back to
   // ToolWarmupRule::tool_name (or ToolWarmupRule::tool->Schema().name).
   std::string tool_name;
@@ -134,6 +137,32 @@ struct CandidateRecallRecord {
   bool degraded = false;
   double latency_ms = 0.0;
   absl::Status status = absl::OkStatus();
+};
+
+// Declarative read-only tool candidate source executed in Phase 0.
+struct ToolCandidateSource {
+  // Required read-only tool name (verified via is_read_only_tool).
+  std::string tool_name;
+  std::string query_arg = "query";
+  std::string limit_arg = "limit";
+  std::size_t top_k = 12;
+  // Optional static JSON object merged into tool invocation arguments.
+  std::string extra_args_json;
+  // Response parsing fields (unwraps MCP content[].text / structuredContent).
+  std::string candidates_field = "skills";
+  std::string key_field = "slug";
+  std::string description_field = "description";
+  std::string metadata_field = "index_line";
+  std::string args_field;
+  std::string args_key_param;
+};
+
+enum class WarmupAction {
+  // Execute matched read-only tool(s) and inject synthetic ToolExchange.
+  kExecuteTool,
+  // Record selected candidates (with metadata) in
+  // PreTurnResult::selected_candidates without executing downstream tools.
+  kSelectOnly,
 };
 
 // Declarative JSON-backed State candidate extractor (zero lambdas needed).
@@ -203,6 +232,7 @@ struct ToolWarmupRule {
   std::string id;
   std::string instructions;
   WarmupQuestionMode question_mode = WarmupQuestionMode::kAuto;
+  WarmupAction action = WarmupAction::kExecuteTool;
 
   // Optional direct binding to a read-only agentflow::Tool. Takes precedence
   // over resolving `tool_name` from PreTurnRequest::extra_tools/tool_registry
@@ -214,6 +244,7 @@ struct ToolWarmupRule {
   // Candidate sources (composed in order: static -> async_recalled ->
   // state_json -> state_fn -> skill_source, deduplicated by candidate key).
   std::vector<WarmupCandidate> static_candidates;
+  std::optional<ToolCandidateSource> tool_candidate_source;
   AsyncCandidateResolver async_candidate_resolver;
   // Per-rule timeout for `async_candidate_resolver`.
   // > 0ms enforces an independent deadline; <= 0ms disables the per-rule

@@ -28,6 +28,7 @@
 
 #include "agentflow/core/cancel.h"
 #include "agentflow/core/state.h"
+#include "agentflow/inference/chat_backend.h"
 #include "agentflow/inference/decision_backend.h"
 #include "agentflow/inference/model_catalog.h"
 #include "agentflow/runtime/actor_scheduler.h"
@@ -102,7 +103,7 @@ asio::awaitable<bool> SleepCancellable(std::chrono::milliseconds duration,
 PreTurnResult RunAccelerator(const PreTurnAccelerator& accel,
                              const PreTurnRequest& req,
                              const CancelToken& cancel = {}) {
-  runtime::ActorScheduler sched(2);
+  runtime::ActorScheduler sched({.io_threads = 2, .blocking_threads = 1});
   auto strand = sched.MakeStrand();
   auto fut = asio::co_spawn(
       strand,
@@ -141,7 +142,7 @@ AsyncCandidateResolver MakeEmptyResolver() {
 }
 
 State MakeFallbackState() {
-  return MakeJsonState(nlohmann::ordered_json{
+  return State::FromJson(nlohmann::ordered_json{
       {"fallback_items",
        nlohmann::ordered_json::array(
            {{{"id", "fb_1"}, {"description", "Fallback item 1"}}})}});
@@ -243,9 +244,10 @@ TEST(WarmupCandidateRecallTest,
   cfg.warmup_rules.push_back(std::move(rule));
   ASSERT_TRUE(PreTurnAccelerator::ValidateConfig(cfg).ok());
 
-  auto chat_backend = std::make_shared<testing::FakeChatBackend>();
-  auto conv = chat_backend->StartConversation("system prompt", {});
-  State state = MakeJsonState(nlohmann::ordered_json{{"k", "v"}});
+  auto chat_backend = std::make_shared<testing::FakeChatBackend>(
+      std::vector<std::string>{});
+  auto conv = chat_backend->CreateConversation(ChatConversationOptions{});
+  State state = State::FromJson(nlohmann::ordered_json{{"k", "v"}});
   PreTurnRequest req;
   req.decision_input = DecisionInput::FromParts(
       {DecisionInputPart::Text("first line"),
@@ -275,7 +277,7 @@ TEST(WarmupCandidateRecallTest,
 }
 
 TEST(WarmupCandidateRecallTest, CandidateMergeOrderAndClosedSetCap) {
-  State state = MakeJsonState(nlohmann::ordered_json{
+  State state = State::FromJson(nlohmann::ordered_json{
       {"items", nlohmann::ordered_json::array({
                     {{"id", "k_async"}, {"description", "from_state_json"}},
                     {{"id", "k_state_json"}, {"description", "from_state_json"}},
@@ -479,7 +481,7 @@ TEST(WarmupCandidateRecallTest, ThrowingResolverFailOpenFallsBackToStateJson) {
       &fallback_state);
   ASSERT_EQ(res.candidate_recalls.size(), 1u);
   EXPECT_TRUE(res.candidate_recalls[0].degraded);
-  EXPECT_TRUE(absl::IsInternalError(res.candidate_recalls[0].status));
+  EXPECT_TRUE(absl::IsInternal(res.candidate_recalls[0].status));
   EXPECT_TRUE(res.decision_invoked);
 }
 
@@ -610,7 +612,7 @@ TEST(WarmupCandidateRecallTest, OuterCancelPropagatesToResolversAndSkipsEval) {
   };
 
   CancelSource cancel_src;
-  runtime::ActorScheduler sched(2);
+  runtime::ActorScheduler sched({.io_threads = 2, .blocking_threads = 1});
   auto strand = sched.MakeStrand();
   auto fut = asio::co_spawn(
       strand,
