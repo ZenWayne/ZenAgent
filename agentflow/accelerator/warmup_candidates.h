@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -37,8 +38,9 @@ struct PreparedWarmupBatch {
   std::unordered_set<std::string> rules_with_dependents;
 };
 
-std::vector<WarmupCandidate> CollectRuleCandidates(const ToolWarmupRule& rule,
-                                                   const State* state);
+std::vector<WarmupCandidate> CollectRuleCandidates(
+    const ToolWarmupRule& rule, const State* state,
+    const std::vector<WarmupCandidate>* async_recalled = nullptr);
 
 std::optional<DecisionQuestion> BuildWarmupQuestion(
     const ToolWarmupRule& rule, const std::vector<WarmupCandidate>& candidates,
@@ -49,7 +51,9 @@ std::optional<DecisionQuestion> BuildWarmupQuestion(
 // which upstream rule IDs have valid dependents.
 PreparedWarmupBatch PrepareWarmupRules(
     const std::vector<ToolWarmupRule>& warmup_rules, const State* state,
-    DecisionRequest* decision_req);
+    DecisionRequest* decision_req,
+    const std::unordered_map<std::size_t, std::vector<WarmupCandidate>>*
+        recalled_by_rule = nullptr);
 
 // Renders a JSON object template string by substituting
 // `{{warmup.<upstream_rule_id>.choice}}` and `{{upstream.choice}}` inside JSON

@@ -8,6 +8,7 @@
 #ifndef AGENTFLOW_ACCELERATOR_PRE_TURN_RULES_H_
 #define AGENTFLOW_ACCELERATOR_PRE_TURN_RULES_H_
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -17,11 +18,13 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include <asio/awaitable.hpp>
 
 #include "agentflow/core/cancel.h"
 #include "agentflow/core/state.h"
+#include "agentflow/inference/decision_backend.h"
 #include "agentflow/skills/skill_library.h"
 #include "agentflow/skills/skill_tools.h"
 #include "agentflow/tools/tool.h"
@@ -105,6 +108,34 @@ struct WarmupCandidate {
 using StateCandidateExtractor =
     std::function<std::vector<WarmupCandidate>(const State&)>;
 
+// Context passed to Phase 0 asynchronous candidate resolvers before assembling
+// the merged DecisionRequest.
+struct AsyncCandidateResolverContext {
+  // Reference to PreTurnRequest::decision_input (outlives Run()).
+  const DecisionInput& decision_input;
+  // Concatenated plain-text query extracted from `decision_input`:
+  // empty when `decision_input.is_raw_json` is true; otherwise non-empty
+  // kText parts joined by "\n".
+  std::string query_text;
+  // Non-owning session/graph State pointer from PreTurnRequest (may be null).
+  const State* state = nullptr;
+  // Optional turn identifier from PreTurnRequest::turn_id.
+  std::string turn_id;
+};
+
+using AsyncCandidateResolver = std::function<
+    asio::awaitable<absl::StatusOr<std::vector<WarmupCandidate>>>(
+        const AsyncCandidateResolverContext& ctx,
+        const CancelToken& cancel)>;
+
+struct CandidateRecallRecord {
+  std::string rule_id;
+  std::size_t recalled_count = 0;
+  bool degraded = false;
+  double latency_ms = 0.0;
+  absl::Status status = absl::OkStatus();
+};
+
 // Declarative JSON-backed State candidate extractor (zero lambdas needed).
 struct StateJsonCandidateSource {
   // Dotted path inside a JSON-backed State pointing to an array of objects or
@@ -180,9 +211,14 @@ struct ToolWarmupRule {
   // Default read-only tool name for candidates whose own tool_name is empty.
   std::string tool_name;
 
-  // Candidate sources (composed in order: static -> state_json -> state_fn ->
-  // skill_source, deduplicated by candidate key).
+  // Candidate sources (composed in order: static -> async_recalled ->
+  // state_json -> state_fn -> skill_source, deduplicated by candidate key).
   std::vector<WarmupCandidate> static_candidates;
+  AsyncCandidateResolver async_candidate_resolver;
+  // Per-rule timeout for `async_candidate_resolver`.
+  // > 0ms enforces an independent deadline; <= 0ms disables the per-rule
+  // timer (still bounded by the outer CancelToken).
+  std::chrono::milliseconds candidate_resolve_timeout{250};
   std::optional<StateJsonCandidateSource> state_json_source;
   StateCandidateExtractor state_extractor;
   std::optional<SkillLibraryCandidateSource> skill_source;

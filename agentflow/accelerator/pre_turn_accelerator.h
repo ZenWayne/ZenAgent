@@ -5,9 +5,11 @@
 // concurrency (ZEN-2 GatherTuple / FanOutGather):
 //
 //   1. Concurrent Turn-Start Fan-Out:
-//      Dispatches optional asynchronous attachment resolution and a SINGLE
-//      merged IDecisionBackend::Evaluate call (combining ModelRouteRule and
-//      every active ToolWarmupRule) concurrently via GatherTuple.
+//      Dispatches optional asynchronous attachment resolution concurrently via
+//      GatherTuple alongside the decision pipeline (Phase 0 concurrent
+//      FanOutGather of ToolWarmupRule::async_candidate_resolver -> single
+//      merged IDecisionBackend::Evaluate combining ModelRouteRule and every
+//      active ToolWarmupRule).
 //   2. ModelRouteRule:
 //      Maps a Score or Choice decision answer to a candidate
 //      `turn_model_override`, then strictly arbitrates via
@@ -197,6 +199,10 @@ struct PreTurnResult {
   // Populated iff PreTurnRequest::attachment_resolver was configured.
   std::optional<absl::StatusOr<AttachmentResolveResult>> attachment_result;
 
+  // Deterministic audit trail of Phase 0 AsyncCandidateResolver executions
+  // (ordered by declaration index of eligible rules in config_.warmup_rules).
+  std::vector<CandidateRecallRecord> candidate_recalls;
+
   // Deterministic audit trail of all matched warmup candidates (including
   // cascaded / dependent warmups).
   std::vector<WarmupExecutionRecord> warmups;
@@ -238,10 +244,12 @@ class PreTurnAccelerator {
 
   // Executes the complete Pre-Turn pipeline on the caller's executor
   // (typically a session's ActorStrand):
-  //   Phase 1: Concurrent GatherTuple(attachment_resolver, Evaluate(merged))
-  //   Phase 2: ModelRouteRule + ModelCatalog::ResolveEffectiveModel arbitration
-  //   Phase 3: Multi-way concurrent FanOutGather of matched read-only warmup
-  //            tools -> deterministic InjectSyntheticToolExchange + hooks
+  //   Phase 0+1: Concurrent GatherTuple(
+  //                Phase 0 AsyncCandidateResolver FanOutGather -> Evaluate,
+  //                attachment_resolver)
+  //   Phase 2:   ModelRouteRule + ModelCatalog::ResolveEffectiveModel arbitration
+  //   Phase 3:   Multi-way concurrent FanOutGather of matched read-only warmup
+  //              tools -> deterministic InjectSyntheticToolExchange + hooks
   //
   // Strict Fail-Open: never throws; returns partial/default PreTurnResult on
   // any error, timeout, or cancellation.

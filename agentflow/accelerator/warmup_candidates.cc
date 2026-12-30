@@ -145,11 +145,15 @@ void ExtractFromSkillLibrary(const SkillLibraryCandidateSource& src,
 
 }  // namespace
 
-std::vector<WarmupCandidate> CollectRuleCandidates(const ToolWarmupRule& rule,
-                                                   const State* state) {
+std::vector<WarmupCandidate> CollectRuleCandidates(
+    const ToolWarmupRule& rule, const State* state,
+    const std::vector<WarmupCandidate>* async_recalled) {
   std::vector<WarmupCandidate> raw;
   raw.insert(raw.end(), rule.static_candidates.begin(),
              rule.static_candidates.end());
+  if (async_recalled != nullptr && !async_recalled->empty()) {
+    raw.insert(raw.end(), async_recalled->begin(), async_recalled->end());
+  }
 
   if (state != nullptr && rule.state_json_source.has_value()) {
     ExtractFromStateJson(*state, *rule.state_json_source, &raw);
@@ -238,7 +242,9 @@ std::optional<DecisionQuestion> BuildWarmupQuestion(
 
 PreparedWarmupBatch PrepareWarmupRules(
     const std::vector<ToolWarmupRule>& warmup_rules, const State* state,
-    DecisionRequest* decision_req) {
+    DecisionRequest* decision_req,
+    const std::unordered_map<std::size_t, std::vector<WarmupCandidate>>*
+        recalled_by_rule) {
   PreparedWarmupBatch batch;
   batch.prepared_rules.reserve(warmup_rules.size());
   for (std::size_t i = 0; i < warmup_rules.size(); ++i) {
@@ -255,7 +261,14 @@ PreparedWarmupBatch PrepareWarmupRules(
     const std::string qid = EffectiveWarmupRuleId(rule, i);
     if (decision_req->questions.contains(qid)) continue;
 
-    auto candidates = CollectRuleCandidates(rule, state);
+    const std::vector<WarmupCandidate>* recalled = nullptr;
+    if (recalled_by_rule != nullptr) {
+      if (auto it = recalled_by_rule->find(i); it != recalled_by_rule->end()) {
+        recalled = &it->second;
+      }
+    }
+
+    auto candidates = CollectRuleCandidates(rule, state, recalled);
     bool is_noul = false;
     auto question = BuildWarmupQuestion(rule, candidates, &is_noul);
     if (!question.has_value()) continue;
