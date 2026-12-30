@@ -158,8 +158,8 @@ asio::awaitable<State> AgentNode::Run(
 
     // Tool dispatch: LiteRT-LM puts tool_calls at the top level of the
     // assistant message when present.
-    if (resp.contains("tool_calls") && resp["tool_calls"].is_array() &&
-        !resp["tool_calls"].empty()) {
+    if (const json* tool_calls = JsonArrayPtr(resp, "tool_calls");
+        tool_calls != nullptr && !tool_calls->empty()) {
       // Normalize all tool calls first. Model output is untrusted — never
       // read a field without proving BOTH that its container is an object
       // AND that the field has the type we are about to read it as (same
@@ -172,31 +172,27 @@ asio::awaitable<State> AgentNode::Run(
         std::string args;
       };
       std::vector<Call> calls;
-      for (const auto& tc : resp["tool_calls"]) {
+      for (const auto& tc : *tool_calls) {
         if (!tc.is_object()) continue;
         Call c;
-        if (tc.contains("name") && tc["name"].is_string()) {
-          c.name = tc["name"].get<std::string>();
-        } else if (tc.contains("function") && tc["function"].is_object()) {
-          const json& fn = tc["function"];
-          if (fn.contains("name") && fn["name"].is_string()) {
-            c.name = fn["name"].get<std::string>();
+        const json* fn = JsonObjectPtr(tc, "function");
+        if (const auto n = JsonStringOpt(tc, "name")) {
+          c.name.assign(*n);
+        } else if (fn != nullptr) {
+          if (const auto fn_name = JsonStringOpt(*fn, "name")) {
+            c.name.assign(*fn_name);
           }
         }
         // The originating call's id. LiteRT-LM does not need it, but
         // OpenAI-compatible backends must echo it back as tool_call_id.
-        if (tc.contains("id") && tc["id"].is_string()) {
-          c.call_id = tc["id"].get<std::string>();
-        }
-        if (tc.contains("arguments")) {
-          c.args = tc["arguments"].is_string()
-                       ? tc["arguments"].get<std::string>()
-                       : tc["arguments"].dump();
-        } else if (tc.contains("function") &&
-                   tc["function"].contains("arguments")) {
-          c.args = tc["function"]["arguments"].is_string()
-                       ? tc["function"]["arguments"].get<std::string>()
-                       : tc["function"]["arguments"].dump();
+        c.call_id.assign(JsonStringView(tc, "id"));
+        if (const json* a = JsonField(tc, "arguments")) {
+          c.args = a->is_string() ? a->get<std::string>() : a->dump();
+        } else if (fn != nullptr) {
+          if (const json* fn_args = JsonField(*fn, "arguments")) {
+            c.args = fn_args->is_string() ? fn_args->get<std::string>()
+                                          : fn_args->dump();
+          }
         }
         calls.push_back(std::move(c));
       }

@@ -95,15 +95,15 @@ MaskingOutcome ApplyObservationMasking(std::vector<json>* body,
           calls != nullptr && !calls->empty()) {
         const std::size_t current_batch = batch_count++;
         for (const auto& call : *calls) {
-          auto id = JsonStringView(call, "id");
+          auto id = JsonStringOpt(call, "id");
           if (!id.has_value() || id->empty()) continue;
           ToolCallMeta meta;
           meta.batch_index = current_batch;
           if (const json* fn = JsonObjectPtr(call, "function")) {
-            if (auto name = JsonStringView(*fn, "name")) {
+            if (auto name = JsonStringOpt(*fn, "name")) {
               meta.tool_name = std::string(*name);
             }
-            if (auto args = JsonStringView(*fn, "arguments")) {
+            if (auto args = JsonStringOpt(*fn, "arguments")) {
               meta.canonical_args = CanonicalizeArguments(*args);
             }
           }
@@ -116,7 +116,7 @@ MaskingOutcome ApplyObservationMasking(std::vector<json>* body,
 
     ToolMsgInfo info;
     info.msg_index = i;
-    if (auto call_id = JsonStringView(msg, "tool_call_id")) {
+    if (auto call_id = JsonStringOpt(msg, "tool_call_id")) {
       info.call_id = std::string(*call_id);
       if (auto it = call_meta_by_id.find(info.call_id);
           it != call_meta_by_id.end()) {
@@ -126,7 +126,7 @@ MaskingOutcome ApplyObservationMasking(std::vector<json>* body,
         info.has_batch = true;
       }
     }
-    if (auto content = JsonStringView(msg, "content")) {
+    if (auto content = JsonStringOpt(msg, "content")) {
       info.is_string_content = true;
       info.orig_chars = content->size();
       info.already_masked = IsAlreadyMaskedToolContent(*content);
