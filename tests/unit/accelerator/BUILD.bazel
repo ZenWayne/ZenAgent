@@ -34,6 +34,36 @@ cc_test(
 )
 
 cc_test(
+    name = "triage_common_test",
+    size = "small",
+    srcs = ["triage_common_test.cc"],
+    deps = [
+        "//agentflow/accelerator:triage_common",
+        "//agentflow/core",
+        "//agentflow/inference:decision_backend",
+        "@abseil-cpp//absl/status",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "warmup_planner_test",
+    size = "small",
+    srcs = ["warmup_planner_test.cc"],
+    deps = [
+        "//agentflow/accelerator:model_route_evaluator",
+        "//agentflow/accelerator:warmup_candidates",
+        "//agentflow/accelerator:warmup_planner",
+        "//agentflow/inference:decision_backend",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
     name = "pre_turn_accelerator_test",
     size = "small",
     srcs = ["pre_turn_accelerator_test.cc"],
