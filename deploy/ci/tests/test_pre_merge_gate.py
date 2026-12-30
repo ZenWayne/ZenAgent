@@ -730,7 +730,12 @@ class SyntheticMergeGateTest(unittest.TestCase):
                             }
                         ),
                     )
-                return pmg._default_run_cmd(args, cwd=kwargs.get("cwd"), timeout=float(kwargs.get("timeout", 60.0)))  # type: ignore[arg-type]
+                return pmg._default_run_cmd(
+                    args,
+                    cwd=kwargs.get("cwd"),
+                    timeout=float(kwargs.get("timeout", 60.0)),
+                    extra_env=kwargs.get("extra_env"),  # type: ignore[arg-type]
+                )  # type: ignore[arg-type]
 
             cfg = pmg.GateConfig(
                 repo_root=repo,
@@ -814,7 +819,12 @@ class SyntheticMergeGateTest(unittest.TestCase):
                             }
                         ),
                     )
-                return pmg._default_run_cmd(args, cwd=kwargs.get("cwd"), timeout=float(kwargs.get("timeout", 60.0)))  # type: ignore[arg-type]
+                return pmg._default_run_cmd(
+                    args,
+                    cwd=kwargs.get("cwd"),
+                    timeout=float(kwargs.get("timeout", 60.0)),
+                    extra_env=kwargs.get("extra_env"),  # type: ignore[arg-type]
+                )  # type: ignore[arg-type]
 
             cfg = pmg.GateConfig(
                 repo_root=repo,
@@ -857,7 +867,12 @@ class SyntheticMergeGateTest(unittest.TestCase):
 
             def spy_cmd(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 calls.append(args)
-                return pmg._default_run_cmd(args, cwd=kwargs.get("cwd"), timeout=float(kwargs.get("timeout", 60.0)))  # type: ignore[arg-type]
+                return pmg._default_run_cmd(
+                    args,
+                    cwd=kwargs.get("cwd"),
+                    timeout=float(kwargs.get("timeout", 60.0)),
+                    extra_env=kwargs.get("extra_env"),  # type: ignore[arg-type]
+                )  # type: ignore[arg-type]
 
             cfg = pmg.GateConfig(
                 repo_root=repo,
@@ -1025,6 +1040,90 @@ class SyntheticMergeGateTest(unittest.TestCase):
             batch_head_shas=(HEAD_SHA, "bad"),
         )
         self.assertEqual(pmg.execute_gate(bad_batch_cfg, sleep_fn=lambda _: None, install_signals=False), 1)
+
+    def test_synthetic_commit_chain_is_deterministic_across_caller_git_env_and_reuses_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            b0 = self._init_repo(repo)
+            b1 = self._commit_on(repo, b0, "master", {"agentflow/other.cc": "int other() { return 2; }\n"}, "master")
+            pr1 = self._commit_on(repo, b0, "pr-1", {"agentflow/core.cc": "int core() { return 42; }\n"}, "pr1")
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "master"], check=True)
+
+            cfg = pmg.GateConfig(
+                repo_root=repo,
+                pr_number="48",
+                head_sha=pr1,
+                check_master_health=False,
+                synthetic_merge=True,
+                target_base_sha=b1,
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_AUTHOR_NAME": "alice",
+                    "GIT_AUTHOR_EMAIL": "alice@example.com",
+                    "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z",
+                    "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z",
+                },
+                clear=False,
+            ):
+                res1 = pmg.build_synthetic_merge_chain(cfg, batch_head_shas=(pr1,), run_cmd=pmg._default_run_cmd)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIT_AUTHOR_NAME": "bob",
+                    "GIT_AUTHOR_EMAIL": "bob@example.com",
+                    "GIT_AUTHOR_DATE": "2025-12-31T23:59:59Z",
+                    "GIT_COMMITTER_DATE": "2025-12-31T23:59:59Z",
+                },
+                clear=False,
+            ):
+                res2 = pmg.build_synthetic_merge_chain(cfg, batch_head_shas=(pr1,), run_cmd=pmg._default_run_cmd)
+
+            self.assertEqual(res1.final_commit_sha, res2.final_commit_sha)
+            self.assertEqual(res1.final_tree_sha, res2.final_tree_sha)
+
+            # Verify a subsequent execute_gate call reuses an existing passed run for the deterministic synthetic SHA.
+            calls: list[list[str]] = []
+
+            def reuse_cmd(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(args)
+                if args[:2] == ["git", "push"]:
+                    return _proc(0)
+                if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
+                    return _proc(
+                        0,
+                        json.dumps(
+                            {
+                                "workflow_runs": [
+                                    {
+                                        "id": 2001,
+                                        "index_in_repo": 201,
+                                        "workflow_id": "quality.yml",
+                                        "trigger_event": "workflow_dispatch",
+                                        "title": f"quality · {res1.final_commit_sha} · all",
+                                        "status": "success",
+                                    }
+                                ]
+                            }
+                        ),
+                    )
+                return pmg._default_run_cmd(
+                    args,
+                    cwd=kwargs.get("cwd"),
+                    timeout=float(kwargs.get("timeout", 60.0)),
+                    extra_env=kwargs.get("extra_env"),  # type: ignore[arg-type]
+                )  # type: ignore[arg-type]
+
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = pmg.execute_gate(cfg, run_cmd=reuse_cmd, sleep_fn=lambda _: None, install_signals=False)
+
+            self.assertEqual(rc, 0)
+            summary = json.loads(stdout_buf.getvalue())
+            self.assertTrue(summary["workflow"]["reused"])
+            self.assertFalse(any(c[:3] == ["fj", "workflow", "run"] for c in calls))
 
 
 if __name__ == "__main__":

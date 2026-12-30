@@ -36,6 +36,14 @@ from deploy.ci.doc_checks import run_doc_checks  # noqa: E402
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_PR_RE = re.compile(r"^[0-9]+$")
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SYNTHETIC_COMMIT_ENV: dict[str, str] = {
+    "GIT_AUTHOR_NAME": "baton-synthetic",
+    "GIT_AUTHOR_EMAIL": "baton@local",
+    "GIT_COMMITTER_NAME": "baton-synthetic",
+    "GIT_COMMITTER_EMAIL": "baton@local",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
 
 DEFAULT_FORGEJO_HOST = "127.0.0.1:3001"
 DEFAULT_FORGEJO_REPO = "wayne/zenagent"
@@ -179,9 +187,12 @@ def _default_run_cmd(
     *,
     cwd: Path | None = None,
     timeout: float = 60.0,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         args,
         cwd=str(cwd) if cwd is not None else None,
@@ -627,6 +638,7 @@ def build_synthetic_merge_chain(
             ],
             cwd=cfg.repo_root,
             timeout=30.0,
+            extra_env=_SYNTHETIC_COMMIT_ENV,
         )
         if ct.returncode != 0:
             raise RuntimeError(
