@@ -4,7 +4,7 @@
   "min_memory_mib": 2048,
   "disk_warn_percent": 80,
   "disk_hard_limit_percent": 85,
-  "repo_cache_max_mib": 2048,
+  "repo_cache_max_mib": 3072,
   "download_connect_timeout_ms": 30000,
   "download_read_timeout_ms": 120000,
   "startup_options": [

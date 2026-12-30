@@ -268,6 +268,44 @@ class K3sCiJobTests(unittest.TestCase):
             self.assertTrue((out / "ci.log").is_file())
             self.assertTrue(any("delete" in c and "job" in c for c in calls))
 
+    def test_run_k3s_ci_job_deletes_job_on_sigterm(self) -> None:
+        import os
+        import signal
+
+        calls: list[list[str]] = []
+
+        def fake_runner(
+            cmd: list[str],
+            *,
+            input_text: str | None = None,
+            input_bytes: bytes | None = None,
+            env: dict[str, str] | None = None,
+        ) -> subprocess.CompletedProcess[object]:
+            calls.append(cmd)
+            if "create" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="job.batch/test created\n", stderr="")
+            if "get" in cmd and "pods" in cmd:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"items": []}), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            out = Path(tmp) / "out"
+            src.mkdir()
+            (src / "README.md").write_text("hi\n", encoding="utf-8")
+            rc = kcj.run_k3s_ci_job(
+                mode="quality",
+                scope="all",
+                source_dir=src,
+                output_dir=out,
+                runner=fake_runner,
+                target=kcj.ClusterTarget(kubeconfig="/tmp/fake", context="in-cluster", in_cluster=True),
+                install_signals=True,
+            )
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertTrue(any("delete" in c and "job" in c for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

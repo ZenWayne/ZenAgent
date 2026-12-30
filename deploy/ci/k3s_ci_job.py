@@ -687,7 +687,7 @@ def run_k3s_ci_job(
         raise KeyboardInterrupt(f"received signal {signum}")
 
     if install_signals:
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             prev_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _on_signal)
 
