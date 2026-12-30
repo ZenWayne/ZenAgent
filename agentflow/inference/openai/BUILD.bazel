@@ -43,7 +43,17 @@ cc_library(
 
 cc_library(
     name = "context_compactor",
-    srcs = ["context_compactor.cc"],
+    srcs = [
+        "compaction_common.cc",
+        "compaction_common.h",
+        "compaction_summary.cc",
+        "compaction_summary.h",
+        "context_compactor.cc",
+        "observation_masker.cc",
+        "observation_masker.h",
+        "tool_output_summary.cc",
+        "tool_output_summary.h",
+    ],
     hdrs = ["context_compactor.h"],
     deps = [
         ":message_map",
