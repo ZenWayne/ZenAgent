@@ -46,6 +46,7 @@ class ChangeClassifierTest(unittest.TestCase):
             "deploy/ci/checks.sh",
             "deploy/ci/bazel-ci-config.json",
             "deploy/ci/bazel_remote_cache.py",
+            "deploy/ci/bazel_target_selector.py",
             "deploy/ci/Containerfile",
             "deploy/ci/reproduce.py",
             "deploy/ci/reproduce.sh",

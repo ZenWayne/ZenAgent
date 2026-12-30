@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run ZenAgent Forgejo CI verification inside an isolated, disposable K3s Job.
 
-Designed for the `k3s-local` Forgejo runner (which executes inside a K3s Pod
+Designed for the `k3s-cpp` Forgejo runner (which executes inside a K3s Pod
 in namespace `vm-ci` without `/var/run/docker.sock`). Guarantees zero host or
 runner-pod compilation by dispatching every Bazel build/test/coverage run into
 a fresh K3s `batch/v1` Job using the immutable `zen-ci-toolchain` image:
@@ -81,6 +81,8 @@ PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "CI_ZEN_CACHE_REQUIRED",
     "CI_ZEN_CACHE_DISABLED",
     "CI_COMPARISON_BASE",
+    "CI_CLASSIFICATION_MODE",
+    "CI_TARGET_SELECTION_MODE",
     "CI_DIFF_COVERAGE_MODE",
     "CI_DIFF_COVERAGE_THRESHOLD",
     "CI_WITH_DIFF_COVERAGE",
@@ -281,7 +283,7 @@ def _quality_task_script(scope: str) -> str:
         "    coverage //tests/unit/... \\\n"
         "    --combined_report=lcov \\\n"
         "    --disk_cache= \\\n"
-        "    --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \\\n"
+        "    --jobs=2 --local_resources=memory=2048 --local_test_jobs=4 \\\n"
         "    --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache 2>&1 | tee -a /ci-output/ci.log\n"
         '  lcov_file="bazel-out/_coverage/_coverage_report.dat"\n'
         '  if [[ -f "$lcov_file" ]]; then\n'
@@ -333,7 +335,7 @@ def _nightly_coverage_task_script() -> str:
         "  --combined_report=lcov \\\n"
         "  --disk_cache= \\\n"
         '  "${repo_cache_args[@]}" \\\n'
-        "  --jobs=2 --local_resources=memory=2048 --local_test_jobs=1 \\\n"
+        "  --jobs=2 --local_resources=memory=2048 --local_test_jobs=4 \\\n"
         "  --nocache_test_results --modify_execution_info=^TestRunner$=+no-cache --test_output=errors \\\n"
         "  2>&1 | tee /ci-output/nightly-coverage.log\n"
         "cp bazel-out/_coverage/_coverage_report.dat /ci-output/nightly.lcov\n"
@@ -685,7 +687,7 @@ def run_k3s_ci_job(
         raise KeyboardInterrupt(f"received signal {signum}")
 
     if install_signals:
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             prev_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _on_signal)
 

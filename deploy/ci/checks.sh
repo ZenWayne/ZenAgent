@@ -275,6 +275,60 @@ if [[ $rc_enabled == "true" || ${CI_ZEN_CACHE_CAPTURE:-0} == "1" ]]; then
 fi
 
 bazel_cmd=(bazel "${startup[@]}" "--output_user_root=$scratch/bazel" "--bazelrc=$proxy_rc" "--bazelrc=$remote_cache_rc")
+bazel_server_used=0
+
+cleanup_on_exit() {
+  if (( bazel_server_used )) && [[ -d $workspace ]]; then
+    ( cd "$workspace" && "${bazel_cmd[@]}" shutdown >/dev/null 2>&1 ) || true
+  fi
+  if [[ -n $compile_lock_fd ]]; then
+    exec 6>&- || true
+    compile_lock_fd=""
+  fi
+}
+trap cleanup_on_exit EXIT
+
+target_selection_json=$results/target-selection.json
+bazel_cmd_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${bazel_cmd[@]}")
+ts_started=$(date -u +%s)
+ts_d_b=$(free_gib)
+ts_m_b=$(avail_mem_mib)
+target_selection_mode=${CI_TARGET_SELECTION_MODE:-full}
+if [[ $target_selection_mode == "scoped" ]]; then
+  bazel_server_used=1
+fi
+python3 "$control/bazel_target_selector.py" \
+  --workspace "$workspace" \
+  --base-sha "${CI_COMPARISON_BASE:-}" \
+  --mode "$target_selection_mode" \
+  --scope "$scope" \
+  --bazel-cmd-json "$bazel_cmd_json" \
+  --repo-cache "${resolved_repo_cache:-}" \
+  --output "$target_selection_json" >/dev/null
+record_metric "target_select" "$ts_started" "ok" "$ts_d_b" "$(free_gib)" "$ts_m_b" "$(avail_mem_mib)"
+
+mapfile -t selected_build_targets < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["build_targets"]))' "$target_selection_json")
+mapfile -t selected_test_targets < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["test_targets"]))' "$target_selection_json")
+# Drop empty trailing lines when a target list is empty (e.g. test-only scoped change).
+if [[ ${#selected_build_targets[@]} -eq 1 && -z ${selected_build_targets[0]} ]]; then
+  selected_build_targets=()
+fi
+if [[ ${#selected_test_targets[@]} -eq 1 && -z ${selected_test_targets[0]} ]]; then
+  selected_test_targets=()
+fi
+
+read -r ts_eff ts_fb ts_reason < <(
+  python3 - "$target_selection_json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(
+    d.get("effective_mode") or "full",
+    str(bool(d.get("fallback"))).lower(),
+    (d.get("fallback_reason") or "-").replace(" ", "_"),
+)
+PY
+)
+log "target selection: requested=$target_selection_mode effective=$ts_eff fallback=$ts_fb build_targets=${#selected_build_targets[@]} test_targets=${#selected_test_targets[@]} ($ts_reason)"
 
 run_build() {
   local bep=$results/build.bep.jsonl
@@ -289,8 +343,9 @@ run_build() {
   started=$(date -u +%s)
   d_b=$(free_gib)
   m_b=$(avail_mem_mib)
-  log "build: //agentflow/... (${d_b}GiB free, ${m_b}MiB MemAvailable)"
-  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build //agentflow/... "${build_options[@]}" "${extra_opts[@]}" \
+  bazel_server_used=1
+  log "build: ${selected_build_targets[*]} (${d_b}GiB free, ${m_b}MiB MemAvailable)"
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build "${selected_build_targets[@]}" "${build_options[@]}" "${extra_opts[@]}" \
       "--build_event_json_file=$bep" ); then
     status=1
     step_status="failed"
@@ -330,8 +385,9 @@ run_test() {
   started=$(date -u +%s)
   d_b=$(free_gib)
   m_b=$(avail_mem_mib)
-  log "test: //tests/unit/... (${d_b}GiB free, ${m_b}MiB MemAvailable)"
-  if ! ( cd "$workspace" && "${bazel_cmd[@]}" test //tests/unit/... "${test_options[@]}" "${extra_opts[@]}" \
+  bazel_server_used=1
+  log "test: ${selected_test_targets[*]} (${d_b}GiB free, ${m_b}MiB MemAvailable)"
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" test "${selected_test_targets[@]}" "${test_options[@]}" "${extra_opts[@]}" \
       "--build_event_json_file=$bep" ); then
     status=1
     step_status="failed"
@@ -361,15 +417,113 @@ run_test() {
   log "test finished; $(free_gib)GiB free"
 }
 
+run_all() {
+  local build_bep=$results/build.bep.jsonl
+  local test_bep=$results/test.bep.jsonl
+  local build_exec_log=$scratch/build-execution.json
+  local test_exec_log=$scratch/test-execution.json
+  local build_cache_report=$results/build-cache-report.json
+  local test_cache_report=$results/test-cache-report.json
+  local extra_build_opts=()
+  local extra_test_opts=()
+  if (( capture_exec_log )); then
+    rm -f "$build_exec_log" "$test_exec_log"
+    extra_build_opts+=("--execution_log_json_file=$build_exec_log" "--noexecution_log_sort")
+    extra_test_opts+=("--execution_log_json_file=$test_exec_log" "--noexecution_log_sort")
+  fi
+
+  local all_targets=()
+  local t
+  declare -A seen_targets=()
+  for t in "${selected_build_targets[@]}" "${selected_test_targets[@]}"; do
+    [[ -n $t ]] || continue
+    if [[ -z ${seen_targets[$t]:-} ]]; then
+      seen_targets[$t]=1
+      all_targets+=("$t")
+    fi
+  done
+
+  # Phase 1: Compile both build and test targets with --jobs=2 on the resident
+  # Bazel server (keeps peak memory within 3Gi while warming the Skyframe graph).
+  local b_started b_d_b b_m_b b_status="ok"
+  b_started=$(date -u +%s)
+  b_d_b=$(free_gib)
+  b_m_b=$(avail_mem_mib)
+  bazel_server_used=1
+  log "build (resident server, --jobs=2): ${#all_targets[@]} target(s) (${b_d_b}GiB free, ${b_m_b}MiB MemAvailable)"
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build \
+      "${all_targets[@]}" "${build_options[@]}" "${extra_build_opts[@]}" \
+      "--build_event_json_file=$build_bep" ); then
+    status=1
+    b_status="failed"
+  fi
+  record_metric "build" "$b_started" "$b_status" "$b_d_b" "$(free_gib)" "$b_m_b" "$(avail_mem_mib)"
+
+  if (( capture_exec_log )) && [[ -f $build_exec_log ]]; then
+    if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$build_exec_log" --phase build --output "$build_cache_report"); then
+      log "remote cache summary (build): $summary_json"
+    else
+      status=1
+    fi
+  fi
+
+  local vb_started vb_d_b vb_m_b vb_status="ok"
+  vb_started=$(date -u +%s)
+  vb_d_b=$(free_gib)
+  vb_m_b=$(avail_mem_mib)
+  if ! python3 "$control/verify-results.py" build "$build_bep"; then
+    status=1
+    vb_status="failed"
+  fi
+  record_metric "verify_build" "$vb_started" "$vb_status" "$vb_d_b" "$(free_gib)" "$vb_m_b" "$(avail_mem_mib)"
+
+  # Phase 2: Only run when Phase 1 build succeeded (all test binaries already
+  # compiled with --jobs=2), so --jobs=4 --local_test_jobs=4 executes GTests
+  # at true 4-way concurrency on the warm resident Bazel server with zero
+  # additional C++ compilation risk.
+  if [[ $b_status == "ok" ]]; then
+    local t_started t_d_b t_m_b t_status="ok"
+    t_started=$(date -u +%s)
+    t_d_b=$(free_gib)
+    t_m_b=$(avail_mem_mib)
+    log "test (resident server, --jobs=4 --local_test_jobs=4): ${#selected_test_targets[@]} target(s) (${t_d_b}GiB free, ${t_m_b}MiB MemAvailable)"
+    if ! ( cd "$workspace" && "${bazel_cmd[@]}" test \
+        "${selected_test_targets[@]}" "${test_options[@]}" "--jobs=4" "${extra_test_opts[@]}" \
+        "--build_event_json_file=$test_bep" ); then
+      status=1
+      t_status="failed"
+    fi
+    record_metric "test" "$t_started" "$t_status" "$t_d_b" "$(free_gib)" "$t_m_b" "$(avail_mem_mib)"
+
+    if (( capture_exec_log )) && [[ -f $test_exec_log ]]; then
+      if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$test_exec_log" --phase test --output "$test_cache_report"); then
+        log "remote cache summary (test): $summary_json"
+      else
+        status=1
+      fi
+    fi
+
+    local vt_started vt_d_b vt_m_b vt_status="ok"
+    vt_started=$(date -u +%s)
+    vt_d_b=$(free_gib)
+    vt_m_b=$(avail_mem_mib)
+    if ! python3 "$control/verify-results.py" test "$test_bep" \
+      "--testlogs=$workspace/bazel-testlogs" \
+      "--xml-out=$results/testlogs" \
+      "--report=$results/test-report.json"; then
+      status=1
+      vt_status="failed"
+    fi
+    record_metric "verify_test" "$vt_started" "$vt_status" "$vt_d_b" "$(free_gib)" "$vt_m_b" "$(avail_mem_mib)"
+  fi
+  log "all finished; $(free_gib)GiB free"
+}
+
 case $scope in
   build) run_build ;;
   test) run_test ;;
-  all) run_build; run_test ;;
+  all) run_all ;;
 esac
-
-if [[ -n $compile_lock_fd ]]; then
-  exec 6>&-
-fi
 
 total_status="ok"
 [[ $status -eq 0 ]] || total_status="failed"

@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Forgejo Actions runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
+        description: 'Forgejo Actions C++ runner label (K3s host-mode runner dispatching isolated K3s Jobs)'
         type: string
-        default: k3s-local
+        default: k3s-cpp
       source_ref:
         description: 'Optional ref or full commit SHA to measure'
         type: string
@@ -37,7 +37,7 @@ jobs:
   nightly-coverage:
     name: Nightly full Bazel coverage
     enable-openid-connect: true
-    runs-on: ${{ inputs.runner || 'k3s-local' }}
+    runs-on: ${{ inputs.runner || 'k3s-cpp' }}
     timeout-minutes: 60
     env:
       CI_IMAGE: ${{ vars.CI_ZEN_TOOLCHAIN_IMAGE || 'registry.vm-local-infra.svc.cluster.local:5000/zen-ci-toolchain:ubuntu24-bazel8.4.2' }}
@@ -59,9 +59,9 @@ jobs:
           AUTH_B64=$(printf 'oauth2:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::${AUTH_B64}"
           git -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              clone --quiet --no-tags "$SERVER_URL/$REPOSITORY.git" source
+              clone --quiet --no-tags --depth=1 "$SERVER_URL/$REPOSITORY.git" source
           git -C source -c http.extraHeader="Authorization: Basic ${AUTH_B64}" \
-              fetch --quiet --no-tags origin "$SOURCE_REF"
+              fetch --quiet --no-tags --depth=1 origin "$SOURCE_REF"
           git -C source -c advice.detachedHead=false checkout --quiet --detach "$SOURCE_REF"
           git -C source log -1 --format='source_sha=%H %s'
 
