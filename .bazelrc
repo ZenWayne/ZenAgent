@@ -23,6 +23,10 @@ build:ubsan --copt=-fsanitize=undefined --linkopt=-fsanitize=undefined
 # Test output
 test --test_output=errors
 
+# Coverage instrumentation: instrument only business libraries under //agentflow/...,
+# excluding test targets and external third-party dependencies.
+coverage --instrumentation_filter=^//agentflow[/:]
+
 # ── Android NDK / JDK toolchain registration ─────────────────────────
 #
 # MODULE.bazel deliberately does NOT register these eagerly:

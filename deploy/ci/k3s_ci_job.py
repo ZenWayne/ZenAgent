@@ -311,6 +311,7 @@ def _quality_task_script(scope: str) -> str:
         '    --bazelrc="$CI_SCRATCH/proxy.bazelrc" \\\n'
         '    "${rc_extra[@]}" \\\n'
         "    coverage //tests/unit/... \\\n"
+        "    '--instrumentation_filter=^//agentflow[/:]' \\\n"
         "    --combined_report=lcov \\\n"
         "    --disk_cache= \\\n"
         "    --jobs=2 --local_resources=memory=2048 --local_test_jobs=4 \\\n"
@@ -360,6 +361,7 @@ def _nightly_coverage_task_script() -> str:
         '  --bazelrc="$CI_SCRATCH/proxy.bazelrc" \\\n'
         '  --bazelrc="$CI_SCRATCH/remote-cache.bazelrc" \\\n'
         "  coverage //tests/unit/... \\\n"
+        "  '--instrumentation_filter=^//agentflow[/:]' \\\n"
         "  --combined_report=lcov \\\n"
         "  --disk_cache= \\\n"
         '  "${repo_cache_args[@]}" \\\n'
