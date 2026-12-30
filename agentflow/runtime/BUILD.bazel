@@ -16,11 +16,10 @@ cc_library(
 )
 
 cc_library(
-    name = "session_mailbox",
-    srcs = ["session_mailbox.cc"],
-    hdrs = ["session_mailbox.h"],
+    name = "structured_concurrency",
+    srcs = ["structured_concurrency.cc"],
+    hdrs = ["structured_concurrency.h"],
     deps = [
-        ":actor_scheduler",
         "//agentflow/core:cancel",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
@@ -29,14 +28,40 @@ cc_library(
 )
 
 cc_library(
+    name = "session_mailbox",
+    srcs = ["session_mailbox.cc"],
+    hdrs = [
+        "session_mailbox.h",
+        "session_pipeline.h",
+    ],
+    deps = [
+        ":actor_scheduler",
+        ":structured_concurrency",
+        "//agentflow/core:cancel",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)
+
+alias(
+    name = "session_pipeline",
+    actual = ":session_mailbox",
+)
+
+cc_library(
     name = "runtime",
     hdrs = [
         "actor_scheduler.h",
         "session_mailbox.h",
+        "session_pipeline.h",
+        "structured_concurrency.h",
     ],
     deps = [
         ":actor_scheduler",
         ":session_mailbox",
+        ":session_pipeline",
+        ":structured_concurrency",
         "//agentflow/core:cancel",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
