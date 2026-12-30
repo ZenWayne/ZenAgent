@@ -418,32 +418,19 @@ run_test() {
 }
 
 run_all() {
-  local bep=$results/test.bep.jsonl
   local build_bep=$results/build.bep.jsonl
-  local exec_log=$scratch/test-execution.json
-  local cache_report=$results/test-cache-report.json
+  local test_bep=$results/test.bep.jsonl
+  local build_exec_log=$scratch/build-execution.json
+  local test_exec_log=$scratch/test-execution.json
   local build_cache_report=$results/build-cache-report.json
-  local extra_opts=()
+  local test_cache_report=$results/test-cache-report.json
+  local extra_build_opts=()
+  local extra_test_opts=()
   if (( capture_exec_log )); then
-    rm -f "$exec_log"
-    extra_opts+=("--execution_log_json_file=$exec_log" "--noexecution_log_sort")
+    rm -f "$build_exec_log" "$test_exec_log"
+    extra_build_opts+=("--execution_log_json_file=$build_exec_log" "--noexecution_log_sort")
+    extra_test_opts+=("--execution_log_json_file=$test_exec_log" "--noexecution_log_sort")
   fi
-
-  local all_options=()
-  mapfile -t all_options < <(
-    python3 - "${build_options[@]}" "--" "${test_options[@]}" <<'PY'
-import sys
-seen = set()
-out = []
-for arg in sys.argv[1:]:
-    if arg == "--":
-        continue
-    if arg not in seen:
-        seen.add(arg)
-        out.append(arg)
-print("\n".join(out))
-PY
-  )
 
   local all_targets=()
   local t
@@ -456,28 +443,25 @@ PY
     fi
   done
 
-  local started d_b m_b step_status="ok"
-  started=$(date -u +%s)
-  d_b=$(free_gib)
-  m_b=$(avail_mem_mib)
+  # Phase 1: Compile both build and test targets with --jobs=2 on the resident
+  # Bazel server (keeps peak memory within 3Gi while warming the Skyframe graph).
+  local b_started b_d_b b_m_b b_status="ok"
+  b_started=$(date -u +%s)
+  b_d_b=$(free_gib)
+  b_m_b=$(avail_mem_mib)
   bazel_server_used=1
-  log "all (single analysis graph): ${#all_targets[@]} target(s) (${d_b}GiB free, ${m_b}MiB MemAvailable)"
-  if ! ( cd "$workspace" && "${bazel_cmd[@]}" test --build_tests_only=false \
-      "${all_targets[@]}" "${all_options[@]}" "${extra_opts[@]}" \
-      "--build_event_json_file=$bep" ); then
+  log "build (resident server, --jobs=2): ${#all_targets[@]} target(s) (${b_d_b}GiB free, ${b_m_b}MiB MemAvailable)"
+  if ! ( cd "$workspace" && "${bazel_cmd[@]}" build \
+      "${all_targets[@]}" "${build_options[@]}" "${extra_build_opts[@]}" \
+      "--build_event_json_file=$build_bep" ); then
     status=1
-    step_status="failed"
+    b_status="failed"
   fi
-  record_metric "build_and_test" "$started" "$step_status" "$d_b" "$(free_gib)" "$m_b" "$(avail_mem_mib)"
+  record_metric "build" "$b_started" "$b_status" "$b_d_b" "$(free_gib)" "$b_m_b" "$(avail_mem_mib)"
 
-  if [[ -f $bep ]]; then
-    cp -f "$bep" "$build_bep"
-  fi
-
-  if (( capture_exec_log )) && [[ -f $exec_log ]]; then
-    if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$exec_log" --phase test --output "$cache_report"); then
-      cp -f "$cache_report" "$build_cache_report"
-      log "remote cache summary (all): $summary_json"
+  if (( capture_exec_log )) && [[ -f $build_exec_log ]]; then
+    if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$build_exec_log" --phase build --output "$build_cache_report"); then
+      log "remote cache summary (build): $summary_json"
     else
       status=1
     fi
@@ -493,18 +477,45 @@ PY
   fi
   record_metric "verify_build" "$vb_started" "$vb_status" "$vb_d_b" "$(free_gib)" "$vb_m_b" "$(avail_mem_mib)"
 
-  local vt_started vt_d_b vt_m_b vt_status="ok"
-  vt_started=$(date -u +%s)
-  vt_d_b=$(free_gib)
-  vt_m_b=$(avail_mem_mib)
-  if ! python3 "$control/verify-results.py" test "$bep" \
-    "--testlogs=$workspace/bazel-testlogs" \
-    "--xml-out=$results/testlogs" \
-    "--report=$results/test-report.json"; then
-    status=1
-    vt_status="failed"
+  # Phase 2: Only run when Phase 1 build succeeded (all test binaries already
+  # compiled with --jobs=2), so --jobs=4 --local_test_jobs=4 executes GTests
+  # at true 4-way concurrency on the warm resident Bazel server with zero
+  # additional C++ compilation risk.
+  if [[ $b_status == "ok" ]]; then
+    local t_started t_d_b t_m_b t_status="ok"
+    t_started=$(date -u +%s)
+    t_d_b=$(free_gib)
+    t_m_b=$(avail_mem_mib)
+    log "test (resident server, --jobs=4 --local_test_jobs=4): ${#selected_test_targets[@]} target(s) (${t_d_b}GiB free, ${t_m_b}MiB MemAvailable)"
+    if ! ( cd "$workspace" && "${bazel_cmd[@]}" test \
+        "${selected_test_targets[@]}" "${test_options[@]}" "--jobs=4" "${extra_test_opts[@]}" \
+        "--build_event_json_file=$test_bep" ); then
+      status=1
+      t_status="failed"
+    fi
+    record_metric "test" "$t_started" "$t_status" "$t_d_b" "$(free_gib)" "$t_m_b" "$(avail_mem_mib)"
+
+    if (( capture_exec_log )) && [[ -f $test_exec_log ]]; then
+      if summary_json=$(python3 "$control/bazel_remote_cache.py" summarize --exec-log "$test_exec_log" --phase test --output "$test_cache_report"); then
+        log "remote cache summary (test): $summary_json"
+      else
+        status=1
+      fi
+    fi
+
+    local vt_started vt_d_b vt_m_b vt_status="ok"
+    vt_started=$(date -u +%s)
+    vt_d_b=$(free_gib)
+    vt_m_b=$(avail_mem_mib)
+    if ! python3 "$control/verify-results.py" test "$test_bep" \
+      "--testlogs=$workspace/bazel-testlogs" \
+      "--xml-out=$results/testlogs" \
+      "--report=$results/test-report.json"; then
+      status=1
+      vt_status="failed"
+    fi
+    record_metric "verify_test" "$vt_started" "$vt_status" "$vt_d_b" "$(free_gib)" "$vt_m_b" "$(avail_mem_mib)"
   fi
-  record_metric "verify_test" "$vt_started" "$vt_status" "$vt_d_b" "$(free_gib)" "$vt_m_b" "$(avail_mem_mib)"
   log "all finished; $(free_gib)GiB free"
 }
 
