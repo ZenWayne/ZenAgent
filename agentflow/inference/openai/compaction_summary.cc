@@ -299,8 +299,8 @@ StructuredSummaryOutput BuildStructuredCompactionSummaryWithStats(
           std::string_view fn_name = "unknown";
           std::string fn_args;
           if (const json* fn = JsonObjectPtr(call, "function")) {
-            if (auto name = JsonStringView(*fn, "name")) fn_name = *name;
-            if (auto args = JsonStringView(*fn, "arguments")) {
+            if (auto name = JsonStringOpt(*fn, "name")) fn_name = *name;
+            if (auto args = JsonStringOpt(*fn, "arguments")) {
               fn_args = Snippet(*args, args_limit);
             }
           }
@@ -311,8 +311,7 @@ StructuredSummaryOutput BuildStructuredCompactionSummaryWithStats(
     }
 
     if (role == "tool") {
-      const std::string_view call_id =
-          JsonStringView(m, "tool_call_id").value_or(std::string_view{});
+      const std::string_view call_id = JsonStringView(m, "tool_call_id");
       const std::string s = Snippet(text, config.max_snippet_chars);
       absl::StrAppend(&out, "\n- ToolResult");
       if (!call_id.empty()) absl::StrAppend(&out, "[", call_id, "]");

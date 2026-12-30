@@ -47,15 +47,15 @@ TurnScanResult ScanTurnBoundaries(const std::vector<json>& body,
     if (role == "user" && open_calls.empty()) {
       scan.boundaries.push_back({i, !ci::IsSyntheticUserMessage(body[i], config)});
     } else if (role == "assistant") {
-      if (const json* calls = ci::JsonArrayPtr(body[i], "tool_calls")) {
+      if (const json* calls = JsonArrayPtr(body[i], "tool_calls")) {
         for (const auto& c : *calls) {
-          if (auto id = ci::JsonStringView(c, "id"); id && !id->empty()) {
+          if (auto id = JsonStringOpt(c, "id"); id && !id->empty()) {
             open_calls.insert(*id);
           }
         }
       }
     } else if (role == "tool") {
-      if (auto id = ci::JsonStringView(body[i], "tool_call_id")) {
+      if (auto id = JsonStringOpt(body[i], "tool_call_id")) {
         open_calls.erase(*id);
       }
     }

@@ -31,22 +31,17 @@ std::string FlattenContent(const json& content) {
     // without proving BOTH that its container is an object AND that the
     // field has the type we are about to read it as. Same shape as
     // StreamAccumulator::Feed.
-    if (!item.is_object()) continue;
-    if (!item.contains("type") || !item["type"].is_string() ||
-        item["type"].get<std::string>() != "text") {
-      continue;
-    }
-    if (item.contains("text") && item["text"].is_string()) {
-      out.append(item["text"].get<std::string>());
+    if (JsonStringView(item, "type") != "text") continue;
+    if (auto text = JsonStringOpt(item, "text")) {
+      out.append(*text);
     }
   }
   return out;
 }
 
 bool IsImageRef(const json& item) {
-  return item.is_object() && item.contains("type") && item["type"].is_string() &&
-         item["type"].get<std::string>() == "image_ref" && item.contains("key") &&
-         item["key"].is_string() && !item["key"].get<std::string>().empty();
+  return JsonStringView(item, "type") == "image_ref" &&
+         !JsonStringView(item, "key").empty();
 }
 
 bool HasImageRef(const json& content) {
@@ -58,12 +53,15 @@ bool HasImageRef(const json& content) {
 json UserContentWithImages(const json& content) {
   json out = json::array();
   for (const auto& item : content) {
-    if (IsImageRef(item)) {
-      out.push_back({{"type", "image_ref"}, {"key", item["key"]}});
-    } else if (item.is_object() && item.contains("type") && item["type"].is_string() &&
-               item["type"].get<std::string>() == "text" && item.contains("text") &&
-               item["text"].is_string()) {
-      out.push_back({{"type", "text"}, {"text", item["text"]}});
+    const std::string_view type = JsonStringView(item, "type");
+    if (type == "image_ref") {
+      if (const auto key = JsonStringOpt(item, "key"); key && !key->empty()) {
+        out.push_back({{"type", "image_ref"}, {"key", std::string(*key)}});
+      }
+    } else if (type == "text") {
+      if (const auto text = JsonStringOpt(item, "text")) {
+        out.push_back({{"type", "text"}, {"text", std::string(*text)}});
+      }
     }
   }
   return out;
@@ -87,62 +85,60 @@ absl::StatusOr<std::vector<nlohmann::json>> ToOpenAiMessages(
   if (m.is_discarded() || !m.is_object()) {
     return absl::InvalidArgumentError("canonical message is not a JSON object");
   }
-  std::string role;
-  if (m.contains("role") && m["role"].is_string()) {
-    role = m["role"].get<std::string>();
-  }
+  const std::string_view role = JsonStringView(m, "role");
   std::vector<json> out;
 
   if (role == "tool") {
-    if (!m.contains("content") || !m["content"].is_array()) {
+    const json* content = JsonArrayPtr(m, "content");
+    if (content == nullptr) {
       return absl::InvalidArgumentError("tool message has no content array");
     }
-    for (const auto& entry : m["content"]) {
+    for (const auto& entry : *content) {
       // json::value() THROWS type_error.306 on a non-object and
       // type_error.302 on a present-but-wrong-typed key. Same guard as
       // FlattenContent — this loop must not be the one place that omits it.
       if (!entry.is_object()) continue;
-      std::string id;
-      if (entry.contains("id") && entry["id"].is_string()) {
-        id = entry["id"].get<std::string>();
-      }
+      const std::string_view id = JsonStringView(entry, "id");
       if (id.empty()) {
-        std::string name = "?";
-        if (entry.contains("name") && entry["name"].is_string()) {
-          name = entry["name"].get<std::string>();
-        }
+        const std::string_view name = JsonStringView(entry, "name", "?");
         return absl::InvalidArgumentError(absl::StrCat(
             "tool result for '", name,
             "' has no id; OpenAI requires tool_call_id on every tool message"));
       }
       std::string value;
-      if (entry.contains("response") && entry["response"].contains("value")) {
-        const auto& v = entry["response"]["value"];
-        value = v.is_string() ? v.get<std::string>() : v.dump();
+      if (const json* response = JsonObjectPtr(entry, "response")) {
+        if (const json* v = JsonField(*response, "value")) {
+          value = v->is_string() ? v->get<std::string>() : v->dump();
+        }
       }
       out.push_back({{"role", "tool"},
-                     {"tool_call_id", id},
+                     {"tool_call_id", std::string(id)},
                      {"content", std::move(value)}});
     }
     return out;
   }
 
-  json msg = {{"role", role.empty() ? "user" : role}};
-  if (msg["role"] == "user" && m.contains("content") && HasImageRef(m["content"])) {
-    msg["content"] = UserContentWithImages(m["content"]);
+  const std::string_view out_role =
+      role.empty() ? std::string_view("user") : role;
+  json msg = {{"role", std::string(out_role)}};
+  if (const json* content = JsonField(m, "content")) {
+    if (out_role == "user" && HasImageRef(*content)) {
+      msg["content"] = UserContentWithImages(*content);
+    } else {
+      msg["content"] = FlattenContent(*content);
+    }
   } else {
-    msg["content"] = m.contains("content") ? FlattenContent(m["content"])
-                                            : std::string{};
+    msg["content"] = std::string{};
   }
   // Thinking-mode round-trip: DeepSeek v4 requires the previous turn's
   // reasoning_content to be passed back when that turn emitted tool_calls.
-  if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
-    msg["reasoning_content"] = m["reasoning_content"].get<std::string>();
+  if (const auto reasoning = JsonStringOpt(m, "reasoning_content")) {
+    msg["reasoning_content"] = std::string(*reasoning);
   }
-  if (m.contains("tool_calls") && m["tool_calls"].is_array() &&
-      !m["tool_calls"].empty()) {
+  if (const json* tool_calls = JsonArrayPtr(m, "tool_calls");
+      tool_calls != nullptr && !tool_calls->empty()) {
     json calls = json::array();
-    for (const auto& tc : m["tool_calls"]) {
+    for (const auto& tc : *tool_calls) {
       json call = tc;
       // OpenAI requires an explicit type discriminator; LiteRT-LM omits it.
       if (!call.contains("type")) call["type"] = "function";
@@ -165,18 +161,17 @@ void RepairToolCallPairing(std::vector<nlohmann::json>* messages) {
 
   for (size_t i = 0; i < messages->size(); ++i) {
     const json& m = (*messages)[i];
-    if (!m.is_object() || m.value("role", "") != "assistant") continue;
-    auto calls = m.find("tool_calls");
-    if (calls == m.end() || !calls->is_array() || calls->empty()) continue;
+    if (JsonStringView(m, "role") != "assistant") continue;
+    const json* calls = JsonArrayPtr(m, "tool_calls");
+    if (calls == nullptr || calls->empty()) continue;
 
     // The ids this assistant turn asked to have answered, in order.
     std::vector<std::string> want;
     for (const auto& c : *calls) {
-      if (c.is_object() && c.contains("id") && c["id"].is_string()) {
-        const auto& id = c["id"].get_ref<const std::string&>();
-        // An empty id cannot be paired with anything; ToOpenAiMessages already
-        // refuses to build a tool result for one, so leave it alone here.
-        if (!id.empty()) want.push_back(id);
+      // An empty id cannot be paired with anything; ToOpenAiMessages already
+      // refuses to build a tool result for one, so leave it alone here.
+      if (const std::string_view id = JsonStringView(c, "id"); !id.empty()) {
+        want.emplace_back(id);
       }
     }
 
@@ -184,9 +179,9 @@ void RepairToolCallPairing(std::vector<nlohmann::json>* messages) {
     // may live — the provider stops looking at the first non-tool message.
     size_t end = i + 1;
     std::vector<std::string> answered;
-    while (end < messages->size() && (*messages)[end].is_object() &&
-           (*messages)[end].value("role", "") == "tool") {
-      answered.push_back((*messages)[end].value("tool_call_id", ""));
+    while (end < messages->size() &&
+           JsonStringView((*messages)[end], "role") == "tool") {
+      answered.emplace_back(JsonStringView((*messages)[end], "tool_call_id"));
       ++end;
     }
 
@@ -209,17 +204,14 @@ void RepairToolCallPairing(std::vector<nlohmann::json>* messages) {
 
 void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
   if (messages == nullptr) return;
-  auto role_of = [](const json& m) -> std::string {
-    return m.is_object() ? m.value("role", std::string()) : std::string();
-  };
 
   // The last assistant turn that asked for tool results.
   size_t last_calls = messages->size();
   for (size_t i = messages->size(); i > 0; --i) {
     const json& m = (*messages)[i - 1];
-    if (role_of(m) != "assistant") continue;
-    auto calls = m.find("tool_calls");
-    if (calls != m.end() && calls->is_array() && !calls->empty()) {
+    if (JsonStringView(m, "role") != "assistant") continue;
+    if (const json* calls = JsonArrayPtr(m, "tool_calls");
+        calls != nullptr && !calls->empty()) {
       last_calls = i - 1;
       break;
     }
@@ -229,7 +221,9 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
     // No assistant tool call at all: a trailing tool message has no owner, and
     // no provider accepts one.
     size_t end = messages->size();
-    while (end > 0 && role_of((*messages)[end - 1]) == "tool") --end;
+    while (end > 0 && JsonStringView((*messages)[end - 1], "role") == "tool") {
+      --end;
+    }
     if (end != messages->size()) {
       messages->erase(messages->begin() + static_cast<std::ptrdiff_t>(end),
                       messages->end());
@@ -238,10 +232,11 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
   }
 
   std::vector<std::string> wanted;
-  for (const auto& c : (*messages)[last_calls]["tool_calls"]) {
-    if (c.is_object() && c.contains("id") && c["id"].is_string()) {
-      const auto& id = c["id"].get_ref<const std::string&>();
-      if (!id.empty()) wanted.push_back(id);
+  if (const json* calls = JsonArrayPtr((*messages)[last_calls], "tool_calls")) {
+    for (const auto& c : *calls) {
+      if (const std::string_view id = JsonStringView(c, "id"); !id.empty()) {
+        wanted.emplace_back(id);
+      }
     }
   }
 
@@ -251,8 +246,8 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
   size_t run_end = last_calls + 1;
   std::vector<std::string> answered;
   while (run_end < messages->size() &&
-         role_of((*messages)[run_end]) == "tool") {
-    answered.push_back((*messages)[run_end].value("tool_call_id", ""));
+         JsonStringView((*messages)[run_end], "role") == "tool") {
+    answered.emplace_back(JsonStringView((*messages)[run_end], "tool_call_id"));
     ++run_end;
   }
 
@@ -275,7 +270,8 @@ void DropDanglingToolCalls(std::vector<nlohmann::json>* messages) {
   // this turn is still invalid, so drop it. Orphans before this point are
   // rejected by the export validation instead of being silently repaired.
   for (size_t i = run_end; i > last_calls + 1; --i) {
-    const std::string id = (*messages)[i - 1].value("tool_call_id", "");
+    const std::string_view id =
+        JsonStringView((*messages)[i - 1], "tool_call_id");
     if (std::find(wanted.begin(), wanted.end(), id) == wanted.end()) {
       messages->erase(messages->begin() + static_cast<std::ptrdiff_t>(i - 1));
     }
@@ -289,7 +285,7 @@ absl::Status ValidateForkableHistory(const std::vector<nlohmann::json>& messages
     if (!m.is_object()) {
       return absl::InvalidArgumentError("history message is not an object");
     }
-    const std::string role = m.value("role", std::string());
+    const std::string_view role = JsonStringView(m, "role");
     if (first && role == "tool") {
       return absl::InvalidArgumentError("history starts with a tool result");
     }
@@ -299,17 +295,16 @@ absl::Status ValidateForkableHistory(const std::vector<nlohmann::json>& messages
       if (!open_calls.empty()) {
         return absl::InvalidArgumentError("history has an unanswered tool call");
       }
-      if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-        for (const auto& c : m["tool_calls"]) {
-          if (!c.is_object() || !c.contains("id") || !c["id"].is_string()) {
-            continue;
+      if (const json* calls = JsonArrayPtr(m, "tool_calls")) {
+        for (const auto& c : *calls) {
+          if (const std::string_view id = JsonStringView(c, "id");
+              !id.empty()) {
+            open_calls.emplace(id);
           }
-          const auto& id = c["id"].get_ref<const std::string&>();
-          if (!id.empty()) open_calls.insert(id);
         }
       }
     } else if (role == "tool") {
-      const std::string id = m.value("tool_call_id", std::string());
+      const std::string id(JsonStringView(m, "tool_call_id"));
       if (open_calls.erase(id) == 0) {
         return absl::InvalidArgumentError(
             "history has a tool result with no matching call");
@@ -349,10 +344,9 @@ json NormalizeStrictSchema(json func) {
         return false;
       }
       if (!node.is_object()) return false;
-      if (node.value("type", "") == "object") {
-        const auto& props = node.find("properties");
-        if (props == node.end() || !props->is_object() ||
-            props->empty()) {
+      if (JsonStringView(node, "type") == "object") {
+        const json* props = JsonObjectPtr(node, "properties");
+        if (props == nullptr || props->empty()) {
           return true;
         }
       }
@@ -366,21 +360,21 @@ json NormalizeStrictSchema(json func) {
 
   // Top level: no parameterized properties at all (e.g. list_projects) —
   // nothing to mark required; stay non-strict.
-  if (func.contains("parameters") && func["parameters"].is_object()) {
-    const auto& params = func["parameters"];
-    bool has_props = params.contains("properties") && params["properties"].is_object() &&
-                     !params["properties"].empty();
-    if (!has_props) return func;
+  if (const json* params = JsonObjectPtr(func, "parameters")) {
+    const json* props = JsonObjectPtr(*params, "properties");
+    if (props == nullptr || props->empty()) return func;
     // Nested empty object anywhere → this whole function cannot be strict.
-    if (HasEmptyObject(params)) return func;
+    if (HasEmptyObject(*params)) return func;
   }
   func["strict"] = true;
-  if (func.contains("parameters") && func["parameters"].is_object()) {
+  if (auto params_it = func.find("parameters");
+      params_it != func.end() && params_it->is_object()) {
     std::function<void(json&)> recurse = [&](json& p) -> void {
       if (!p.is_object()) return;
-      if (p.contains("properties") && p["properties"].is_object()) {
+      if (auto props_it = p.find("properties");
+          props_it != p.end() && props_it->is_object()) {
         std::vector<std::string> req;
-        for (auto& [key, val] : p["properties"].items()) {
+        for (auto& [key, val] : props_it->items()) {
           req.push_back(key);
           // Delete DeepSeek-unsupported validation keywords from every
           // property node (strict schema validation rejects them).
@@ -389,9 +383,10 @@ json NormalizeStrictSchema(json func) {
                                   "maxItems"}) {
               val.erase(k);
             }
-            if (val.value("type", "") == "object") recurse(val);
-            if (val.contains("items") && val["items"].is_object()) {
-              recurse(val["items"]);
+            if (JsonStringView(val, "type") == "object") recurse(val);
+            if (auto items_it = val.find("items");
+                items_it != val.end() && items_it->is_object()) {
+              recurse(*items_it);
             }
           }
         }
@@ -399,7 +394,7 @@ json NormalizeStrictSchema(json func) {
       }
       p["additionalProperties"] = false;
     };
-    recurse(func["parameters"]);
+    recurse(*params_it);
   }
   return func;
 }
@@ -427,9 +422,10 @@ std::string BuildRequestBody(std::string_view model,
     if (!tools.is_discarded() && tools.is_array() && !tools.empty()) {
       if (strict_tools) {
         for (auto& t : tools) {
-          if (t.is_object() && t.contains("function") &&
-              t["function"].is_object()) {
-            t["function"] = NormalizeStrictSchema(t["function"]);
+          if (!t.is_object()) continue;
+          if (auto fn_it = t.find("function");
+              fn_it != t.end() && fn_it->is_object()) {
+            *fn_it = NormalizeStrictSchema(*fn_it);
           }
         }
       }
@@ -445,43 +441,39 @@ absl::StatusOr<std::string> ResponseToCanonical(
   if (resp.is_discarded()) {
     return absl::InternalError("OpenAI response is not valid JSON");
   }
-  if (!resp.contains("choices") || !resp["choices"].is_array() ||
-      resp["choices"].empty()) {
+  const json* choices = JsonArrayPtr(resp, "choices");
+  if (choices == nullptr || choices->empty()) {
     return absl::InternalError("OpenAI response has no choices");
   }
   // A provider can return anything. Indexing a non-object with a string key
   // throws type_error.305, so every hop is type-checked before it is taken.
   // A choice without a message object is an error, not an empty answer —
   // fabricating "" here would hand the agent a silent blank turn.
-  const json& choice = resp["choices"][0];
-  if (!choice.is_object() || !choice.contains("message") ||
-      !choice["message"].is_object()) {
+  const json* msg = JsonObjectPtr((*choices)[0], "message");
+  if (msg == nullptr) {
     return absl::InternalError(
         "OpenAI response choice has no message object");
   }
-  const json& msg = choice["message"];
 
   json out = {{"role", "assistant"}};
   // The model the provider says it served, as StreamAccumulator records it.
-  if (resp.contains("model") && resp["model"].is_string()) out["model"] = resp["model"];
-  std::string text;
-  if (msg.contains("content") && msg["content"].is_string()) {
-    text = msg["content"].get<std::string>();
+  if (auto model = JsonStringOpt(resp, "model")) {
+    out["model"] = std::string(*model);
   }
-  out["content"] = json::array({{{"type", "text"}, {"text", text}}});
+  const std::string_view text = JsonStringView(*msg, "content");
+  out["content"] = json::array({{{"type", "text"}, {"text", std::string(text)}}});
   // Non-streaming path: preserve thinking-mode reasoning_content too.
-  if (msg.contains("reasoning_content") &&
-      msg["reasoning_content"].is_string()) {
-    out["reasoning_content"] = msg["reasoning_content"].get<std::string>();
+  if (auto reasoning = JsonStringOpt(*msg, "reasoning_content")) {
+    out["reasoning_content"] = std::string(*reasoning);
   }
 
-  if (msg.contains("tool_calls") && msg["tool_calls"].is_array() &&
-      !msg["tool_calls"].empty()) {
-    out["tool_calls"] = msg["tool_calls"];
+  if (const json* tool_calls = JsonArrayPtr(*msg, "tool_calls");
+      tool_calls != nullptr && !tool_calls->empty()) {
+    out["tool_calls"] = *tool_calls;
   }
   // Same canonical usage shape as StreamAccumulator, for billing.
-  if (resp.contains("usage") && resp["usage"].is_object()) {
-    const TokenUsage parsed = ParseTokenUsage(resp["usage"], provider);
+  if (const json* usage = JsonObjectPtr(resp, "usage")) {
+    const TokenUsage parsed = ParseTokenUsage(*usage, provider);
     if (!parsed.empty()) {
       json u = {{"input_tokens", parsed.input_tokens},
                 {"output_tokens", parsed.output_tokens}};
@@ -497,11 +489,14 @@ absl::StatusOr<std::string> ResponseToCanonical(
 std::vector<std::string> CollectImageRefKeys(const std::vector<json>& messages) {
   std::vector<std::string> keys;
   for (const auto& m : messages) {
-    if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
-    for (const auto& item : m["content"]) {
+    const json* content = JsonArrayPtr(m, "content");
+    if (content == nullptr) continue;
+    for (const auto& item : *content) {
       if (!IsImageRef(item)) continue;
-      std::string k = item["key"].get<std::string>();
-      if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(std::move(k));
+      const std::string_view k = JsonStringView(item, "key");
+      if (std::find(keys.begin(), keys.end(), k) == keys.end()) {
+        keys.emplace_back(k);
+      }
     }
   }
   return keys;
@@ -512,10 +507,12 @@ std::vector<json> SubstituteImageRefs(const std::vector<json>& messages,
                                       std::vector<std::string>* missing) {
   std::vector<json> wire = messages;
   for (auto& m : wire) {
-    if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
-    for (auto& item : m["content"]) {
+    if (!m.is_object()) continue;
+    auto content_it = m.find("content");
+    if (content_it == m.end() || !content_it->is_array()) continue;
+    for (auto& item : *content_it) {
       if (!IsImageRef(item)) continue;
-      const std::string k = item["key"].get<std::string>();
+      const std::string k(JsonStringView(item, "key"));
       auto it = urls.find(k);
       if (it == urls.end()) {
         if (missing && std::find(missing->begin(), missing->end(), k) == missing->end()) {
@@ -532,10 +529,12 @@ std::vector<json> SubstituteImageRefs(const std::vector<json>& messages,
 void MarkImageRefsExpired(std::vector<json>* messages, const std::vector<std::string>& keys) {
   if (messages == nullptr) return;
   for (auto& m : *messages) {
-    if (!m.is_object() || !m.contains("content") || !m["content"].is_array()) continue;
-    for (auto& item : m["content"]) {
+    if (!m.is_object()) continue;
+    auto content_it = m.find("content");
+    if (content_it == m.end() || !content_it->is_array()) continue;
+    for (auto& item : *content_it) {
       if (IsImageRef(item) &&
-          std::find(keys.begin(), keys.end(), item["key"].get<std::string>()) != keys.end()) {
+          std::find(keys.begin(), keys.end(), JsonStringView(item, "key")) != keys.end()) {
         item = {{"type", "text"}, {"text", "[图片已失效]"}};
       }
     }
