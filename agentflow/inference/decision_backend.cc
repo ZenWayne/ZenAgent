@@ -33,10 +33,6 @@ constexpr size_t kMaxDecisionQuestions = 1000;
 constexpr size_t kMinClosedSetItems = 2;
 constexpr size_t kMaxClosedSetItems = 255;
 
-bool IsValidProbability(double v) {
-  return std::isfinite(v) && v >= 0.0 && v <= 1.0;
-}
-
 bool ReadFiniteDouble(const json& obj, std::string_view key, double* out) {
   if (!obj.is_object()) return false;
   auto it = obj.find(key);
@@ -101,21 +97,15 @@ absl::StatusOr<json> BuildInputJson(const DecisionInput& input) {
 
   json arr = json::array();
   for (const auto& part : input.parts) {
+    if (auto s = ValidateDecisionInputPart(part, "decision"); !s.ok()) {
+      return s;
+    }
     switch (part.kind) {
       case DecisionInputPart::Kind::kText: {
-        if (part.text.empty()) {
-          return absl::InvalidArgumentError(
-              "decision multimodal text part is empty");
-        }
         arr.push_back({{"type", "text"}, {"text", part.text}});
         break;
       }
       case DecisionInputPart::Kind::kInlineMedia: {
-        if (part.media_type.empty() || part.mime_type.empty() ||
-            part.data.empty()) {
-          return absl::InvalidArgumentError(
-              "decision inline media part requires media_type, mime_type, and data");
-        }
         json item = {{"type", part.media_type},
                      {"mime_type", part.mime_type},
                      {"data", part.data}};
@@ -126,11 +116,6 @@ absl::StatusOr<json> BuildInputJson(const DecisionInput& input) {
         break;
       }
       case DecisionInputPart::Kind::kFileUri: {
-        if (part.media_type.empty() || part.mime_type.empty() ||
-            part.uri.empty()) {
-          return absl::InvalidArgumentError(
-              "decision file_uri part requires media_type, mime_type, and uri");
-        }
         json item = {{"type", part.media_type},
                      {"mime_type", part.mime_type},
                      {"file_uri", part.uri}};
@@ -261,7 +246,7 @@ absl::Status ParseOptionalConfidence(const json& raw, std::string_view qid,
         absl::StrCat("decision answer '", qid, "' confidence must be numeric"));
   }
   const double v = it->get<double>();
-  if (!IsValidProbability(v)) {
+  if (!IsValidUnitProbability(v)) {
     return absl::InternalError(
         absl::StrCat("decision answer '", qid, "' confidence out of [0, 1]"));
   }
@@ -288,7 +273,7 @@ absl::StatusOr<DecisionAnswer> ParseSingleAnswer(
       return absl::InternalError(
           absl::StrCat("noul answer '", qid, "' missing numeric probability"));
     }
-    if (!IsValidProbability(prob)) {
+    if (!IsValidUnitProbability(prob)) {
       return absl::InternalError(
           absl::StrCat("noul answer '", qid, "' probability out of [0, 1]"));
     }
@@ -324,7 +309,7 @@ absl::StatusOr<DecisionAnswer> ParseSingleAnswer(
               "choice answer '", qid, "' option probability must be numeric"));
         }
         const double p = v.get<double>();
-        if (!IsValidProbability(p)) {
+        if (!IsValidUnitProbability(p)) {
           return absl::InternalError(absl::StrCat(
               "choice answer '", qid, "' option probability out of [0, 1]"));
         }
@@ -376,7 +361,7 @@ absl::StatusOr<DecisionAnswer> ParseSingleAnswer(
               "score answer '", qid, "' level probability must be numeric"));
         }
         const double p = v.get<double>();
-        if (!IsValidProbability(p)) {
+        if (!IsValidUnitProbability(p)) {
           return absl::InternalError(absl::StrCat(
               "score answer '", qid, "' level probability out of [0, 1]"));
         }
@@ -394,7 +379,7 @@ absl::StatusOr<DecisionAnswer> ParseSingleAnswer(
               "score answer '", qid, "' level probability must be numeric"));
         }
         const double p = elem.get<double>();
-        if (!IsValidProbability(p)) {
+        if (!IsValidUnitProbability(p)) {
           return absl::InternalError(absl::StrCat(
               "score answer '", qid, "' level probability out of [0, 1]"));
         }
@@ -564,6 +549,36 @@ const ScoreAnswer* DecisionResult::FindScore(
     std::string_view question_id, double min_confidence) const noexcept {
   const DecisionAnswer* ans = FindAnswer(question_id, min_confidence);
   return ans ? ans->AsScore() : nullptr;
+}
+
+absl::Status ValidateDecisionInputPart(const DecisionInputPart& part,
+                                       std::string_view context_prefix) {
+  switch (part.kind) {
+    case DecisionInputPart::Kind::kText:
+      if (part.text.empty()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat(context_prefix, " text part must not be empty"));
+      }
+      return absl::OkStatus();
+    case DecisionInputPart::Kind::kInlineMedia:
+      if (part.media_type.empty() || part.mime_type.empty() ||
+          part.data.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            context_prefix,
+            " inline media part requires media_type, mime_type, and data"));
+      }
+      return absl::OkStatus();
+    case DecisionInputPart::Kind::kFileUri:
+      if (part.media_type.empty() || part.mime_type.empty() ||
+          part.uri.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            context_prefix,
+            " file_uri part requires media_type, mime_type, and uri"));
+      }
+      return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat(context_prefix, " contains unknown part kind"));
 }
 
 absl::StatusOr<std::string> BuildDecisionRequestBody(
