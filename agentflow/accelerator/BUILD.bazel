@@ -4,10 +4,25 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "triage_common",
+    srcs = ["triage_common.cc"],
+    hdrs = ["triage_common.h"],
+    deps = [
+        "//agentflow/core",
+        "//agentflow/inference:decision_backend",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+    ],
+)
+
+cc_library(
     name = "event_triage",
     srcs = ["event_triage.cc"],
     hdrs = ["event_triage.h"],
     deps = [
+        ":triage_common",
         "//agentflow/core",
         "//agentflow/inference:chat_backend",
         "//agentflow/inference:decision_backend",
@@ -24,6 +39,7 @@ cc_library(
     srcs = ["foreground_route_triage.cc"],
     hdrs = ["foreground_route_triage.h"],
     deps = [
+        ":triage_common",
         "//agentflow/core",
         "//agentflow/inference:decision_backend",
         "@abseil-cpp//absl/status",
@@ -35,10 +51,78 @@ cc_library(
 )
 
 cc_library(
-    name = "pre_turn_accelerator",
-    srcs = ["pre_turn_accelerator.cc"],
-    hdrs = ["pre_turn_accelerator.h"],
+    name = "pre_turn_rules",
+    hdrs = ["pre_turn_rules.h"],
     deps = [
+        "//agentflow/core",
+        "//agentflow/skills",
+        "//agentflow/tools",
+        "@abseil-cpp//absl/status:statusor",
+        "@asio",
+    ],
+)
+
+cc_library(
+    name = "model_route_evaluator",
+    srcs = ["model_route_evaluator.cc"],
+    hdrs = ["model_route_evaluator.h"],
+    deps = [
+        ":pre_turn_rules",
+        "//agentflow/inference:decision_backend",
+        "//agentflow/inference:model_name",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
+    name = "warmup_candidates",
+    srcs = ["warmup_candidates.cc"],
+    hdrs = ["warmup_candidates.h"],
+    deps = [
+        ":model_route_evaluator",
+        ":pre_turn_rules",
+        "//agentflow/core",
+        "//agentflow/inference:decision_backend",
+        "//agentflow/skills",
+        "//agentflow/tools",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_library(
+    name = "warmup_planner",
+    srcs = ["warmup_planner.cc"],
+    hdrs = ["warmup_planner.h"],
+    deps = [
+        ":model_route_evaluator",
+        ":pre_turn_rules",
+        ":warmup_candidates",
+        "//agentflow/inference:decision_backend",
+        "//agentflow/tools",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
+    name = "pre_turn_accelerator",
+    srcs = [
+        "pre_turn_accelerator.cc",
+        "warmup_executor.cc",
+    ],
+    hdrs = [
+        "pre_turn_accelerator.h",
+        "warmup_executor.h",
+    ],
+    deps = [
+        ":model_route_evaluator",
+        ":pre_turn_rules",
+        ":warmup_candidates",
+        ":warmup_planner",
         "//agentflow/core",
         "//agentflow/inference:chat_backend",
         "//agentflow/inference:decision_backend",
@@ -61,6 +145,7 @@ cc_library(
         "event_triage.h",
         "foreground_route_triage.h",
         "pre_turn_accelerator.h",
+        "pre_turn_rules.h",
     ],
     deps = [
         ":event_triage",

@@ -4,17 +4,15 @@
 // agentflow/accelerator/foreground_route_triage.cc
 #include "agentflow/accelerator/foreground_route_triage.h"
 
-#include <cmath>
-#include <exception>
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
-#include "absl/strings/str_cat.h"
 #include <nlohmann/json.hpp>
 
+#include "agentflow/accelerator/triage_common.h"
 #include "agentflow/core/json_text.h"
 
 namespace agentflow::accelerator {
@@ -22,25 +20,35 @@ namespace {
 
 using json = nlohmann::json;
 
-bool IsValidUnitThreshold(double v) noexcept {
-  return std::isfinite(v) && v >= 0.0 && v <= 1.0;
-}
-
-ForegroundRouteFallbackReason MapDecisionFallbackReason(
-    DecisionFallbackReason reason) noexcept {
+ForegroundRouteFallbackReason FromChoiceFallbackReason(
+    ChoiceTriageFallbackReason reason) noexcept {
   switch (reason) {
-    case DecisionFallbackReason::kNone:
+    case ChoiceTriageFallbackReason::kNone:
       return ForegroundRouteFallbackReason::kNone;
-    case DecisionFallbackReason::kTimeout:
+    case ChoiceTriageFallbackReason::kBackendUnavailable:
+      return ForegroundRouteFallbackReason::kBackendUnavailable;
+    case ChoiceTriageFallbackReason::kInvalidRule:
+      return ForegroundRouteFallbackReason::kInvalidRule;
+    case ChoiceTriageFallbackReason::kInvalidInput:
+      return ForegroundRouteFallbackReason::kInvalidInput;
+    case ChoiceTriageFallbackReason::kTimeout:
       return ForegroundRouteFallbackReason::kTimeout;
-    case DecisionFallbackReason::kCancelled:
+    case ChoiceTriageFallbackReason::kCancelled:
       return ForegroundRouteFallbackReason::kCancelled;
-    case DecisionFallbackReason::kTransportError:
+    case ChoiceTriageFallbackReason::kTransportError:
       return ForegroundRouteFallbackReason::kTransportError;
-    case DecisionFallbackReason::kProtocolError:
+    case ChoiceTriageFallbackReason::kProtocolError:
       return ForegroundRouteFallbackReason::kProtocolError;
-    case DecisionFallbackReason::kInvalidRequest:
+    case ChoiceTriageFallbackReason::kInvalidRequest:
       return ForegroundRouteFallbackReason::kInvalidRequest;
+    case ChoiceTriageFallbackReason::kMissingAnswer:
+      return ForegroundRouteFallbackReason::kMissingAnswer;
+    case ChoiceTriageFallbackReason::kLowConfidence:
+      return ForegroundRouteFallbackReason::kLowConfidence;
+    case ChoiceTriageFallbackReason::kLowProbability:
+      return ForegroundRouteFallbackReason::kLowProbability;
+    case ChoiceTriageFallbackReason::kUnknownChoice:
+      return ForegroundRouteFallbackReason::kUnknownChoice;
   }
   return ForegroundRouteFallbackReason::kTransportError;
 }
@@ -54,35 +62,6 @@ ForegroundRouteResult MakeFallbackResult(
   out.fallback_reason = reason;
   out.decision_result = std::move(decision);
   return out;
-}
-
-absl::Status ValidateDecisionInputPart(const DecisionInputPart& part) {
-  switch (part.kind) {
-    case DecisionInputPart::Kind::kText:
-      if (part.text.empty()) {
-        return absl::InvalidArgumentError(
-            "foreground route user_input text part must not be empty");
-      }
-      return absl::OkStatus();
-    case DecisionInputPart::Kind::kInlineMedia:
-      if (part.media_type.empty() || part.mime_type.empty() ||
-          part.data.empty()) {
-        return absl::InvalidArgumentError(
-            "foreground route user_input inline media part requires "
-            "media_type, mime_type, and data");
-      }
-      return absl::OkStatus();
-    case DecisionInputPart::Kind::kFileUri:
-      if (part.media_type.empty() || part.mime_type.empty() ||
-          part.uri.empty()) {
-        return absl::InvalidArgumentError(
-            "foreground route user_input file_uri part requires "
-            "media_type, mime_type, and uri");
-      }
-      return absl::OkStatus();
-  }
-  return absl::InvalidArgumentError(
-      "foreground route user_input contains unknown part kind");
 }
 
 json BuildContextEnvelope(const ForegroundRouteInput& input) {
@@ -116,31 +95,31 @@ std::string_view ToString(ForegroundRouteAction action) noexcept {
 std::string_view ToString(ForegroundRouteFallbackReason reason) noexcept {
   switch (reason) {
     case ForegroundRouteFallbackReason::kNone:
-      return "none";
+      return ToString(ChoiceTriageFallbackReason::kNone);
     case ForegroundRouteFallbackReason::kBackendUnavailable:
-      return "backend_unavailable";
+      return ToString(ChoiceTriageFallbackReason::kBackendUnavailable);
     case ForegroundRouteFallbackReason::kInvalidRule:
-      return "invalid_rule";
+      return ToString(ChoiceTriageFallbackReason::kInvalidRule);
     case ForegroundRouteFallbackReason::kInvalidInput:
-      return "invalid_input";
+      return ToString(ChoiceTriageFallbackReason::kInvalidInput);
     case ForegroundRouteFallbackReason::kTimeout:
-      return "timeout";
+      return ToString(ChoiceTriageFallbackReason::kTimeout);
     case ForegroundRouteFallbackReason::kCancelled:
-      return "cancelled";
+      return ToString(ChoiceTriageFallbackReason::kCancelled);
     case ForegroundRouteFallbackReason::kTransportError:
-      return "transport_error";
+      return ToString(ChoiceTriageFallbackReason::kTransportError);
     case ForegroundRouteFallbackReason::kProtocolError:
-      return "protocol_error";
+      return ToString(ChoiceTriageFallbackReason::kProtocolError);
     case ForegroundRouteFallbackReason::kInvalidRequest:
-      return "invalid_request";
+      return ToString(ChoiceTriageFallbackReason::kInvalidRequest);
     case ForegroundRouteFallbackReason::kMissingAnswer:
-      return "missing_answer";
+      return ToString(ChoiceTriageFallbackReason::kMissingAnswer);
     case ForegroundRouteFallbackReason::kLowConfidence:
-      return "low_confidence";
+      return ToString(ChoiceTriageFallbackReason::kLowConfidence);
     case ForegroundRouteFallbackReason::kLowProbability:
-      return "low_probability";
+      return ToString(ChoiceTriageFallbackReason::kLowProbability);
     case ForegroundRouteFallbackReason::kUnknownChoice:
-      return "unknown_choice";
+      return ToString(ChoiceTriageFallbackReason::kUnknownChoice);
   }
   return "unknown";
 }
@@ -151,34 +130,17 @@ ForegroundRouteTriage::ForegroundRouteTriage(
 
 absl::Status ForegroundRouteTriage::ValidateRule(
     const ForegroundRouteRule& rule) {
-  if (rule.question_id.empty()) {
-    return absl::InvalidArgumentError(
-        "foreground route triage question_id must not be empty");
-  }
-  if (rule.instructions.empty()) {
-    return absl::InvalidArgumentError(
-        "foreground route triage instructions must not be empty");
-  }
-  if (rule.continue_delegate_criteria.empty() ||
-      rule.complete_to_parent_criteria.empty() ||
-      rule.abort_to_parent_criteria.empty()) {
-    return absl::InvalidArgumentError(
-        "foreground route triage choice criteria must all be non-empty");
-  }
-  if (!IsValidUnitThreshold(rule.min_confidence)) {
-    return absl::InvalidArgumentError(
-        "foreground route triage min_confidence must be finite in [0.0, 1.0]");
-  }
-  if (!IsValidUnitThreshold(rule.min_probability)) {
-    return absl::InvalidArgumentError(
-        "foreground route triage min_probability must be finite in [0.0, 1.0]");
-  }
-  if (rule.timeout_override.has_value() &&
-      *rule.timeout_override <= std::chrono::milliseconds::zero()) {
-    return absl::InvalidArgumentError(
-        "foreground route triage timeout_override must be positive when set");
-  }
-  return absl::OkStatus();
+  return ValidateChoiceTriageRule(
+      ChoiceTriageRuleSpec{
+          .operator_name = "foreground route triage",
+          .question_id = rule.question_id,
+          .instructions = rule.instructions,
+          .min_confidence = rule.min_confidence,
+          .min_probability = rule.min_probability,
+          .timeout_override = rule.timeout_override,
+      },
+      {rule.continue_delegate_criteria, rule.complete_to_parent_criteria,
+       rule.abort_to_parent_criteria});
 }
 
 absl::StatusOr<DecisionRequest> ForegroundRouteTriage::BuildRequest(
@@ -191,8 +153,7 @@ absl::StatusOr<DecisionRequest> ForegroundRouteTriage::BuildRequest(
       return absl::InvalidArgumentError(
           "foreground route user_input raw_json must not be empty");
     }
-    const json parsed =
-        json::parse(input.user_input.raw_json, nullptr, false);
+    const json parsed = json::parse(input.user_input.raw_json, nullptr, false);
     if (parsed.is_discarded()) {
       return absl::InvalidArgumentError(
           "foreground route user_input raw_json is not valid JSON");
@@ -207,7 +168,10 @@ absl::StatusOr<DecisionRequest> ForegroundRouteTriage::BuildRequest(
     }
     bool has_media = false;
     for (const auto& part : input.user_input.parts) {
-      if (auto s = ValidateDecisionInputPart(part); !s.ok()) return s;
+      if (auto s = ValidateDecisionInputPart(part, "foreground route user_input");
+          !s.ok()) {
+        return s;
+      }
       if (part.kind != DecisionInputPart::Kind::kText) {
         has_media = true;
       }
@@ -261,62 +225,29 @@ ForegroundRouteResult ForegroundRouteTriage::InterpretResult(
     return MakeFallbackResult(
         rule, ForegroundRouteFallbackReason::kInvalidRule, decision);
   }
-  if (decision.degraded) {
-    ForegroundRouteFallbackReason reason =
-        MapDecisionFallbackReason(decision.fallback_reason);
-    if (reason == ForegroundRouteFallbackReason::kNone) {
-      reason = ForegroundRouteFallbackReason::kTransportError;
-    }
-    return MakeFallbackResult(rule, reason, decision);
-  }
 
-  auto ans_it = decision.answers.find(rule.question_id);
-  const ChoiceAnswer* answer =
-      (ans_it != decision.answers.end()) ? ans_it->second.AsChoice() : nullptr;
-  if (answer == nullptr) {
-    return MakeFallbackResult(
-        rule, ForegroundRouteFallbackReason::kMissingAnswer, decision);
-  }
-
-  const bool confidence_valid = IsValidUnitThreshold(answer->confidence);
-  const double confidence = confidence_valid ? answer->confidence : 0.0;
-  double probability = 0.0;
-  bool has_probability = false;
-  if (auto it = answer->probabilities.find(answer->choice);
-      it != answer->probabilities.end() && IsValidUnitThreshold(it->second)) {
-    probability = it->second;
-    has_probability = true;
-  }
-
-  if (!confidence_valid || confidence < rule.min_confidence) {
+  const ChoiceTriageOutcome outcome = InterpretChoiceDecision(
+      decision, rule.question_id, rule.min_confidence, rule.min_probability);
+  if (outcome.degraded) {
     ForegroundRouteResult out = MakeFallbackResult(
-        rule, ForegroundRouteFallbackReason::kLowConfidence, decision);
-    out.confidence = confidence;
-    out.probability = probability;
-    return out;
-  }
-
-  if (rule.min_probability > 0.0 &&
-      (!has_probability || probability < rule.min_probability)) {
-    ForegroundRouteResult out = MakeFallbackResult(
-        rule, ForegroundRouteFallbackReason::kLowProbability, decision);
-    out.confidence = confidence;
-    out.probability = probability;
+        rule, FromChoiceFallbackReason(outcome.fallback_reason), decision);
+    out.confidence = outcome.confidence;
+    out.probability = outcome.probability;
     return out;
   }
 
   ForegroundRouteAction mapped;
-  if (answer->choice == kForegroundRouteChoiceContinueDelegate) {
+  if (outcome.winning_choice == kForegroundRouteChoiceContinueDelegate) {
     mapped = ForegroundRouteAction::kContinueDelegate;
-  } else if (answer->choice == kForegroundRouteChoiceCompleteToParent) {
+  } else if (outcome.winning_choice == kForegroundRouteChoiceCompleteToParent) {
     mapped = ForegroundRouteAction::kCompleteToParent;
-  } else if (answer->choice == kForegroundRouteChoiceAbortToParent) {
+  } else if (outcome.winning_choice == kForegroundRouteChoiceAbortToParent) {
     mapped = ForegroundRouteAction::kAbortToParent;
   } else {
     ForegroundRouteResult out = MakeFallbackResult(
         rule, ForegroundRouteFallbackReason::kUnknownChoice, decision);
-    out.confidence = confidence;
-    out.probability = probability;
+    out.confidence = outcome.confidence;
+    out.probability = outcome.probability;
     return out;
   }
 
@@ -324,79 +255,24 @@ ForegroundRouteResult ForegroundRouteTriage::InterpretResult(
   out.action = mapped;
   out.degraded = false;
   out.fallback_reason = ForegroundRouteFallbackReason::kNone;
-  out.confidence = confidence;
-  out.probability = probability;
+  out.confidence = outcome.confidence;
+  out.probability = outcome.probability;
   out.decision_result = decision;
   return out;
 }
 
 asio::awaitable<ForegroundRouteResult> ForegroundRouteTriage::Evaluate(
     const ForegroundRouteInput& input, const CancelToken& cancel) const {
-  const auto started = std::chrono::steady_clock::now();
-  auto finish = [started](ForegroundRouteResult res) {
-    res.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started);
-    return res;
-  };
-
-  if (cancel.IsCancelled()) {
-    DecisionResult degraded;
-    degraded.degraded = true;
-    degraded.fallback_reason = DecisionFallbackReason::kCancelled;
-    degraded.status =
-        absl::CancelledError("foreground route triage cancelled");
-    co_return finish(MakeFallbackResult(
-        rule_, ForegroundRouteFallbackReason::kCancelled, std::move(degraded)));
-  }
-
-  if (!backend_) {
-    DecisionResult degraded;
-    degraded.degraded = true;
-    degraded.fallback_reason = DecisionFallbackReason::kTransportError;
-    degraded.status = absl::UnavailableError(
-        "foreground route triage decision backend not configured");
-    co_return finish(MakeFallbackResult(
-        rule_, ForegroundRouteFallbackReason::kBackendUnavailable,
-        std::move(degraded)));
-  }
-
-  if (auto rule_status = ValidateRule(rule_); !rule_status.ok()) {
-    DecisionResult degraded;
-    degraded.degraded = true;
-    degraded.fallback_reason = DecisionFallbackReason::kInvalidRequest;
-    degraded.status = std::move(rule_status);
-    co_return finish(MakeFallbackResult(
-        rule_, ForegroundRouteFallbackReason::kInvalidRule,
-        std::move(degraded)));
-  }
-
-  auto req_or = BuildRequest(input, rule_);
-  if (!req_or.ok()) {
-    DecisionResult degraded;
-    degraded.degraded = true;
-    degraded.fallback_reason = DecisionFallbackReason::kInvalidRequest;
-    degraded.status = req_or.status();
-    co_return finish(MakeFallbackResult(
-        rule_, ForegroundRouteFallbackReason::kInvalidInput,
-        std::move(degraded)));
-  }
-
-  DecisionResult decision;
-  try {
-    decision = co_await backend_->Evaluate(std::move(*req_or), cancel);
-  } catch (const std::exception& e) {
-    decision.degraded = true;
-    decision.fallback_reason = DecisionFallbackReason::kTransportError;
-    decision.status = absl::InternalError(absl::StrCat(
-        "foreground route triage backend threw exception: ", e.what()));
-  } catch (...) {
-    decision.degraded = true;
-    decision.fallback_reason = DecisionFallbackReason::kTransportError;
-    decision.status = absl::InternalError(
-        "foreground route triage backend threw unknown exception");
-  }
-
-  co_return finish(InterpretResult(decision, rule_));
+  auto step = co_await EvaluateChoiceTriageBackend(
+      backend_, "foreground route triage", ValidateRule(rule_),
+      [&]() { return BuildRequest(input, rule_); }, cancel);
+  ForegroundRouteResult out =
+      step.pre_error != ChoiceTriageFallbackReason::kNone
+          ? MakeFallbackResult(rule_, FromChoiceFallbackReason(step.pre_error),
+                               std::move(step.decision))
+          : InterpretResult(step.decision, rule_);
+  out.elapsed = step.elapsed;
+  co_return out;
 }
 
 }  // namespace agentflow::accelerator
