@@ -568,10 +568,10 @@ def _fetch_run_log_fingerprint(
     run: ForgejoRun,
     *,
     run_cmd: CmdRunner,
-) -> str:
-    """Return a SHA-256 fingerprint of `fj run logs` output, or empty string if unavailable."""
+) -> str | None:
+    """Return SHA-256 fingerprint of `fj run logs`, `""` when empty, or `None` on probe error."""
     if run.index_in_repo <= 0:
-        return ""
+        return None
     try:
         res = run_cmd(
             [
@@ -579,6 +579,9 @@ def _fetch_run_log_fingerprint(
                 "run",
                 "logs",
                 str(run.index_in_repo),
+                "--no-pager",
+                "--color",
+                "never",
                 "--host",
                 cfg.forgejo_host,
                 "-R",
@@ -588,9 +591,9 @@ def _fetch_run_log_fingerprint(
             timeout=30.0,
         )
     except Exception:
-        return ""
+        return None
     if res.returncode != 0:
-        return ""
+        return None
     payload = (res.stdout or "") + "\n" + (res.stderr or "")
     if not payload.strip():
         return ""
@@ -907,7 +910,14 @@ def execute_gate(
                     last_progress_mono = now
                 elif cfg.stall_timeout_sec > 0 and (now - last_progress_mono) >= cfg.stall_timeout_sec:
                     fp = _fetch_run_log_fingerprint(cfg, tracked, run_cmd=run_cmd)
-                    if fp and fp != last_log_fingerprint:
+                    if fp is None:
+                        print(
+                            f"warning: fj run logs probe unavailable for {tracked.suite}.yml "
+                            f"#{tracked.index_in_repo} (id={tracked.api_id}); deferring stall check",
+                            file=sys.stderr,
+                        )
+                        last_progress_mono = now
+                    elif fp and fp != last_log_fingerprint:
                         last_log_fingerprint = fp
                         last_progress_mono = now
                     else:

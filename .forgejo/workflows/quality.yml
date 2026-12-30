@@ -175,12 +175,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
+          # Archive static-check log so k3s_ci_job.py starts with a clean
+          # results/ci.log path and never leaves stale passing static-check logs
+          # shadowing a K3s Job failure or crash.
+          mv -f results/ci.log results/static-checks.log 2>/dev/null || true
+          rc=0
           python3 source/deploy/ci/k3s_ci_job.py \
             --mode quality \
             --scope "$SCOPE" \
             --source source \
             --output results \
-            --image "$CI_IMAGE"
+            --image "$CI_IMAGE" 2>&1 | tee results/k3s-runner.log || rc=$?
+          if [[ ! -s results/ci.log && -s results/k3s-runner.log ]]; then
+            cp -f results/k3s-runner.log results/ci.log
+          fi
+          exit "$rc"
 
       - name: Write identity for short-circuited, quality-only, or early-failed run
         if: always()

@@ -109,7 +109,7 @@ Bazel 的下载（BCR 模块、`http_archive`、GitHub release、maven）走 Baz
 ### 变更分类、短路与主干同树去重
 
 - **同树去重（`deploy/ci/check_premerge_verified.py`）**：PR 在 `pre_merge_gate.py` 通过 `quality.yml` 后推送 `refs/ci-verified/quality/<tree_sha>`；合入 `master` 后若 `HEAD^{tree}` 命中即秒级短路并留存审计日志与 `identity.json`。`workflow_dispatch` 及人工绕过 Merge Queue 直合不短路。
-- **变更分类（`deploy/ci/change_classifier.py` + `deploy/ci/doc_checks.py`）**：将 `comparison_base..HEAD` 分类为 `cpp`、`ci_contract`、`non_business`（输出 `skip_all` 与 `skip_quality` 兼容字段）。纯文档/设计/编排白名单改动运行 `git diff --check` + Markdown 相对链接检查后秒级短路；仅非构建输入 CI 编排脚本改动只跑 `classify`（静态契约 + Python `unittest`）；构建输入级 CI 文件（含分类器与同树校验脚本自身）、C++/Bazel 源码、空 diff、未知路径、force-push、缺失/全零/不可达 `comparison_base` 或默认 `workflow_dispatch`（非 `scoped`）一律 Fail-Closed 保守执行全量 `classify` + `verify`，最终由聚合门禁 Job `quality` 统一向 Baton 上报状态。
+- **变更分类（`deploy/ci/change_classifier.py` + `deploy/ci/doc_checks.py`）**：将 `comparison_base..HEAD` 分类为 `cpp`、`ci_contract`、`non_business`（输出 `skip_all` 与 `skip_quality` 兼容字段）。单 Job `quality` 内按步骤短路：纯文档/设计/编排白名单改动运行 `git diff --check` + Markdown 相对链接检查后秒级短路；仅非构建输入 CI 编排脚本改动只跑静态契约与 Python `unittest`；构建输入级 CI 文件（含分类器、选测器与同树校验脚本自身）、C++/Bazel 源码、空 diff、未知路径、force-push、缺失/全零/不可达 `comparison_base` 或默认 `workflow_dispatch`（非 `scoped`）一律 Fail-Closed 保守执行完整静态契约 + 隔离 K3s Job Bazel 构建与测试。
 
 ## 缓存策略
 

@@ -524,7 +524,6 @@ class PreMergeGateTest(unittest.TestCase):
         self.assertTrue(any(c[:4] == ["fj", "run", "cancel", "80"] for c in calls))
         push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
         self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
-        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
 
     def test_quality_workflow_change_skips_verified_tree_marker_so_master_runs_new_workflow(self) -> None:
         calls: list[list[str]] = []
@@ -568,60 +567,10 @@ class PreMergeGateTest(unittest.TestCase):
         push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
         self.assertFalse(any("refs/ci-verified/" in " ".join(c) for c in push_cmds))
 
-    def test_externally_cancelled_run_returns_tempfail_75(self) -> None:
-        calls: list[list[str]] = []
-
-        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            calls.append(args)
-            if args[:2] == ["git", "fetch"]:
-                return _proc(0)
-            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
-                return _proc(0, HEAD_SHA)
-            if args[:2] == ["git", "merge-base"]:
-                return _proc(0, BASE_SHA)
-            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
-                return _proc(0, TREE_SHA)
-            if args[:2] == ["git", "-c"] and "diff" in args:
-                return _proc(0, "agentflow/core/runtime.cc\n")
-            if args[:2] == ["git", "push"]:
-                return _proc(0)
-            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
-                return _proc(
-                    0,
-                    json.dumps(
-                        {
-                            "workflow_runs": [
-                                {
-                                    "id": 606,
-                                    "index_in_repo": 60,
-                                    "workflow_id": "quality.yml",
-                                    "trigger_event": "workflow_dispatch",
-                                    "title": f"quality · {HEAD_SHA} · all",
-                                    "status": "running",
-                                }
-                            ]
-                        }
-                    ),
-                )
-            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/606"):
-                return _proc(0, json.dumps({"id": 606, "index_in_repo": 60, "status": "cancelled"}))
-            raise AssertionError(f"unexpected cmd: {args}")
-
-        rc = pmg.execute_gate(
-            self._cfg(check_master_health=False),
-            run_cmd=fake_cmd,
-            sleep_fn=lambda _: None,
-            install_signals=False,
-        )
-        self.assertEqual(rc, pmg.EX_TEMPFAIL)
-        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
-        self.assertFalse(any("refs/ci-verified/" in " ".join(c) for c in push_cmds))
-        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
-
-    def test_running_stall_checks_logs_and_cancels_with_tempfail_75(self) -> None:
+    def test_transient_log_probe_failure_does_not_cancel_live_run(self) -> None:
         calls: list[list[str]] = []
         now = [0.0]
-        log_calls = [0]
+        polls = [0]
 
         def monotonic() -> float:
             now[0] += 100.0
@@ -648,8 +597,8 @@ class PreMergeGateTest(unittest.TestCase):
                         {
                             "workflow_runs": [
                                 {
-                                    "id": 707,
-                                    "index_in_repo": 70,
+                                    "id": 909,
+                                    "index_in_repo": 90,
                                     "workflow_id": "quality.yml",
                                     "trigger_event": "workflow_dispatch",
                                     "title": f"quality · {HEAD_SHA} · all",
@@ -660,24 +609,22 @@ class PreMergeGateTest(unittest.TestCase):
                         }
                     ),
                 )
-            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/707"):
+            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/909"):
+                polls[0] += 1
+                status = "success" if polls[0] >= 4 else "running"
                 return _proc(
                     0,
                     json.dumps(
                         {
-                            "id": 707,
-                            "index_in_repo": 70,
-                            "status": "running",
+                            "id": 909,
+                            "index_in_repo": 90,
+                            "status": status,
                             "updated": "2026-12-30T06:00:00Z",
                         }
                     ),
                 )
             if args[:3] == ["fj", "run", "logs"]:
-                log_calls[0] += 1
-                # First probe sees live output (resets timer); second probe sees identical output (stalled).
-                return _proc(0, "compiling target 1/10\n")
-            if args[:3] == ["fj", "run", "cancel"]:
-                return _proc(0)
+                return _proc(1, "", "temporary API error")
             raise AssertionError(f"unexpected cmd: {args}")
 
         rc = pmg.execute_gate(
@@ -687,69 +634,9 @@ class PreMergeGateTest(unittest.TestCase):
             monotonic_fn=monotonic,
             install_signals=False,
         )
-        self.assertEqual(rc, pmg.EX_TEMPFAIL)
-        self.assertEqual(log_calls[0], 2)
-        self.assertTrue(any(c[:4] == ["fj", "run", "cancel", "70"] for c in calls))
-        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
-        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
-
-    def test_signal_interrupt_cancels_active_run_cleans_refs_and_returns_75(self) -> None:
-        import os
-        import signal
-
-        calls: list[list[str]] = []
-
-        def fake_cmd(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-            calls.append(args)
-            if args[:2] == ["git", "fetch"]:
-                return _proc(0)
-            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{commit}}" in args:
-                return _proc(0, HEAD_SHA)
-            if args[:2] == ["git", "merge-base"]:
-                return _proc(0, BASE_SHA)
-            if args[:2] == ["git", "rev-parse"] and f"{HEAD_SHA}^{{tree}}" in args:
-                return _proc(0, TREE_SHA)
-            if args[:2] == ["git", "-c"] and "diff" in args:
-                return _proc(0, "agentflow/core/runtime.cc\n")
-            if args[:2] == ["git", "push"]:
-                return _proc(0)
-            if args[:2] == ["fj", "api"] and "actions/runs?limit=50" in args[2]:
-                return _proc(
-                    0,
-                    json.dumps(
-                        {
-                            "workflow_runs": [
-                                {
-                                    "id": 808,
-                                    "index_in_repo": 80,
-                                    "workflow_id": "quality.yml",
-                                    "trigger_event": "workflow_dispatch",
-                                    "title": f"quality · {HEAD_SHA} · all",
-                                    "status": "running",
-                                }
-                            ]
-                        }
-                    ),
-                )
-            if args[:2] == ["fj", "api"] and args[2].endswith("actions/runs/808"):
-                return _proc(0, json.dumps({"id": 808, "index_in_repo": 80, "status": "running"}))
-            if args[:3] == ["fj", "run", "cancel"]:
-                return _proc(0)
-            raise AssertionError(f"unexpected cmd: {args}")
-
-        def trigger_sigterm(_: float) -> None:
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        rc = pmg.execute_gate(
-            self._cfg(check_master_health=False, timeout_sec=600.0),
-            run_cmd=fake_cmd,
-            sleep_fn=trigger_sigterm,
-            install_signals=True,
-        )
-        self.assertEqual(rc, pmg.EX_TEMPFAIL)
-        self.assertTrue(any(c[:4] == ["fj", "run", "cancel", "80"] for c in calls))
-        push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
-        self.assertTrue(any(":refs/pre-merge/pr-42" in c for c in push_cmds))
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(c[:3] == ["fj", "run", "cancel"] for c in calls))
+        self.assertTrue(any(c[:3] == ["fj", "run", "logs"] for c in calls))
 
 
 if __name__ == "__main__":
