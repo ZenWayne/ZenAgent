@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <unordered_map>
 #include <utility>
 
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 
 #include "agentflow/accelerator/model_route_evaluator.h"
+#include "agentflow/accelerator/warmup_candidate_recall.h"
 #include "agentflow/accelerator/warmup_candidates.h"
 #include "agentflow/accelerator/warmup_executor.h"
 #include "agentflow/accelerator/warmup_planner.h"
@@ -66,9 +68,18 @@ struct AssembledDecisionRequest {
   bool should_eval = false;
 };
 
+struct DecisionBranchOutcome {
+  AssembledDecisionRequest assembled;
+  std::vector<CandidateRecallRecord> candidate_recalls;
+  bool decision_invoked = false;
+  DecisionResult decision_result;
+};
+
 AssembledDecisionRequest AssembleMergedDecisionRequest(
     const PreTurnAcceleratorConfig& config, const PreTurnRequest& request,
-    PreTurnResult* result) {
+    const std::unordered_map<std::size_t, std::vector<WarmupCandidate>>*
+        recalled_by_rule,
+    DecisionResult* decision_result) {
   AssembledDecisionRequest assembled;
   assembled.request.input = request.decision_input;
   if (config.decision_timeout_override.has_value() &&
@@ -89,7 +100,7 @@ AssembledDecisionRequest AssembleMergedDecisionRequest(
   }
 
   assembled.warmup_batch = PrepareWarmupRules(
-      config.warmup_rules, request.state, &assembled.request);
+      config.warmup_rules, request.state, &assembled.request, recalled_by_rule);
 
   const bool has_questions = !assembled.request.questions.empty();
   const bool valid_input = HasValidDecisionInput(request.decision_input);
@@ -97,49 +108,85 @@ AssembledDecisionRequest AssembleMergedDecisionRequest(
       config.decision_backend != nullptr && has_questions && valid_input;
 
   if (has_questions && !valid_input) {
-    result->decision_result.degraded = true;
-    result->decision_result.fallback_reason =
-        DecisionFallbackReason::kInvalidRequest;
-    result->decision_result.status =
+    decision_result->degraded = true;
+    decision_result->fallback_reason = DecisionFallbackReason::kInvalidRequest;
+    decision_result->status =
         absl::InvalidArgumentError("pre-turn decision_input is empty");
   } else if (has_questions && !config.decision_backend) {
-    result->decision_result.degraded = true;
-    result->decision_result.fallback_reason =
-        DecisionFallbackReason::kTransportError;
-    result->decision_result.status =
+    decision_result->degraded = true;
+    decision_result->fallback_reason = DecisionFallbackReason::kTransportError;
+    decision_result->status =
         absl::UnavailableError("pre-turn decision backend not configured");
   }
   return assembled;
 }
 
-asio::awaitable<void> RunTurnStartFanOut(
-    const std::shared_ptr<IDecisionBackend>& backend,
-    DecisionRequest decision_req, bool should_eval,
-    const AttachmentResolver& attachment_resolver, const CancelToken& cancel,
-    PreTurnResult* result) {
-  auto eval_task = [backend, req = std::move(decision_req)](
-                       CancelToken task_cancel) mutable
-      -> asio::awaitable<DecisionResult> {
-    try {
-      co_return co_await backend->Evaluate(std::move(req), task_cancel);
-    } catch (const std::exception& e) {
-      DecisionResult degraded;
-      degraded.degraded = true;
-      degraded.fallback_reason = DecisionFallbackReason::kTransportError;
-      degraded.status = absl::InternalError(
-          absl::StrCat("decision backend threw exception: ", e.what()));
-      co_return degraded;
-    } catch (...) {
-      DecisionResult degraded;
-      degraded.degraded = true;
-      degraded.fallback_reason = DecisionFallbackReason::kTransportError;
-      degraded.status =
-          absl::InternalError("decision backend threw unknown exception");
-      co_return degraded;
-    }
+asio::awaitable<DecisionBranchOutcome> RunDecisionBranch(
+    const PreTurnAcceleratorConfig& config, const PreTurnRequest& request,
+    CancelToken branch_cancel) {
+  DecisionBranchOutcome outcome;
+
+  CandidateRecallBatchResult recall_batch;
+  if (config.decision_backend != nullptr &&
+      HasValidDecisionInput(request.decision_input)) {
+    CandidateRecallToolContext tool_ctx;
+    tool_ctx.extra_tools = &request.extra_tools;
+    tool_ctx.tool_registry = request.tool_registry;
+    tool_ctx.is_read_only_tool = config.is_read_only_tool;
+    recall_batch = co_await RecallAsyncCandidates(
+        config.warmup_rules, request.decision_input, request.state,
+        request.turn_id, branch_cancel, tool_ctx);
+    outcome.candidate_recalls = std::move(recall_batch.records);
+  }
+
+  if (branch_cancel.IsCancelled()) {
+    outcome.decision_result.degraded = true;
+    outcome.decision_result.fallback_reason =
+        DecisionFallbackReason::kCancelled;
+    outcome.decision_result.status =
+        absl::CancelledError("pre-turn accelerator cancelled");
+    co_return outcome;
+  }
+
+  outcome.assembled = AssembleMergedDecisionRequest(
+      config, request, &recall_batch.recalled_by_rule,
+      &outcome.decision_result);
+
+  if (!outcome.assembled.should_eval) {
+    co_return outcome;
+  }
+
+  outcome.decision_invoked = true;
+  try {
+    outcome.decision_result = co_await config.decision_backend->Evaluate(
+        std::move(outcome.assembled.request), branch_cancel);
+  } catch (const std::exception& e) {
+    outcome.decision_result.degraded = true;
+    outcome.decision_result.fallback_reason =
+        DecisionFallbackReason::kTransportError;
+    outcome.decision_result.status = absl::InternalError(
+        absl::StrCat("decision backend threw exception: ", e.what()));
+  } catch (...) {
+    outcome.decision_result.degraded = true;
+    outcome.decision_result.fallback_reason =
+        DecisionFallbackReason::kTransportError;
+    outcome.decision_result.status =
+        absl::InternalError("decision backend threw unknown exception");
+  }
+  co_return outcome;
+}
+
+asio::awaitable<AssembledDecisionRequest> RunTurnStartFanOut(
+    const PreTurnAcceleratorConfig& config, const PreTurnRequest& request,
+    const CancelToken& cancel, PreTurnResult* result) {
+  auto decision_task = [&config, &request](CancelToken task_cancel)
+      -> asio::awaitable<DecisionBranchOutcome> {
+    co_return co_await RunDecisionBranch(config, request,
+                                         std::move(task_cancel));
   };
 
-  auto attach_task = [resolver = attachment_resolver](CancelToken task_cancel)
+  auto attach_task = [resolver = request.attachment_resolver](
+                         CancelToken task_cancel)
       -> asio::awaitable<absl::StatusOr<AttachmentResolveResult>> {
     try {
       co_return co_await resolver(task_cancel);
@@ -152,13 +199,15 @@ asio::awaitable<void> RunTurnStartFanOut(
     }
   };
 
-  const bool has_attachment_resolver = static_cast<bool>(attachment_resolver);
-  if (should_eval && has_attachment_resolver) {
-    result->decision_invoked = true;
+  AssembledDecisionRequest assembled;
+  if (static_cast<bool>(request.attachment_resolver)) {
     try {
-      auto [dec_res, att_res] = co_await runtime::GatherTuple(
-          cancel, std::move(eval_task), std::move(attach_task));
-      result->decision_result = std::move(dec_res);
+      auto [branch_out, att_res] = co_await runtime::GatherTuple(
+          cancel, std::move(decision_task), std::move(attach_task));
+      assembled = std::move(branch_out.assembled);
+      result->candidate_recalls = std::move(branch_out.candidate_recalls);
+      result->decision_invoked = branch_out.decision_invoked;
+      result->decision_result = std::move(branch_out.decision_result);
       result->attachment_result = std::move(att_res);
     } catch (const std::exception& e) {
       result->decision_result.degraded = true;
@@ -175,17 +224,19 @@ asio::awaitable<void> RunTurnStartFanOut(
       result->attachment_result =
           absl::CancelledError("turn-start fan-out aborted");
     }
-  } else if (should_eval) {
-    result->decision_invoked = true;
-    result->decision_result = co_await eval_task(cancel);
-  } else if (has_attachment_resolver) {
-    result->attachment_result = co_await attach_task(cancel);
+  } else {
+    DecisionBranchOutcome branch_out = co_await decision_task(cancel);
+    assembled = std::move(branch_out.assembled);
+    result->candidate_recalls = std::move(branch_out.candidate_recalls);
+    result->decision_invoked = branch_out.decision_invoked;
+    result->decision_result = std::move(branch_out.decision_result);
   }
 
   if (result->attachment_result.has_value() && result->attachment_result->ok() &&
       (*result->attachment_result)->has_image) {
     result->has_image = true;
   }
+  co_return assembled;
 }
 
 }  // namespace
@@ -303,13 +354,11 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
     co_return result;
   }
 
+  // Phase 0 + Phase 1: Concurrent Turn-Start Fan-Out (async candidate recall ->
+  // merged DecisionBackend::Evaluate running concurrently with attachment
+  // resolution).
   AssembledDecisionRequest assembled =
-      AssembleMergedDecisionRequest(config_, request, &result);
-
-  // Phase 1: Concurrent Turn-Start Fan-Out.
-  co_await RunTurnStartFanOut(
-      config_.decision_backend, std::move(assembled.request),
-      assembled.should_eval, request.attachment_resolver, cancel, &result);
+      co_await RunTurnStartFanOut(config_, request, cancel, &result);
 
   // Phase 2: ModelRouteRule + ModelCatalog Arbitration.
   if (assembled.route_question_added && result.decision_invoked &&
@@ -339,6 +388,17 @@ asio::awaitable<PreTurnResult> PreTurnAccelerator::Run(
   }
   for (const auto& [qid, hit] : unique_hits) {
     result.resolved_choices.emplace(qid, hit.candidate.key);
+  }
+  for (const auto& sel : selected) {
+    if (config_.warmup_rules[sel.rule_index].action ==
+        WarmupAction::kSelectOnly) {
+      result.selected_candidates.push_back(SelectedCandidateRecord{
+          .rule_id = sel.rule_id,
+          .candidate = sel.candidate,
+          .confidence = sel.confidence,
+          .probability = sel.probability,
+      });
+    }
   }
   if (!result.ambiguous_resolutions.empty()) {
     result.ambiguous_context_prompt = result.FormatAmbiguousContextPrompt();

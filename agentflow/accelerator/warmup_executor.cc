@@ -12,6 +12,7 @@
 #include "absl/strings/str_cat.h"
 #include <nlohmann/json.hpp>
 
+#include "agentflow/accelerator/warmup_candidates.h"
 #include "agentflow/core/json_text.h"
 #include "agentflow/inference/model_name.h"
 #include "agentflow/runtime/session_mailbox.h"
@@ -20,49 +21,6 @@ namespace agentflow::accelerator {
 namespace {
 
 using json = nlohmann::json;
-
-std::shared_ptr<Tool> ResolveTool(const std::shared_ptr<Tool>& direct_tool,
-                                  const PreTurnRequest& request,
-                                  std::string_view tool_name) {
-  if (direct_tool &&
-      (tool_name.empty() || direct_tool->Schema().name == tool_name)) {
-    return direct_tool;
-  }
-  for (const auto& extra : request.extra_tools) {
-    if (extra && extra->Schema().name == tool_name) {
-      return extra;
-    }
-  }
-  if (request.tool_registry) {
-    return request.tool_registry->Find(tool_name);
-  }
-  return nullptr;
-}
-
-bool ValidateReadOnlyPolicy(
-    const std::function<bool(std::string_view)>& is_read_only_tool,
-    std::string_view tool_name, absl::Status* out_status) {
-  if (!is_read_only_tool) return true;
-  bool allowed = false;
-  std::string err_msg;
-  try {
-    allowed = is_read_only_tool(tool_name);
-  } catch (const std::exception& e) {
-    allowed = false;
-    err_msg = absl::StrCat("is_read_only_tool predicate threw: ", e.what());
-  } catch (...) {
-    allowed = false;
-    err_msg = "is_read_only_tool predicate threw unknown exception";
-  }
-  if (!allowed) {
-    *out_status = absl::PermissionDeniedError(
-        err_msg.empty()
-            ? absl::StrCat("tool '", tool_name, "' is not authorized read-only")
-            : err_msg);
-    return false;
-  }
-  return true;
-}
 
 absl::Status ResolveAndValidateArgs(PendingWarmup* pw,
                                     std::string* out_args_json,
@@ -190,7 +148,7 @@ std::vector<RunnableWarmup> FilterAndPrepareRunnableWarmups(
       out_warmups->push_back(std::move(rec));
       continue;
     }
-    if (absl::Status ro_status; !ValidateReadOnlyPolicy(
+    if (absl::Status ro_status; !ValidateWarmupReadOnlyPolicy(
             config.is_read_only_tool, rec.tool_name, &ro_status)) {
       rec.outcome = WarmupStatus::kSkippedNotReadOnly;
       rec.status = std::move(ro_status);
@@ -198,8 +156,9 @@ std::vector<RunnableWarmup> FilterAndPrepareRunnableWarmups(
       continue;
     }
 
-    std::shared_ptr<Tool> tool =
-        ResolveTool(pw.direct_tool, request, rec.tool_name);
+    std::shared_ptr<Tool> tool = ResolveWarmupTool(
+        pw.direct_tool, request.extra_tools, request.tool_registry,
+        rec.tool_name);
     if (!tool) {
       rec.outcome = WarmupStatus::kSkippedToolNotFound;
       rec.status = absl::NotFoundError(
