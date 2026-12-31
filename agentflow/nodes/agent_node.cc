@@ -4,9 +4,16 @@
 // agentflow/nodes/agent_node.cc
 #include "agentflow/nodes/agent_node.h"
 
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include <nlohmann/json.hpp>
 
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
@@ -20,10 +27,71 @@
 #include "agentflow/inference/chat_backend.h"
 
 namespace agentflow {
-
 namespace {
 
 using json = nlohmann::json;
+
+bool HasToolNamed(const std::vector<std::shared_ptr<Tool>>& tools,
+                  std::string_view name) {
+  for (const auto& tool : tools) {
+    if (tool && tool->Schema().name == name) return true;
+  }
+  return false;
+}
+
+void AppendToolSchema(json* arr, const std::shared_ptr<Tool>& tool) {
+  if (!tool) return;
+  const auto& schema = tool->Schema();
+  json entry = {
+      {"type", "function"},
+      {"function",
+       {{"name", schema.name},
+        {"description", schema.description},
+        {"parameters", json::parse(schema.params_json_schema)}}}};
+  arr->push_back(std::move(entry));
+}
+
+std::string BuildUserTextMessageJson(std::string_view text) {
+  json msg = {
+      {"role", "user"},
+      {"content", json::array({{{"type", "text"}, {"text", std::string(text)}}})},
+  };
+  return DumpJsonLenient(msg);
+}
+
+bool IsSuccessfulUpdateStepsResult(std::string_view result_json) {
+  const json parsed = json::parse(result_json, nullptr, false);
+  return !parsed.is_discarded() && JsonBool(parsed, "ok", false);
+}
+
+std::vector<detail::NormalizedToolCall> ParseToolCalls(
+    const json& tool_calls) {
+  std::vector<detail::NormalizedToolCall> calls;
+  calls.reserve(tool_calls.size());
+  for (const auto& tc : tool_calls) {
+    if (!tc.is_object()) continue;
+    detail::NormalizedToolCall c;
+    const json* fn = JsonObjectPtr(tc, "function");
+    if (const auto n = JsonStringOpt(tc, "name")) {
+      c.name.assign(*n);
+    } else if (fn != nullptr) {
+      if (const auto fn_name = JsonStringOpt(*fn, "name")) {
+        c.name.assign(*fn_name);
+      }
+    }
+    c.call_id.assign(JsonStringView(tc, "id"));
+    if (const json* a = JsonField(tc, "arguments")) {
+      c.args = a->is_string() ? a->get<std::string>() : a->dump();
+    } else if (fn != nullptr) {
+      if (const json* fn_args = JsonField(*fn, "arguments")) {
+        c.args = fn_args->is_string() ? fn_args->get<std::string>()
+                                      : fn_args->dump();
+      }
+    }
+    calls.push_back(std::move(c));
+  }
+  return calls;
+}
 
 }  // namespace
 
@@ -41,8 +109,12 @@ std::string AgentNode::BuildSystemMessageJson() const {
   return sys.dump();
 }
 
-std::string AgentNode::BuildToolsJson() const {
-  if (!cfg_.tool_registry && !cfg_.tool_view && cfg_.extra_tools.empty()) return "[]";
+std::string AgentNode::BuildToolsJson(
+    const std::shared_ptr<Tool>& step_tool) const {
+  if (!cfg_.tool_registry && !cfg_.tool_view && cfg_.extra_tools.empty() &&
+      !step_tool) {
+    return "[]";
+  }
   json arr;
   if (cfg_.tool_view) {
     arr = json::parse(cfg_.tool_view->ExportToolsJson());
@@ -52,29 +124,90 @@ std::string AgentNode::BuildToolsJson() const {
     arr = json::array();
   }
   for (const auto& tool : cfg_.extra_tools) {
-    if (!tool) continue;
-    const auto& schema = tool->Schema();
-    json entry = {{"type", "function"},
-                  {"function", {{"name", schema.name},
-                                {"description", schema.description},
-                                {"parameters",
-                                 json::parse(schema.params_json_schema)}}}};
-    arr.push_back(std::move(entry));
+    AppendToolSchema(&arr, tool);
+  }
+  if (step_tool) {
+    AppendToolSchema(&arr, step_tool);
   }
   return arr.dump();
 }
 
 std::string AgentNode::BuildUserMessageJson(const State& state) const {
-  std::string user_text = ReadStringField(state, cfg_.input_field);
-  json msg = {
-    {"role", "user"},
-    {"content", json::array({{{"type", "text"}, {"text", user_text}}})},
-  };
-  return msg.dump();
+  return BuildUserTextMessageJson(ReadStringField(state, cfg_.input_field));
 }
 
 void AgentNode::WriteOutput(State& state, const std::string& text) const {
   WriteStringField(state, cfg_.output_field, text);
+}
+
+asio::awaitable<std::string> AgentNode::ExecuteToolRound(
+    const std::vector<detail::NormalizedToolCall>& calls,
+    const std::shared_ptr<Tool>& step_tool,
+    const std::shared_ptr<workflow::StepTracker>& tracker,
+    const CancelToken& cancel, EventEmitter& emit) {
+  // Concurrent dispatch: one channel per call — the same ResultChannel pattern
+  // TeamNode::RunParallelGather uses. A closed channel means the coroutine
+  // caught a non-std exception; yield an error placeholder so the result array
+  // stays 1:1 with the calls.
+  using ResultChannel =
+      asio::experimental::channel<void(asio::error_code, std::string)>;
+  auto exec = co_await asio::this_coro::executor;
+  std::vector<std::shared_ptr<ResultChannel>> channels;
+  channels.reserve(calls.size());
+  for (const auto& c : calls) {
+    auto ch = std::make_shared<ResultChannel>(exec, 1);
+    channels.push_back(ch);
+    asio::co_spawn(
+        exec,
+        [this, &cancel, &emit, ch, c, step_tool]() -> asio::awaitable<void> {
+          try {
+            std::string result = co_await DispatchTool(
+                c.name, c.args, c.call_id, step_tool, cancel, emit);
+            asio::error_code ec;
+            ch->try_send(ec, std::move(result));
+          } catch (...) {
+            ch->close();
+          }
+        },
+        asio::detached);
+  }
+
+  // Collect in ORIGINAL call order — completion order must not leak into the
+  // tool-role message (OpenAI semantics: slots echo tool_call_id).
+  json tool_content = json::array();
+  bool updated_steps_this_round = false;
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    auto [ec, result] = co_await channels[i]->async_receive(
+        asio::as_tuple(asio::use_awaitable));
+    std::string value =
+        ec ? std::string(R"({"error":"tool_execution_failed"})")
+           : std::move(result);
+    if (!ec && calls[i].name == workflow::kUpdateStepsToolName &&
+        IsSuccessfulUpdateStepsResult(value)) {
+      updated_steps_this_round = true;
+    }
+    // Per the Gemma jinja template each content item carries `name` +
+    // `response` directly; `id` is additive and ignored on that path.
+    json entry = {
+        {"name", calls[i].name},
+        {"response", {{"value", std::move(value)}}},
+    };
+    if (!calls[i].call_id.empty()) entry["id"] = calls[i].call_id;
+    tool_content.push_back(std::move(entry));
+  }
+
+  if (tracker) {
+    tracker->OnToolRoundCompleted(updated_steps_this_round);
+    if (auto reminder = tracker->TakePendingReminder();
+        reminder.has_value() && !tool_content.empty()) {
+      auto& last_val =
+          tool_content.back()["response"]["value"].get_ref<std::string&>();
+      absl::StrAppend(&last_val, "\n\n", *reminder);
+    }
+  }
+
+  json tool_message = {{"role", "tool"}, {"content", std::move(tool_content)}};
+  co_return DumpJsonLenient(tool_message);
 }
 
 asio::awaitable<State> AgentNode::Run(
@@ -84,10 +217,19 @@ asio::awaitable<State> AgentNode::Run(
   }
   if (cancel.IsCancelled()) co_return std::move(state);
 
+  std::shared_ptr<workflow::StepTracker> tracker;
+  std::shared_ptr<Tool> step_tool;
+  if (cfg_.step_tracker.has_value() && cfg_.step_tracker->enabled) {
+    tracker = std::make_shared<workflow::StepTracker>(*cfg_.step_tracker);
+    if (!HasToolNamed(cfg_.extra_tools, workflow::kUpdateStepsToolName)) {
+      step_tool = workflow::MakeUpdateStepsTool(tracker);
+    }
+  }
+
   // One conversation per Run. The backend owns history across turns.
   ChatConversationOptions opts;
   opts.system_message_json = BuildSystemMessageJson();
-  opts.tools_json = BuildToolsJson();
+  opts.tools_json = BuildToolsJson(step_tool);
   opts.max_output_tokens = cfg_.max_output_tokens;
   opts.constrained_tool_calls = cfg_.constrained_tool_calls;
 
@@ -102,8 +244,7 @@ asio::awaitable<State> AgentNode::Run(
   if (cfg_.history) cfg_.history->conversation = conv;
 
   // Cooperative cancellation: break the in-flight request so a streaming turn
-  // stops mid-decode, not only at the next turn boundary. Safe from any
-  // thread.
+  // stops mid-decode, not only at the next turn boundary. Safe from any thread.
   cancel.OnCancel([conv]() { conv->Cancel(); });
 
   std::string message_json = BuildUserMessageJson(state);
@@ -112,25 +253,11 @@ asio::awaitable<State> AgentNode::Run(
   for (int iter = 0; iter < cfg_.max_iter; ++iter) {
     if (cancel.IsCancelled()) break;
 
-    // One path for both streaming and non-streaming: the backend decides
-    // whether deltas are available and reports them through the sink.
-    //
-    // NOTE: a constrained conversation produces no deltas — the backend never
-    // invokes this sink while constrained_tool_calls is set, so no token or
-    // trace events are emitted for that combination. Deliberate: constrained
-    // decoding has no real increments, and emitting the whole response as one
-    // "delta" would misrepresent it to a streaming UI.
     TokenSink sink;
     if (cfg_.stream_tokens) {
-      sink = [this, &emit](std::string_view delta)
-                 -> asio::awaitable<void> {
+      sink = [this, &emit](std::string_view delta) -> asio::awaitable<void> {
         emit.EmitToken(Id(), delta);
         if (cfg_.token_channel) {
-          // Back-pressured send: a consumer that is not keeping up slows the
-          // decode loop rather than losing tokens. as_tuple so a closed
-          // channel (consumer gone) yields an error instead of throwing — we
-          // simply stop forwarding in that case. This is the same behaviour
-          // the pre-refactor AgentNode had; it is preserved exactly.
           auto [ec] = co_await cfg_.token_channel->async_send(
               asio::error_code{}, std::string(delta),
               asio::as_tuple(asio::use_awaitable));
@@ -144,7 +271,7 @@ asio::awaitable<State> AgentNode::Run(
     if (!resp_or.ok()) {
       if (absl::IsCancelled(resp_or.status())) break;
       throw AgentflowError("AgentNode: backend send failed: " +
-                            std::string(resp_or.status().message()));
+                           std::string(resp_or.status().message()));
     }
     std::string resp_str = *resp_or;
 
@@ -156,101 +283,28 @@ asio::awaitable<State> AgentNode::Run(
       break;
     }
 
-    // Tool dispatch: LiteRT-LM puts tool_calls at the top level of the
-    // assistant message when present.
     if (const json* tool_calls = JsonArrayPtr(resp, "tool_calls");
         tool_calls != nullptr && !tool_calls->empty()) {
-      // Normalize all tool calls first. Model output is untrusted — never
-      // read a field without proving BOTH that its container is an object
-      // AND that the field has the type we are about to read it as (same
-      // hardening as before). A non-object entry is skipped entirely (no
-      // result slot); an object entry always produces one slot, degrading
-      // to an empty-name dispatch when its fields are malformed.
-      struct Call {
-        std::string name;
-        std::string call_id;
-        std::string args;
-      };
-      std::vector<Call> calls;
-      for (const auto& tc : *tool_calls) {
-        if (!tc.is_object()) continue;
-        Call c;
-        const json* fn = JsonObjectPtr(tc, "function");
-        if (const auto n = JsonStringOpt(tc, "name")) {
-          c.name.assign(*n);
-        } else if (fn != nullptr) {
-          if (const auto fn_name = JsonStringOpt(*fn, "name")) {
-            c.name.assign(*fn_name);
-          }
-        }
-        // The originating call's id. LiteRT-LM does not need it, but
-        // OpenAI-compatible backends must echo it back as tool_call_id.
-        c.call_id.assign(JsonStringView(tc, "id"));
-        if (const json* a = JsonField(tc, "arguments")) {
-          c.args = a->is_string() ? a->get<std::string>() : a->dump();
-        } else if (fn != nullptr) {
-          if (const json* fn_args = JsonField(*fn, "arguments")) {
-            c.args = fn_args->is_string() ? fn_args->get<std::string>()
-                                          : fn_args->dump();
-          }
-        }
-        calls.push_back(std::move(c));
-      }
-
-      // Concurrent dispatch: one channel per call — the same ResultChannel
-      // pattern TeamNode::RunParallelGather uses. A closed channel means the
-      // coroutine caught an exception DispatchTool's std::exception handler
-      // cannot handle (e.g. a non-std throw); that yields an error
-      // placeholder so the result array stays 1:1 with the calls.
-      using ResultChannel =
-          asio::experimental::channel<void(asio::error_code, std::string)>;
-      auto exec = co_await asio::this_coro::executor;
-      std::vector<std::shared_ptr<ResultChannel>> channels;
-      channels.reserve(calls.size());
-      for (const auto& c : calls) {
-        auto ch = std::make_shared<ResultChannel>(exec, 1);
-        channels.push_back(ch);
-        asio::co_spawn(
-            exec,
-            [this, &cancel, &emit, ch, c]() -> asio::awaitable<void> {
-              try {
-                std::string result =
-                    co_await DispatchTool(c.name, c.args, c.call_id, cancel, emit);
-                asio::error_code ec;
-                ch->try_send(ec, std::move(result));
-              } catch (...) {
-                ch->close();
-              }
-            },
-            asio::detached);
-      }
-
-      // Collect in ORIGINAL call order — completion order must not leak into
-      // the tool-role message (OpenAI semantics: slots echo tool_call_id).
-      json tool_content = json::array();
-      for (size_t i = 0; i < calls.size(); ++i) {
-        auto [ec, result] = co_await channels[i]->async_receive(
-            asio::as_tuple(asio::use_awaitable));
-        std::string value =
-            ec ? std::string(R"({"error":"tool_execution_failed"})")
-               : std::move(result);
-        // Per the Gemma jinja template each content item carries `name` +
-        // `response` directly; `id` is additive and ignored on that path.
-        json entry = {
-            {"name", calls[i].name},
-            {"response", {{"value", value}}},
-        };
-        if (!calls[i].call_id.empty()) entry["id"] = calls[i].call_id;
-        tool_content.push_back(std::move(entry));
-      }
-      json tool_message = {{"role", "tool"}, {"content", tool_content}};
-      message_json = DumpJsonLenient(tool_message);
+      const auto calls = ParseToolCalls(*tool_calls);
+      message_json = co_await ExecuteToolRound(calls, step_tool, tracker,
+                                               cancel, emit);
       continue;
     }
 
-    // No tool calls — extract the assistant text and we're done.
+    // No tool calls — extract the assistant text and evaluate the stop guard.
     final_answer = ExtractAssistantText(resp_str);
     if (final_answer.empty()) final_answer = resp_str;
+    if (tracker) {
+      workflow::StopGuardContext stop_ctx;
+      stop_ctx.cancelled = cancel.IsCancelled();
+      stop_ctx.hit_limit = (iter + 1 >= cfg_.max_iter);
+      const auto decision = tracker->EvaluateStopGuard(stop_ctx);
+      if (!decision.allow_stop) {
+        message_json = BuildUserTextMessageJson(decision.continuation_prompt);
+        final_answer.clear();
+        continue;
+      }
+    }
     break;
   }
 
@@ -265,29 +319,29 @@ asio::awaitable<State> AgentNode::Run(
 
 asio::awaitable<std::string> AgentNode::DispatchTool(
     const std::string& name, const std::string& args,
-    const std::string& call_id,
+    const std::string& call_id, const std::shared_ptr<Tool>& step_tool,
     const CancelToken& cancel, EventEmitter& emit) {
-  // Extras take precedence over the registry on name collisions.
+  // Extras take precedence over built-in step tool and registry on collisions.
+  std::shared_ptr<Tool> direct_tool;
   for (const auto& tool : cfg_.extra_tools) {
-    if (!tool) continue;
-    if (tool->Schema().name == name) {
-      emit.EmitToolCall(Id(), name, args, call_id);
-      std::string result;
-      try {
-        result = co_await tool->Invoke(args, call_id, cancel);
-      } catch (const std::exception& e) {
-        result = std::string("Tool error: ") + e.what();
-      }
-      emit.EmitToolReturn(Id(), name, result, call_id);
-      co_return result;
+    if (tool && tool->Schema().name == name) {
+      direct_tool = tool;
+      break;
     }
   }
-  if (!cfg_.tool_registry && !cfg_.tool_view) co_return std::string{};
+  if (!direct_tool && step_tool && step_tool->Schema().name == name) {
+    direct_tool = step_tool;
+  }
+  if (!direct_tool && !cfg_.tool_registry && !cfg_.tool_view) {
+    co_return std::string{};
+  }
 
   emit.EmitToolCall(Id(), name, args, call_id);
   std::string result;
   try {
-    if (cfg_.tool_view) {
+    if (direct_tool) {
+      result = co_await direct_tool->Invoke(args, call_id, cancel);
+    } else if (cfg_.tool_view) {
       result = co_await cfg_.tool_view->Invoke(name, args, call_id, cancel);
     } else {
       result = co_await cfg_.tool_registry->Invoke(name, args, call_id, cancel);

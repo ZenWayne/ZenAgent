@@ -142,8 +142,25 @@ cc_library(
     srcs = ["task_graph.cc"],
     hdrs = ["task_graph.h"],
     deps = [
+        "//agentflow/core:utf8",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
+    ],
+)
+
+cc_library(
+    name = "step_tracker",
+    srcs = ["step_tracker.cc"],
+    hdrs = ["step_tracker.h"],
+    deps = [
+        "//agentflow/core:cancel",
+        "//agentflow/core:json_text",
+        "//agentflow/core:utf8",
+        "//agentflow/tools",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@nlohmann_json//:json",
     ],
 )

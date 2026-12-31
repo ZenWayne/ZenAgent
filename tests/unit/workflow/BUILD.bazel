@@ -152,3 +152,18 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "step_tracker_test",
+    size = "small",
+    srcs = ["step_tracker_test.cc"],
+    deps = [
+        "//agentflow/core:cancel",
+        "//agentflow/workflow:step_tracker",
+        "@abseil-cpp//absl/strings",
+        "@asio",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)

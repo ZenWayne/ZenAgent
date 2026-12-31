@@ -13,6 +13,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "agentflow/core/utf8.h"
 
 namespace agentflow::workflow {
 namespace {
@@ -32,17 +33,6 @@ bool IsValidTaskId(std::string_view id, int max_length) {
     if (!IsAllowedTaskIdChar(ch)) return false;
   }
   return true;
-}
-
-// Counts UTF-8 code points so a goal limit in "characters" does not depend on
-// the script the goal is written in. Invalid continuation bytes are ignored
-// rather than rejected; goal text comes from the model, not from a parser.
-std::size_t CountUtf8CodePoints(std::string_view text) {
-  std::size_t count = 0;
-  for (const char ch : text) {
-    if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) ++count;
-  }
-  return count;
 }
 
 bool Contains(const std::vector<std::string>& values, std::string_view value) {
@@ -119,7 +109,7 @@ absl::Status ValidateGraph(const std::vector<TaskNode>& nodes,
       return absl::InvalidArgumentError(
           absl::StrCat("task '", node.id, "' has an empty goal"));
     }
-    const std::size_t goal_chars = CountUtf8CodePoints(node.goal);
+    const std::size_t goal_chars = ::agentflow::CountUtf8CodePoints(node.goal);
     if (goal_chars > limits.max_goal_chars) {
       return absl::InvalidArgumentError(
           absl::StrCat("task '", node.id, "' goal has ", goal_chars,

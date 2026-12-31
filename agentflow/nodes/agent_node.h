@@ -6,6 +6,7 @@
 #define AGENTFLOW_NODES_AGENT_NODE_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,8 +23,17 @@
 #include "agentflow/tools/tool.h"
 #include "agentflow/tools/invocation_tool_view.h"
 #include "agentflow/tools/tool_registry.h"
+#include "agentflow/workflow/step_tracker.h"
 
 namespace agentflow {
+
+namespace detail {
+struct NormalizedToolCall {
+  std::string name;
+  std::string call_id;
+  std::string args;
+};
+}  // namespace detail
 
 struct AgentNodeConfig {
   // The inference backend. LiteRtLmChatBackend for on-device, or a remote
@@ -71,6 +81,12 @@ struct AgentNodeConfig {
   // delegation can export the settled history to a child. Wired only by the
   // workflow runner for an agent that declares fork_agents.
   std::shared_ptr<ConversationHistoryProvider> history;
+
+  // Optional native step progress tracker. When set and enabled == true,
+  // AgentNode automatically exposes the built-in `update_steps` tool per run,
+  // appends stale-round <system-reminder> nudges to tool results, and applies
+  // the bounded premature-stop soft continuation guard.
+  std::optional<workflow::StepTrackerConfig> step_tracker;
 };
 
 class AgentNode : public Node {
@@ -86,11 +102,16 @@ class AgentNode : public Node {
 
  private:
   std::string BuildSystemMessageJson() const;
-  std::string BuildToolsJson() const;
+  std::string BuildToolsJson(const std::shared_ptr<Tool>& step_tool) const;
   std::string BuildUserMessageJson(const State& state) const;
+  asio::awaitable<std::string> ExecuteToolRound(
+      const std::vector<detail::NormalizedToolCall>& calls,
+      const std::shared_ptr<Tool>& step_tool,
+      const std::shared_ptr<workflow::StepTracker>& tracker,
+      const CancelToken& cancel, EventEmitter& emit);
   asio::awaitable<std::string> DispatchTool(
       const std::string& name, const std::string& args,
-      const std::string& call_id,
+      const std::string& call_id, const std::shared_ptr<Tool>& step_tool,
       const CancelToken& cancel, EventEmitter& emit);
   void WriteOutput(State& state, const std::string& text) const;
 
