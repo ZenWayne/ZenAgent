@@ -267,5 +267,41 @@ TEST(AgentNodeStepTrackerTest, PrematureStopRecoveryCompletesCleanly) {
   EXPECT_EQ(backend->last_conversation()->sent().size(), 4u);
 }
 
+TEST(AgentNodeStepTrackerTest,
+     PrematureStopAtMaxIterPreservesFinalAnswerWithoutContinuation) {
+  asio::io_context io;
+  const std::string start_args = json{
+      {"steps",
+       json::array({
+           {{"title", "Step 1"}, {"status", "in_progress"}},
+           {{"title", "Step 2"}, {"status", "pending"}},
+           {{"title", "Step 3"}, {"status", "pending"}},
+       })}}.dump();
+
+  auto backend = std::make_shared<testing::FakeChatBackend>(
+      std::vector<std::string>{
+          json{{"role", "assistant"},
+               {"tool_calls",
+                json::array({{{"id", "c1"},
+                              {"function",
+                               {{"name", "update_steps"},
+                                {"arguments", start_args}}}}})}}
+              .dump(),
+          R"({"role":"assistant","content":[{"type":"text","text":"partial answer at limit"}]})",
+      });
+
+  auto cfg = BaseConfig(backend, io);
+  cfg.max_iter = 2;
+  workflow::StepTrackerConfig st_cfg;
+  st_cfg.enabled = true;
+  st_cfg.max_premature_stop_continuations = 1;
+  cfg.step_tracker = st_cfg;
+
+  State out = RunNode(std::move(cfg), "bounded run", io);
+  EXPECT_EQ(out.As<test::TestState>().assistant_reply(),
+            "partial answer at limit");
+  EXPECT_EQ(backend->last_conversation()->sent().size(), 2u);
+}
+
 }  // namespace
 }  // namespace agentflow
