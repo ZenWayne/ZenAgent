@@ -39,6 +39,8 @@ std::optional<StepStatus> ParseStepStatus(std::string_view raw);
 struct StepItem {
   std::string title;
   StepStatus status = StepStatus::kPending;
+  // Optional concise note or precaution for the user.
+  std::string note;
 
   bool operator==(const StepItem&) const = default;
 };
@@ -59,6 +61,8 @@ struct StepTrackerConfig {
   int min_steps = 3;
   int max_steps = 12;
   std::size_t max_title_chars = 80;
+  // 0 disables note length limiting.
+  std::size_t max_note_chars = 160;
   // 0 allows multiple concurrent in_progress steps (e.g. parallel tool calls
   // or subagents). >0 caps simultaneous in_progress steps.
   int max_in_progress = 0;

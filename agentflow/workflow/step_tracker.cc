@@ -40,7 +40,8 @@ constexpr std::string_view kUpdateStepsParamsSchema =
     R"(Pass [] to clear.","items":{"type":"object","properties":{)"
     R"("title":{"type":"string","description":"Short imperative title of the step."},)"
     R"("status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"],)"
-    R"("description":"Current status of the step."}},)"
+    R"("description":"Current status of the step."},)"
+    R"("note":{"type":"string","description":"Optional concise note or precaution for the user (what to check or watch out for in this step)."}},)"
     R"("required":["title","status"]}}},"required":["steps"]})";
 
 bool IsIncompleteStatus(StepStatus status) {
@@ -56,8 +57,12 @@ std::string MakeErrorJson(std::string_view code, std::string_view message) {
 json StepsToJsonArray(const std::vector<StepItem>& steps) {
   json arr = json::array();
   for (const auto& item : steps) {
-    arr.push_back(
-        {{"title", item.title}, {"status", std::string(StepStatusToString(item.status))}});
+    json obj = {{"title", item.title},
+                {"status", std::string(StepStatusToString(item.status))}};
+    if (!item.note.empty()) {
+      obj["note"] = item.note;
+    }
+    arr.push_back(std::move(obj));
   }
   return arr;
 }
@@ -128,7 +133,26 @@ bool ValidateStepsArray(const json& arr, const StepTrackerConfig& config,
                   absl::StrCat("steps[", i, "].status '", *status_opt, "' is invalid"));
     }
     if (*status == StepStatus::kInProgress) ++in_progress_count;
-    parsed.push_back(StepItem{std::string(trimmed), *status});
+
+    std::string_view trimmed_note;
+    if (const json* note_field = ::agentflow::JsonField(item, "note");
+        note_field != nullptr) {
+      if (!note_field->is_string()) {
+        return fail("invalid_note",
+                    absl::StrCat("steps[", i, "].note must be a string"));
+      }
+      trimmed_note =
+          absl::StripAsciiWhitespace(note_field->get_ref<const std::string&>());
+      if (config.max_note_chars > 0 &&
+          ::agentflow::CountUtf8CodePoints(trimmed_note) > config.max_note_chars) {
+        return fail("invalid_note",
+                    absl::StrCat("steps[", i, "].note exceeds ",
+                                 config.max_note_chars, " characters"));
+      }
+    }
+
+    parsed.push_back(
+        StepItem{std::string(trimmed), *status, std::string(trimmed_note)});
   }
 
   if (config.max_in_progress > 0 && in_progress_count > config.max_in_progress) {
@@ -429,7 +453,11 @@ std::string StepTracker::ComputeFingerprintLocked() const {
   std::string fp;
   for (const auto& item : steps_) {
     absl::StrAppend(&fp, StepStatusToString(item.status), ":",
-                    item.title.size(), ":", item.title, "\n");
+                    item.title.size(), ":", item.title);
+    if (!item.note.empty()) {
+      absl::StrAppend(&fp, ":", item.note.size(), ":", item.note);
+    }
+    absl::StrAppend(&fp, "\n");
   }
   return fp;
 }
@@ -441,7 +469,12 @@ std::string StepTracker::BuildReminderLocked() const {
                                  " remaining):\n");
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     absl::StrAppend(&out, i + 1, ". [", StepStatusToString(steps_[i].status),
-                    "] ", steps_[i].title, "\n");
+                    "] ", steps_[i].title);
+    if (steps_[i].status == StepStatus::kInProgress &&
+        !steps_[i].note.empty()) {
+      absl::StrAppend(&out, " (note: ", steps_[i].note, ")");
+    }
+    absl::StrAppend(&out, "\n");
   }
   absl::StrAppend(&out, "When advancing or revising the plan, call update_steps "
                         "in parallel with your next action tool.\n</system-reminder>");
@@ -456,7 +489,12 @@ std::string StepTracker::BuildContinuationPromptLocked() const {
   for (std::size_t i = 0; i < steps_.size(); ++i) {
     if (!IsIncompleteStatus(steps_[i].status)) continue;
     absl::StrAppend(&out, i + 1, ". [", StepStatusToString(steps_[i].status),
-                    "] ", steps_[i].title, "\n");
+                    "] ", steps_[i].title);
+    if (steps_[i].status == StepStatus::kInProgress &&
+        !steps_[i].note.empty()) {
+      absl::StrAppend(&out, " (note: ", steps_[i].note, ")");
+    }
+    absl::StrAppend(&out, "\n");
   }
   absl::StrAppend(&out, "Continue executing the remaining steps (calling "
                         "update_steps in parallel with your next action tool), or "

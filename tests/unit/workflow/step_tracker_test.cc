@@ -394,6 +394,10 @@ TEST(StepTrackerTest, MakeUpdateStepsToolSchemaAndExecution) {
   const json schema = json::parse(tool->Schema().params_json_schema);
   EXPECT_EQ(schema.at("type"), "object");
   EXPECT_TRUE(schema.at("properties").contains("steps"));
+  const auto& item_schema = schema.at("properties").at("steps").at("items");
+  EXPECT_TRUE(item_schema.at("properties").contains("note"));
+  EXPECT_EQ(item_schema.at("properties").at("note").at("type"), "string");
+  EXPECT_EQ(item_schema.at("required"), json::array({"title", "status"}));
 
   asio::io_context io;
   CancelSource cancel;
@@ -428,6 +432,162 @@ TEST(StepTrackerTest, MakeUpdateStepsToolSchemaAndExecution) {
   EXPECT_FALSE(cancelled_res.at("ok").get<bool>());
   EXPECT_EQ(cancelled_res.at("error"), "cancelled");
   EXPECT_EQ(tracker->Steps().size(), 3u);
+}
+
+TEST(StepTrackerTest, OptionalNoteParsingTrimmingValidationAndOmission) {
+  StepTrackerConfig cfg = DefaultEnabledConfig();
+  cfg.max_note_chars = 6;
+  StepTracker tracker(cfg);
+
+  // Trimmed non-empty note is kept; absent or whitespace-only notes are omitted.
+  const json res = json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Step 1"}, {"status", "done"}, {"note", "   "}},
+      {{"title", "Step 2"}, {"status", "in_progress"}, {"note", "  一二三四五六  "}},
+      {{"title", "Step 3"}, {"status", "pending"}},
+  }))));
+  ASSERT_TRUE(res.at("ok").get<bool>());
+  ASSERT_EQ(res.at("steps").size(), 3u);
+  EXPECT_FALSE(res.at("steps")[0].contains("note"));
+  EXPECT_EQ(res.at("steps")[1].at("note"), "一二三四五六");
+  EXPECT_FALSE(res.at("steps")[2].contains("note"));
+
+  const auto saved_steps = tracker.Steps();
+  ASSERT_EQ(saved_steps.size(), 3u);
+  EXPECT_TRUE(saved_steps[0].note.empty());
+  EXPECT_EQ(saved_steps[1].note, "一二三四五六");
+  EXPECT_TRUE(saved_steps[2].note.empty());
+
+  // Non-string note is rejected atomically.
+  const json non_str = json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Step 1"}, {"status", "in_progress"}, {"note", 123}},
+      {{"title", "Step 2"}, {"status", "pending"}},
+      {{"title", "Step 3"}, {"status", "pending"}},
+  }))));
+  EXPECT_FALSE(non_str.at("ok").get<bool>());
+  EXPECT_EQ(non_str.at("error"), "invalid_note");
+
+  const json null_note = json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Step 1"}, {"status", "in_progress"}, {"note", nullptr}},
+      {{"title", "Step 2"}, {"status", "pending"}},
+      {{"title", "Step 3"}, {"status", "pending"}},
+  }))));
+  EXPECT_FALSE(null_note.at("ok").get<bool>());
+  EXPECT_EQ(null_note.at("error"), "invalid_note");
+
+  // Note exceeding max_note_chars (7 UTF-8 codepoints > 6) is rejected atomically.
+  const json too_long = json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Step 1"}, {"status", "in_progress"}, {"note", "一二三四五六七"}},
+      {{"title", "Step 2"}, {"status", "pending"}},
+      {{"title", "Step 3"}, {"status", "pending"}},
+  }))));
+  EXPECT_FALSE(too_long.at("ok").get<bool>());
+  EXPECT_EQ(too_long.at("error"), "invalid_note");
+  EXPECT_EQ(tracker.Steps(), saved_steps);
+
+  // max_note_chars == 0 disables note length limiting.
+  StepTrackerConfig unlimited_cfg = DefaultEnabledConfig();
+  unlimited_cfg.max_note_chars = 0;
+  StepTracker unlimited(unlimited_cfg);
+  const std::string long_note(200, 'x');
+  const json unlimited_res =
+      json::parse(unlimited.ApplyUpdate(MakeStepsPayload(json::array({
+          {{"title", "Step 1"}, {"status", "in_progress"}, {"note", long_note}},
+          {{"title", "Step 2"}, {"status", "pending"}},
+          {{"title", "Step 3"}, {"status", "pending"}},
+      }))));
+  ASSERT_TRUE(unlimited_res.at("ok").get<bool>());
+  EXPECT_EQ(unlimited.Steps()[0].note, long_note);
+}
+
+TEST(StepTrackerTest, NoteInReminderContinuationAndFingerprint) {
+  StepTrackerConfig cfg = DefaultEnabledConfig();
+  cfg.max_premature_stop_continuations = 3;
+  StepTracker tracker(cfg);
+
+  ASSERT_TRUE(json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Gather"}, {"status", "done"}, {"note", "Done note"}},
+      {{"title", "Edit"}, {"status", "in_progress"}, {"note", "Check formatting"}},
+      {{"title", "Verify"}, {"status", "pending"}, {"note", "Pending note"}},
+  })))).at("ok").get<bool>());
+
+  // Reminder includes note for in_progress step only.
+  tracker.OnCompactionBoundary();
+  auto rem = tracker.TakePendingReminder();
+  ASSERT_TRUE(rem.has_value());
+  EXPECT_TRUE(absl::StrContains(*rem, "[in_progress] Edit (note: Check formatting)"));
+  EXPECT_FALSE(absl::StrContains(*rem, "Done note"));
+  EXPECT_FALSE(absl::StrContains(*rem, "Pending note"));
+
+  // First premature stop includes in_progress note in continuation prompt.
+  const auto d1 = tracker.EvaluateStopGuard(StopGuardContext{});
+  EXPECT_FALSE(d1.allow_stop);
+  EXPECT_TRUE(absl::StrContains(d1.continuation_prompt,
+                                "[in_progress] Edit (note: Check formatting)"));
+  EXPECT_FALSE(absl::StrContains(d1.continuation_prompt, "Pending note"));
+
+  // Updating note alone changes fingerprint, so stop guard allows another continuation.
+  ASSERT_TRUE(json::parse(tracker.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Gather"}, {"status", "done"}, {"note", "Done note"}},
+      {{"title", "Edit"}, {"status", "in_progress"}, {"note", "Check edge cases"}},
+      {{"title", "Verify"}, {"status", "pending"}, {"note", "Pending note"}},
+  })))).at("ok").get<bool>());
+  const auto d2 = tracker.EvaluateStopGuard(StopGuardContext{});
+  EXPECT_FALSE(d2.allow_stop);
+  EXPECT_TRUE(absl::StrContains(d2.continuation_prompt,
+                                "[in_progress] Edit (note: Check edge cases)"));
+
+  // No change on next stop trips no-progress circuit breaker.
+  const auto d3 = tracker.EvaluateStopGuard(StopGuardContext{});
+  EXPECT_TRUE(d3.allow_stop);
+  EXPECT_TRUE(d3.circuit_broken);
+}
+
+TEST(StepTrackerTest, NoteCheckpointRoundTripAndLegacyCompatibility) {
+  StepTrackerConfig cfg = DefaultEnabledConfig();
+  StepTracker original(cfg);
+
+  ASSERT_TRUE(json::parse(original.ApplyUpdate(MakeStepsPayload(json::array({
+      {{"title", "Plan"}, {"status", "done"}},
+      {{"title", "Execute"}, {"status", "in_progress"}, {"note", "Review diff carefully"}},
+      {{"title", "Verify"}, {"status", "pending"}},
+  })))).at("ok").get<bool>());
+
+  const std::string exported = original.ExportStateJson();
+  const json exported_json = json::parse(exported);
+  EXPECT_FALSE(exported_json.at("steps")[0].contains("note"));
+  EXPECT_EQ(exported_json.at("steps")[1].at("note"), "Review diff carefully");
+  EXPECT_FALSE(exported_json.at("steps")[2].contains("note"));
+
+  StepTracker restored(cfg);
+  ASSERT_TRUE(restored.ImportStateJson(exported).ok());
+  EXPECT_EQ(restored.Steps(), original.Steps());
+
+  // Legacy v1 checkpoint without any "note" field imports cleanly with empty notes.
+  const std::string legacy_v1 = json{
+      {"version", 1},
+      {"steps", json::array({
+          {{"title", "Old 1"}, {"status", "done"}},
+          {{"title", "Old 2"}, {"status", "in_progress"}},
+          {{"title", "Old 3"}, {"status", "pending"}},
+      })},
+      {"rounds_since_update", 2},
+      {"boundary_dirty", false},
+      {"premature_stop_continuations", 1},
+      {"last_stop_guard_fingerprint",
+       "done:5:Old 1\nin_progress:5:Old 2\npending:5:Old 3\n"},
+  }.dump();
+
+  StepTracker legacy_restored(cfg);
+  ASSERT_TRUE(legacy_restored.ImportStateJson(legacy_v1).ok());
+  ASSERT_EQ(legacy_restored.Steps().size(), 3u);
+  EXPECT_TRUE(legacy_restored.Steps()[0].note.empty());
+  EXPECT_TRUE(legacy_restored.Steps()[1].note.empty());
+  EXPECT_TRUE(legacy_restored.Steps()[2].note.empty());
+
+  // Legacy fingerprint remains compatible with no-note steps.
+  const auto stop = legacy_restored.EvaluateStopGuard(StopGuardContext{});
+  EXPECT_TRUE(stop.allow_stop);
+  EXPECT_TRUE(stop.circuit_broken);
 }
 
 }  // namespace
