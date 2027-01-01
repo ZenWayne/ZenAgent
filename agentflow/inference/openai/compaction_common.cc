@@ -132,9 +132,9 @@ bool IsSyntheticUserMessage(const json& message,
   const std::string lower = absl::AsciiStrToLower(
       trimmed.substr(0, std::min<std::size_t>(trimmed.size(), 64)));
   static constexpr std::string_view kBuiltinPrefixes[] = {
-      "[async_event",  "[async event",  "[system_event",
-      "[system event", "<async_event",  "<system_event",
-      "async_event:",
+      "[async_event",         "[async event",  "[system_event",
+      "[system event",        "<async_event",  "<system_event",
+      "async_event:",         "[tool image attachment",
   };
   for (std::string_view prefix : kBuiltinPrefixes) {
     if (absl::StartsWith(lower, prefix)) return true;

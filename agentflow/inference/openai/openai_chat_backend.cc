@@ -60,6 +60,18 @@ bool ContainsImageUrl(const std::vector<json>& messages) {
   return false;
 }
 
+bool HasTrailingToolImageAttachment(const std::vector<json>& incoming) {
+  if (incoming.size() < 2) return false;
+  if (JsonStringView(incoming.front(), "role") != "tool") return false;
+  if (JsonStringView(incoming.back(), "role") != "user") return false;
+  const json* content = JsonArrayPtr(incoming.back(), "content");
+  if (content == nullptr) return false;
+  return std::any_of(content->begin(), content->end(), [](const json& part) {
+    return JsonStringView(part, "type") == "image_ref" &&
+           !JsonStringView(part, "key").empty();
+  });
+}
+
 class OpenAiConversation : public IConversation {
  public:
   OpenAiConversation(OpenAiOptions opts, net::IHttpClient& http,
@@ -121,6 +133,8 @@ class OpenAiConversation : public IConversation {
     if (!incoming.ok()) co_return incoming.status();
     auto previous = messages_;
     const bool incoming_has_images = !CollectImageRefKeys(*incoming).empty();
+    const bool trailing_tool_attachment =
+        HasTrailingToolImageAttachment(*incoming);
     for (auto& m : *incoming) messages_.push_back(std::move(m));
     // AFTER appending, never before: when `incoming` IS the tool results for
     // the previous turn's tool_calls, appending first is what lets the repair
@@ -129,7 +143,12 @@ class OpenAiConversation : public IConversation {
     RepairToolCallPairing(&messages_);
 
     if (CollectImageRefKeys(messages_).size() > 20) {
-      if (incoming_has_images) messages_ = std::move(previous);
+      if (trailing_tool_attachment && !messages_.empty() &&
+          JsonStringView(messages_.back(), "role") == "user") {
+        messages_.pop_back();
+      } else if (incoming_has_images) {
+        messages_ = std::move(previous);
+      }
       co_return absl::InvalidArgumentError("too many images in session (max 20)");
     }
 
@@ -203,7 +222,15 @@ class OpenAiConversation : public IConversation {
           // No rejected turn may enter history, including a plain text turn
           // rejected because an older image expired or resolution failed.
           // Expire known-invalid refs only after restoring accepted history.
-          messages_ = std::move(previous);
+          // For a tool-result batch carrying a trailing synthetic image
+          // attachment, drop only that trailing attachment so paired tool
+          // messages remain intact.
+          if (trailing_tool_attachment && !messages_.empty() &&
+              JsonStringView(messages_.back(), "role") == "user") {
+            messages_.pop_back();
+          } else {
+            messages_ = std::move(previous);
+          }
           MarkImageRefsExpired(&messages_, missing);
           co_return fail;
         }
@@ -444,8 +471,14 @@ class OpenAiConversation : public IConversation {
   absl::Status AppendToolResults(std::string_view message_json) override {
     auto incoming = ToOpenAiMessages(message_json);
     if (!incoming.ok()) return incoming.status();
-    if (incoming->empty() || std::any_of(incoming->begin(), incoming->end(),
-        [](const json& message) { return message.value("role", "") != "tool"; })) {
+    const bool has_trailing_attachment =
+        HasTrailingToolImageAttachment(*incoming);
+    const auto tool_end =
+        has_trailing_attachment ? std::prev(incoming->end()) : incoming->end();
+    if (incoming->empty() ||
+        std::any_of(incoming->begin(), tool_end, [](const json& message) {
+          return JsonStringView(message, "role") != "tool";
+        })) {
       return absl::InvalidArgumentError("expected a nonempty tool-result message");
     }
     auto settled = messages_;

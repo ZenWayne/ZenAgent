@@ -2049,5 +2049,207 @@ TEST(OpenAiChatBackendTest,
   EXPECT_TRUE(found_zen18_log);
 }
 
+TEST(OpenAiChatBackendTest, ToolAttachedImagesSendsImageUrlAndTriggersVisionFallback) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {ToolCallFrame("call_read", "read")}},
+      {.frames = {TextFrame("I see the chart.")}},
+  });
+  std::vector<json> logs;
+  observability::ScopedLogSink sink([&](std::string_view line) {
+    logs.push_back(json::parse(line));
+  });
+
+  auto opts = TestOptions();
+  opts.model = "deepseek-chat";
+  opts.model_family = ModelFamily::kDeepSeek;
+  opts.vision_model = "gemini-vision-fallback";
+  opts.vision_model_family = ModelFamily::kGemini4;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+
+  std::vector<std::string> resolved_keys;
+  ChatConversationOptions conv_opts;
+  conv_opts.image_ref_resolver =
+      [&resolved_keys](std::vector<std::string> keys)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    resolved_keys = keys;
+    std::map<std::string, std::string> out;
+    for (const auto& k : keys) out[k] = "https://cdn.example.com/" + k + "?sig=1";
+    co_return out;
+  };
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+  CancelSource cancel;
+
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  const std::string tool_msg = R"({
+    "role": "tool",
+    "content": [{"id": "call_read", "name": "read", "response": {"value": "{\"ok\":true}"}}],
+    "attached_images": [{"key": "sandbox/chart.png", "label": "chart.png"}]
+  })";
+  auto turn2 = Send(*conv, tool_msg, io, cancel.Token());
+  ASSERT_TRUE(turn2.response.ok()) << turn2.response.status();
+  EXPECT_EQ(resolved_keys, (std::vector<std::string>{"sandbox/chart.png"}));
+
+  ASSERT_EQ(http.requests().size(), 2u);
+  const json req2 = json::parse(http.requests()[1].body);
+  EXPECT_EQ(req2["model"], "gemini-vision-fallback");
+  ASSERT_EQ(req2["messages"].size(), 4u);
+  EXPECT_EQ(req2["messages"][0]["role"], "user");
+  EXPECT_EQ(req2["messages"][1]["role"], "assistant");
+  EXPECT_EQ(req2["messages"][2]["role"], "tool");
+  EXPECT_EQ(req2["messages"][2]["tool_call_id"], "call_read");
+  EXPECT_EQ(req2["messages"][3]["role"], "user");
+  EXPECT_EQ(req2["messages"][3]["content"], json::parse(R"([
+    {"type": "text", "text": "[Tool image attachment: chart.png]"},
+    {"type": "image_url", "image_url": {"url": "https://cdn.example.com/sandbox/chart.png?sig=1"}}
+  ])"));
+
+  const bool logged_vision_fallback = std::any_of(
+      logs.begin(), logs.end(), [](const json& j) {
+        return j.value("event", "") == "llm.complete" &&
+               j.value("model", "") == "gemini-vision-fallback" &&
+               j.value("model_route", "") == "vision_fallback";
+      });
+  EXPECT_TRUE(logged_vision_fallback);
+}
+
+TEST(OpenAiChatBackendTest,
+     ToolAttachedImagesSessionLimitRollbackPreservesPairedToolMessages) {
+  asio::io_context io;
+  std::vector<testing::FakeHttpTurn> turns(19);
+  turns.push_back({.frames = {ToolCallFrame("call_img", "read")}});
+  turns.push_back({.frames = {TextFrame("recovered")}});
+  testing::FakeHttpClient http(turns);
+
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  ChatConversationOptions options;
+  options.image_ref_resolver =
+      [](std::vector<std::string> keys)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    std::map<std::string, std::string> urls;
+    for (const auto& k : keys) urls[k] = "https://cos/" + k;
+    co_return urls;
+  };
+  auto conv = backend->CreateConversation(std::move(options));
+  CancelSource cancel;
+
+  // Fill session to 19 images.
+  for (int i = 0; i < 19; ++i) {
+    auto msg = json{
+        {"role", "user"},
+        {"content",
+         json::array({{{"type", "image_ref"}, {"key", std::to_string(i)}}})}}
+                   .dump();
+    ASSERT_TRUE(Send(*conv, msg, io, cancel.Token()).response.ok());
+  }
+  // Turn 20: assistant requests a tool call.
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  // Tool returns 2 attached images -> 19 + 2 = 21 > 20 -> rejected, but the
+  // paired tool message MUST remain intact (only the trailing user image
+  // attachment is rolled back).
+  const std::string overflow_tool = R"({
+    "role": "tool",
+    "content": [{"id": "call_img", "name": "read", "response": {"value": "{\"real\":true}"}}],
+    "attached_images": [
+      {"key": "overflow_1", "label": "o1.png"},
+      {"key": "overflow_2", "label": "o2.png"}
+    ]
+  })";
+  auto overflow = Send(*conv, overflow_tool, io, cancel.Token());
+  EXPECT_EQ(overflow.response.status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // History must remain validly paired and forkable.
+  auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+  const json exported_msgs = json::parse(*exported);
+  ASSERT_FALSE(exported_msgs.empty());
+  EXPECT_EQ(exported_msgs.back()["role"], "tool");
+  EXPECT_EQ(exported_msgs.back()["tool_call_id"], "call_img");
+  EXPECT_EQ(exported_msgs.back()["content"], R"({"real":true})");
+
+  // Follow-up plain text turn succeeds with real tool result preserved.
+  auto next = Send(*conv, R"({"role":"user","content":"continue"})", io,
+                   cancel.Token());
+  ASSERT_TRUE(next.response.ok()) << next.response.status();
+  const json last_req = json::parse(http.requests().back().body);
+  const auto& msgs = last_req["messages"];
+  ASSERT_GE(msgs.size(), 3u);
+  EXPECT_EQ(msgs[msgs.size() - 2]["role"], "tool");
+  EXPECT_EQ(msgs[msgs.size() - 2]["tool_call_id"], "call_img");
+  EXPECT_EQ(msgs[msgs.size() - 2]["content"], R"({"real":true})");
+  EXPECT_EQ(msgs.back()["role"], "user");
+  EXPECT_EQ(msgs.back()["content"], "continue");
+}
+
+TEST(OpenAiChatBackendTest,
+     ToolAttachedImagesResolverFailurePreservesPairedToolMessages) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {ToolCallFrame("call_img", "read")}},
+      {.frames = {TextFrame("recovered")}},
+  });
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  ChatConversationOptions options;
+  options.image_ref_resolver =
+      [](std::vector<std::string>)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    co_return absl::UnavailableError("signer offline");
+  };
+  auto conv = backend->CreateConversation(std::move(options));
+  CancelSource cancel;
+
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  const std::string tool_msg = R"({
+    "role": "tool",
+    "content": [{"id": "call_img", "name": "read", "response": {"value": "{\"real\":true}"}}],
+    "attached_images": [{"key": "broken_img", "label": "b.png"}]
+  })";
+  auto fail = Send(*conv, tool_msg, io, cancel.Token());
+  EXPECT_EQ(fail.response.status().code(), absl::StatusCode::kUnavailable);
+
+  auto next = Send(*conv, R"({"role":"user","content":"continue"})", io,
+                   cancel.Token());
+  ASSERT_TRUE(next.response.ok()) << next.response.status();
+  const json last_req = json::parse(http.requests().back().body);
+  const auto& msgs = last_req["messages"];
+  ASSERT_EQ(msgs.size(), 4u);
+  EXPECT_EQ(msgs[2]["role"], "tool");
+  EXPECT_EQ(msgs[2]["tool_call_id"], "call_img");
+  EXPECT_EQ(msgs[2]["content"], R"({"real":true})");
+  EXPECT_EQ(msgs[3]["role"], "user");
+  EXPECT_EQ(msgs[3]["content"], "continue");
+}
+
+TEST(OpenAiChatBackendTest, AppendToolResultsAcceptsTrailingAttachedImages) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      {.frames = {ToolCallFrame("call_read", "read")}},
+  });
+  auto backend = OpenAiChatBackend::Create(TestOptions(), http);
+  auto conv = backend->CreateConversation(ChatConversationOptions{});
+  CancelSource cancel;
+
+  ASSERT_TRUE(Send(*conv, kUserMessage, io, cancel.Token()).response.ok());
+
+  const std::string tool_msg = R"({
+    "role": "tool",
+    "content": [{"id": "call_read", "name": "read", "response": {"value": "ok"}}],
+    "attached_images": [{"key": "assets/a.png", "label": "a.png"}]
+  })";
+  ASSERT_TRUE(conv->AppendToolResults(tool_msg).ok());
+  auto exported = conv->ExportHistory();
+  ASSERT_TRUE(exported.ok()) << exported.status();
+  const json msgs = json::parse(*exported);
+  ASSERT_EQ(msgs.size(), 4u);
+  EXPECT_EQ(msgs[2]["role"], "tool");
+  EXPECT_EQ(msgs[3]["role"], "user");
+  EXPECT_EQ(msgs[3]["content"][1]["type"], "image_ref");
+  EXPECT_EQ(msgs[3]["content"][1]["key"], "assets/a.png");
+}
+
 }  // namespace
 }  // namespace agentflow::openai

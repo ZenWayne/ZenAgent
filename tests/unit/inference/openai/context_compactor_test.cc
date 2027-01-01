@@ -1247,5 +1247,42 @@ TEST(ContextCompactorTest,
             std::string::npos);
 }
 
+TEST(ContextCompactorTest,
+     ToolImageAttachmentMessageIsIsolatedAsSyntheticTurn) {
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "Inspect both frames carefully"}},
+      MakeToolCallMsg("c1", "read", R"({"path":"a.png"})"),
+      MakeToolResultMsg("c1", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"},
+                      {"text", "[Tool image attachment: a.png]"}},
+                     {{"type", "image_ref"}, {"key", "assets/a.png"}}})}},
+      {{"role", "assistant"}, {"content", "Saw frame a."}},
+      MakeToolCallMsg("c2", "read", R"({"path":"b.png"})"),
+      MakeToolResultMsg("c2", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
+                     {{"type", "image_ref"}, {"key", "assets/b.png"}}})}},
+      {{"role", "assistant"}, {"content", "Saw frame b."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 1;
+  cfg.enable_observation_masking = false;
+
+  // Only 1 human turn exists; the 2 tool image attachment messages must be
+  // isolated as synthetic turns so Stage 2 does not evict the sole human turn.
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  EXPECT_FALSE(res->compacted);
+  EXPECT_EQ(res->isolated_synthetic_turns, 2u);
+  EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
+}
+
 }  // namespace
 }  // namespace agentflow::openai
