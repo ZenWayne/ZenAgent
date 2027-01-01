@@ -5,10 +5,12 @@
 #include "agentflow/inference/openai/message_map.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <unordered_set>
 
 #include "absl/status/status.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 
 #include "agentflow/core/json_text.h"
@@ -67,6 +69,40 @@ json UserContentWithImages(const json& content) {
   return out;
 }
 
+constexpr std::size_t kMaxToolAttachedImages = 4;
+
+std::optional<json> BuildToolAttachedImagesMessage(const json& canonical_msg) {
+  const json* attached = JsonArrayPtr(canonical_msg, "attached_images");
+  if (attached == nullptr || attached->empty()) return std::nullopt;
+
+  json parts = json::array();
+  std::vector<std::string_view> seen_keys;
+  seen_keys.reserve(kMaxToolAttachedImages);
+  for (const auto& item : *attached) {
+    if (seen_keys.size() >= kMaxToolAttachedImages) break;
+    if (!item.is_object()) continue;
+    const auto key = JsonStringOpt(item, "key");
+    if (!key || absl::StripAsciiWhitespace(*key).empty()) continue;
+    if (std::find(seen_keys.begin(), seen_keys.end(), *key) !=
+        seen_keys.end()) {
+      continue;
+    }
+    seen_keys.push_back(*key);
+
+    std::string text = "[Tool image attachment]";
+    if (const auto label = JsonStringOpt(item, "label")) {
+      const std::string_view clean_label = absl::StripAsciiWhitespace(*label);
+      if (!clean_label.empty()) {
+        text = absl::StrCat("[Tool image attachment: ", clean_label, "]");
+      }
+    }
+    parts.push_back({{"type", "text"}, {"text", std::move(text)}});
+    parts.push_back({{"type", "image_ref"}, {"key", std::string(*key)}});
+  }
+  if (parts.empty()) return std::nullopt;
+  return json{{"role", "user"}, {"content", std::move(parts)}};
+}
+
 }  // namespace
 
 std::optional<nlohmann::json> SystemMessage(
@@ -114,6 +150,9 @@ absl::StatusOr<std::vector<nlohmann::json>> ToOpenAiMessages(
       out.push_back({{"role", "tool"},
                      {"tool_call_id", std::string(id)},
                      {"content", std::move(value)}});
+    }
+    if (auto attached_user = BuildToolAttachedImagesMessage(m)) {
+      out.push_back(std::move(*attached_user));
     }
     return out;
   }

@@ -622,5 +622,156 @@ TEST(ResponseToCanonicalTest, ParsesCachedInputTokensForOpenAiAndDeepSeek) {
   }
 }
 
+TEST(ToolAttachedImagesTest, EmitsTrailingUserMessageAfterAllToolMessages) {
+  auto out = ToOpenAiMessages(R"({
+    "role": "tool",
+    "content": [
+      {"id": "c1", "name": "read", "response": {"value": "{\"ok\":1}"}},
+      {"id": "c2", "name": "read", "response": {"value": "{\"ok\":2}"}}
+    ],
+    "attached_images": [
+      {"key": "assets/u/frame_1.png", "label": " frame_1.png "},
+      {"key": "assets/u/frame_2.png"}
+    ]
+  })");
+  ASSERT_TRUE(out.ok()) << out.status();
+  ASSERT_EQ(out->size(), 3u);
+  EXPECT_EQ((*out)[0]["role"], "tool");
+  EXPECT_EQ((*out)[0]["tool_call_id"], "c1");
+  EXPECT_EQ((*out)[1]["role"], "tool");
+  EXPECT_EQ((*out)[1]["tool_call_id"], "c2");
+  EXPECT_EQ((*out)[2]["role"], "user");
+  EXPECT_EQ((*out)[2]["content"], json::parse(R"([
+    {"type": "text", "text": "[Tool image attachment: frame_1.png]"},
+    {"type": "image_ref", "key": "assets/u/frame_1.png"},
+    {"type": "text", "text": "[Tool image attachment]"},
+    {"type": "image_ref", "key": "assets/u/frame_2.png"}
+  ])"));
+
+  // Pairing & validation invariants hold with the trailing user message.
+  std::vector<json> history = {
+      json::parse(R"({"role":"user","content":"inspect files"})"),
+      json::parse(R"({"role":"assistant","content":"","tool_calls":[
+        {"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}},
+        {"id":"c2","type":"function","function":{"name":"read","arguments":"{}"}}
+      ]})"),
+  };
+  history.insert(history.end(), out->begin(), out->end());
+  EXPECT_TRUE(ValidateForkableHistory(history).ok());
+
+  auto repaired = history;
+  RepairToolCallPairing(&repaired);
+  EXPECT_EQ(repaired, history);
+
+  auto dropped = history;
+  DropDanglingToolCalls(&dropped);
+  EXPECT_EQ(dropped, history);
+}
+
+TEST(ToolAttachedImagesTest, DeduplicatesInOrderAndCapsAtFour) {
+  auto out = ToOpenAiMessages(R"({
+    "role": "tool",
+    "content": [{"id": "c1", "name": "read", "response": {"value": "ok"}}],
+    "attached_images": [
+      {"key": "k1", "label": "first"},
+      {"key": "k2", "label": "second"},
+      {"key": "k1", "label": "duplicate-ignored"},
+      {"key": "k3"},
+      {"key": "k4", "label": "fourth"},
+      {"key": "k5", "label": "fifth-dropped"}
+    ]
+  })");
+  ASSERT_TRUE(out.ok()) << out.status();
+  ASSERT_EQ(out->size(), 2u);
+  EXPECT_EQ(CollectImageRefKeys(*out),
+            (std::vector<std::string>{"k1", "k2", "k3", "k4"}));
+  EXPECT_EQ((*out)[1]["content"].size(), 8u);
+  EXPECT_EQ((*out)[1]["content"][0]["text"], "[Tool image attachment: first]");
+}
+
+TEST(ToolAttachedImagesTest, ToleratesMalformedAndEmptyEntries) {
+  // Non-array attached_images.
+  {
+    auto out = ToOpenAiMessages(R"({
+      "role": "tool",
+      "content": [{"id": "c1", "name": "read", "response": {"value": "ok"}}],
+      "attached_images": "not-an-array"
+    })");
+    ASSERT_TRUE(out.ok()) << out.status();
+    ASSERT_EQ(out->size(), 1u);
+    EXPECT_EQ((*out)[0]["role"], "tool");
+  }
+  // Empty array or only invalid entries produces no trailing user message.
+  {
+    auto out = ToOpenAiMessages(R"({
+      "role": "tool",
+      "content": [{"id": "c1", "name": "read", "response": {"value": "ok"}}],
+      "attached_images": [
+        null,
+        42,
+        {},
+        {"key": ""},
+        {"key": "   \t\n "},
+        {"key": 123, "label": "bad-key"}
+      ]
+    })");
+    ASSERT_TRUE(out.ok()) << out.status();
+    ASSERT_EQ(out->size(), 1u);
+    EXPECT_EQ((*out)[0]["role"], "tool");
+  }
+  // Mixed valid + invalid entries, including non-string / whitespace label.
+  {
+    auto out = ToOpenAiMessages(R"({
+      "role": "tool",
+      "content": [{"id": "c1", "name": "read", "response": {"value": "ok"}}],
+      "attached_images": [
+        "bad",
+        {"key": "valid_k1", "label": 99},
+        {"key": "valid_k2", "label": "   "}
+      ]
+    })");
+    ASSERT_TRUE(out.ok()) << out.status();
+    ASSERT_EQ(out->size(), 2u);
+    EXPECT_EQ((*out)[1]["content"], json::parse(R"([
+      {"type": "text", "text": "[Tool image attachment]"},
+      {"type": "image_ref", "key": "valid_k1"},
+      {"type": "text", "text": "[Tool image attachment]"},
+      {"type": "image_ref", "key": "valid_k2"}
+    ])"));
+  }
+}
+
+TEST(ToolAttachedImagesTest, IntegratesWithCollectSubstituteAndMarkExpired) {
+  auto out = ToOpenAiMessages(R"({
+    "role": "tool",
+    "content": [{"id": "c1", "name": "read", "response": {"value": "ok"}}],
+    "attached_images": [
+      {"key": "k1", "label": "a.png"},
+      {"key": "k2", "label": "b.png"}
+    ]
+  })");
+  ASSERT_TRUE(out.ok()) << out.status();
+  std::vector<json> msgs = *std::move(out);
+
+  EXPECT_EQ(CollectImageRefKeys(msgs), (std::vector<std::string>{"k1", "k2"}));
+
+  std::vector<std::string> missing;
+  auto wire =
+      SubstituteImageRefs(msgs, {{"k1", "https://cos/k1?sig=1"}}, &missing);
+  EXPECT_EQ(missing, (std::vector<std::string>{"k2"}));
+  EXPECT_EQ(wire[0]["role"], "tool");
+  EXPECT_EQ(wire[1]["content"][1],
+            json::parse(
+                R"({"type":"image_url","image_url":{"url":"https://cos/k1?sig=1"}})"));
+  // History still stores image_ref, not signed URL.
+  EXPECT_EQ(msgs[1]["content"][1]["type"], "image_ref");
+
+  MarkImageRefsExpired(&msgs, {"k2"});
+  EXPECT_EQ(msgs[0]["role"], "tool");
+  EXPECT_EQ(msgs[1]["content"][1]["type"], "image_ref");
+  EXPECT_EQ(msgs[1]["content"][3],
+            json::parse(R"({"type":"text","text":"[图片已失效]"})"));
+}
+
 }  // namespace
 }  // namespace agentflow::openai
