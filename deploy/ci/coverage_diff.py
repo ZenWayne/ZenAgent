@@ -87,10 +87,21 @@ def parse_lcov_functions_text(text: str, repo_root: Path | None = None) -> dict[
         elif line == "end_of_record":
             current_file = None
         elif line.startswith("FN:") and current_file is not None:
-            parts = line[3:].split(",", 1)
-            if len(parts) < 2 or not parts[1]:
+            # Support both LCOV 1.x (`FN:<start>,<name>`) and LCOV 2.x (`FN:<start>,<end>,<name>`).
+            payload = line[3:]
+            parts = payload.split(",", 2)
+            if len(parts) < 2:
                 continue
-            func_name = parts[1]
+            try:
+                int(parts[0])
+            except ValueError:
+                continue
+            if len(parts) == 3 and parts[1].isdigit():
+                func_name = parts[2]
+            else:
+                func_name = payload.split(",", 1)[1]
+            if not func_name:
+                continue
             functions[current_file].setdefault(func_name, 0)
         elif line.startswith("FNDA:") and current_file is not None:
             parts = line[5:].split(",", 1)

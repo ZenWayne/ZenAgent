@@ -204,6 +204,64 @@ class CoverageNightlyTest(unittest.TestCase):
         self.assertIn("Overall Function Coverage: **66.67%** (`2/3`)", md)
         self.assertIn("| `agentflow/core` | 2/4 | 50.00% | 1/2 | 50.00% |", md)
 
+    def test_parse_lcov_functions_supports_lcov2_and_duplicate_sf_blocks(self) -> None:
+        lcov2_text = (
+            "TN:\n"
+            "SF:agentflow/core/runtime.cc\n"
+            "FN:10,25,agentflow::Runtime::Start()\n"
+            "FN:30,45,agentflow::Runtime::Stop(int, int)\n"
+            "FN:50,60,agentflow::Runtime::Unused()\n"
+            "FN:bad,ignored()\n"
+            "FN:70,\n"
+            "FN:80,90,\n"
+            "FNDA:2,agentflow::Runtime::Start()\n"
+            "FNDA:0,agentflow::Runtime::Stop(int, int)\n"
+            "end_of_record\n"
+            "SF:agentflow/core/runtime.cc\n"
+            "FN:10,25,agentflow::Runtime::Start()\n"
+            "FNDA:0,agentflow::Runtime::Start()\n"
+            "FNDA:4,agentflow::Runtime::Stop(int, int)\n"
+            "end_of_record\n"
+        )
+        funcs = cd.parse_lcov_functions_text(lcov2_text)
+        self.assertEqual(
+            funcs["agentflow/core/runtime.cc"],
+            {
+                "agentflow::Runtime::Start()": 2,
+                "agentflow::Runtime::Stop(int, int)": 4,
+                "agentflow::Runtime::Unused()": 0,
+            },
+        )
+        agg = cn.aggregate_lcov_coverage(
+            {"agentflow/core/runtime.cc": {10: 2, 30: 4}},
+            lcov_functions=funcs,
+        )
+        self.assertEqual(agg["executable_functions"], 3)
+        self.assertEqual(agg["covered_functions"], 2)
+        self.assertEqual(agg["function_coverage_pct"], 66.67)
+
+    def test_render_summary_md_backward_compatible_without_function_fields(self) -> None:
+        legacy_entry = {
+            "timestamp": "2027-01-01T00:00:00Z",
+            "sha": "abcdef0123456789",
+            "branch": "master",
+            "run_url": "",
+            "covered_lines": 10,
+            "executable_lines": 20,
+            "coverage_pct": 50.0,
+            "modules": {
+                "agentflow/core": {
+                    "covered_lines": 10,
+                    "executable_lines": 20,
+                    "coverage_pct": 50.0,
+                }
+            },
+        }
+        md = cn.render_summary_md(legacy_entry, [])
+        self.assertIn("Overall Function Coverage: `n/a`", md)
+        self.assertIn("| Module | Covered / Executable | Coverage |", md)
+        self.assertIn("| `agentflow/core` | 10/20 | 50.00% |", md)
+
     def test_push_history_entry_and_regression_alert_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
