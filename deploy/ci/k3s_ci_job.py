@@ -349,6 +349,15 @@ def _nightly_coverage_task_script() -> str:
         'repo_cache=$(python3 -c \'import json,sys;print(json.load(open(sys.argv[1]))["repository_cache"])\' "$CI_SCRATCH/cache-gov.json")\n'
         "repo_cache_args=()\n"
         '[[ -n "$repo_cache" ]] && repo_cache_args=("--repository_cache=$repo_cache")\n'
+        'if [[ -n ${CI_COORDINATION_DIR:-} && -d ${CI_COORDINATION_DIR} && -w ${CI_COORDINATION_DIR} ]] && command -v flock >/dev/null 2>&1; then\n'
+        '  coord_dir=$(realpath -- "$CI_COORDINATION_DIR")\n'
+        '  ws_dir=$(realpath -- "$CI_WORKSPACE")\n'
+        '  if [[ $coord_dir != "$ws_dir" && $coord_dir != "$ws_dir"/* ]]; then\n'
+        '    exec 6>>"$coord_dir/compile.lock"\n'
+        '    flock --exclusive 6\n'
+        '    echo "nightly-coverage: acquired shared compile.lock in $coord_dir"\n'
+        '  fi\n'
+        'fi\n'
         "python3 deploy/ci/bazel_remote_cache.py configure \\\n"
         '  --workspace "$CI_WORKSPACE" \\\n'
         '  --scratch "$CI_SCRATCH" \\\n'

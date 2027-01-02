@@ -17,16 +17,24 @@ from deploy.ci import coverage_pr_comment as cpc
 SAMPLE_LCOV = """\
 TN:
 SF:agentflow/core/runtime.cc
+FN:10,agentflow::Runtime::Start()
+FN:12,agentflow::Runtime::Stop(int, int)
+FNDA:2,agentflow::Runtime::Start()
+FNDA:0,agentflow::Runtime::Stop(int, int)
 DA:10,2
 DA:11,0
 DA:12,1
 DA:13,0
 end_of_record
 SF:agentflow/inference/backend.cc
+FN:20,agentflow::Backend::Infer()
+FNDA:3,agentflow::Backend::Infer()
 DA:20,1
 DA:21,1
 end_of_record
 SF:tests/unit/core/runtime_test.cc
+FN:5,RuntimeTest_Basic
+FNDA:1,RuntimeTest_Basic
 DA:5,1
 end_of_record
 """
@@ -155,13 +163,22 @@ class CoveragePrCommentTest(unittest.TestCase):
 class CoverageNightlyTest(unittest.TestCase):
     def test_aggregate_and_regression_detection(self) -> None:
         lcov = cd.parse_lcov_text(SAMPLE_LCOV)
-        agg = cn.aggregate_lcov_coverage(lcov)
+        funcs = cd.parse_lcov_functions_text(SAMPLE_LCOV)
+        agg = cn.aggregate_lcov_coverage(lcov, lcov_functions=funcs)
         # 6 executable business lines (4 in core + 2 in inference), 4 covered => 66.67%
         self.assertEqual(agg["executable_lines"], 6)
         self.assertEqual(agg["covered_lines"], 4)
         self.assertEqual(agg["coverage_pct"], 66.67)
+        # 3 executable business functions (2 in core + 1 in inference), 2 covered => 66.67%
+        self.assertEqual(agg["executable_functions"], 3)
+        self.assertEqual(agg["covered_functions"], 2)
+        self.assertEqual(agg["function_coverage_pct"], 66.67)
         self.assertEqual(agg["modules"]["agentflow/core"]["coverage_pct"], 50.0)
+        self.assertEqual(agg["modules"]["agentflow/core"]["function_coverage_pct"], 50.0)
         self.assertEqual(agg["modules"]["agentflow/inference"]["coverage_pct"], 100.0)
+        self.assertEqual(agg["modules"]["agentflow/inference"]["function_coverage_pct"], 100.0)
+        # Function names containing commas (C++ parameter lists / templates) are preserved intact.
+        self.assertIn("agentflow::Runtime::Stop(int, int)", funcs["agentflow/core/runtime.cc"])
 
         baseline = {
             "coverage_pct": 70.0,
@@ -173,6 +190,100 @@ class CoverageNightlyTest(unittest.TestCase):
         regs = cn.detect_regressions(agg, baseline, threshold_pct=1.0)
         scopes = {r["scope"] for r in regs}
         self.assertEqual(scopes, {"overall", "agentflow/core"})
+
+        md = cn.render_summary_md(
+            {
+                "timestamp": "2027-01-02T00:00:00Z",
+                "sha": "0123456789abcdef",
+                "branch": "master",
+                "run_url": "http://100.121.231.24:3001/wayne/zenagent/actions/runs/1",
+                **agg,
+            },
+            regs,
+        )
+        self.assertIn("Overall Function Coverage: **66.67%** (`2/3`)", md)
+        self.assertIn("| `agentflow/core` | 2/4 | 50.00% | 1/2 | 50.00% |", md)
+
+    def test_push_history_entry_and_regression_alert_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare_remote = tmp_path / "remote.git"
+            repo = tmp_path / "repo"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare_remote)], check=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare_remote)], check=True)
+
+            lcov_high = tmp_path / "high.lcov"
+            lcov_high.write_text(
+                "TN:\nSF:agentflow/core/runtime.cc\nFN:1,f()\nFNDA:1,f()\nDA:1,1\nDA:2,1\nend_of_record\n",
+                encoding="utf-8",
+            )
+            rc1 = cn.main(
+                [
+                    "--repo-root",
+                    str(repo),
+                    "--lcov",
+                    str(lcov_high),
+                    "--sha",
+                    "1111111111111111",
+                    "--push-history",
+                    "--summary-json",
+                    str(tmp_path / "s1.json"),
+                ]
+            )
+            self.assertEqual(rc1, 0)
+
+            lcov_low = tmp_path / "low.lcov"
+            lcov_low.write_text(
+                "TN:\nSF:agentflow/core/runtime.cc\nFN:1,f()\nFNDA:0,f()\nDA:1,1\nDA:2,0\nend_of_record\n",
+                encoding="utf-8",
+            )
+            alert_md = tmp_path / "alert.md"
+            with (
+                mock.patch.dict(
+                    "os.environ",
+                    {"FEISHU_COVERAGE_WEBHOOK_URL": "https://open.feishu.cn/open-apis/bot/v2/hook/test"},
+                    clear=False,
+                ),
+                mock.patch.object(cn, "send_feishu_alert") as alert_mock,
+            ):
+                rc2 = cn.main(
+                    [
+                        "--repo-root",
+                        str(repo),
+                        "--lcov",
+                        str(lcov_low),
+                        "--sha",
+                        "2222222222222222",
+                        "--push-history",
+                        "--send-alert",
+                        "--regression-threshold",
+                        "1.0",
+                        "--alert-md",
+                        str(alert_md),
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertTrue(alert_md.is_file())
+            self.assertIn("Regressions Detected", alert_md.read_text(encoding="utf-8"))
+            alert_mock.assert_called_once()
+
+            raw_history = subprocess.check_output(
+                ["git", "--git-dir", str(bare_remote), "show", "refs/heads/coverage-history:coverage-history.jsonl"],
+                text=True,
+            )
+            records = [json.loads(line) for line in raw_history.splitlines() if line.strip()]
+            self.assertEqual([r["sha"] for r in records], ["1111111111111111", "2222222222222222"])
+            self.assertEqual(records[0]["coverage_pct"], 100.0)
+            self.assertEqual(records[1]["coverage_pct"], 50.0)
+
+    def test_nightly_workflow_schedule_and_k3s_cpp_contract(self) -> None:
+        wf_path = Path(__file__).resolve().parents[3] / ".forgejo/workflows/nightly-coverage.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^  schedule:\s*$")
+        self.assertRegex(text, r"(?m)^    - cron: '0 19 \* \* \*'\s*$")
+        self.assertIn("runs-on: ${{ inputs.runner || 'k3s-cpp' }}", text)
+        self.assertIn("results/remote-cache-status.json", text)
 
     def test_cli_fail_closed_on_zero_executable_lines(self) -> None:
         empty_business_lcov = (
