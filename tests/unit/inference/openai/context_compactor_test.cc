@@ -1564,5 +1564,72 @@ TEST(ContextCompactorTest,
   EXPECT_EQ(res->messages, history);
 }
 
+TEST(ContextCompactorTest,
+     ObservationMaskingCustomSyntheticPrefixesAndMixedBatchFallback) {
+  // Parallel batch with two distinct tools (read + bash) followed by a tool
+  // image attachment: placeholder must fall back to generic "re-run tool if
+  // needed" instead of misattributing to bash().
+  const json mixed_batch_call = {
+      {"role", "assistant"},
+      {"content", ""},
+      {"tool_calls",
+       json::array(
+           {{{"id", "c_read"},
+             {"type", "function"},
+             {"function",
+              {{"name", "read"}, {"arguments", R"({"path":"a.png"})"}}}},
+            {{"id", "c_bash"},
+             {"type", "function"},
+             {"function",
+              {{"name", "bash"}, {"arguments", R"({"cmd":"ls"})"}}}}})}};
+
+  std::vector<json> history = {
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "Human turn 1"}},
+                     {{"type", "image_ref"}, {"key", "user/keep.png"}}})}},
+      mixed_batch_call,
+      MakeToolResultMsg("c_read", R"({"ok":true})"),
+      MakeToolResultMsg("c_bash", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
+                     {{"type", "image_ref"}, {"key", "assets/mixed.png"}}})}},
+      {{"role", "assistant"}, {"content", "Checked."}},
+      {{"role", "user"}, {"content", "Human turn 2"}},
+      {{"role", "assistant"}, {"content", "Done."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+  cfg.enable_observation_masking = true;
+  cfg.protect_recent_tool_batches = 0;
+  cfg.protect_recent_user_image_turns = 2;
+  // Custom synthetic prefixes must NOT break framework-internal tool image
+  // attachment/masked classification.
+  cfg.synthetic_user_prefixes = {"[custom_event]"};
+
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->isolated_synthetic_turns, 1u);
+  EXPECT_EQ(res->messages[4]["content"].get<std::string>(),
+            "[Tool image masked: assets/mixed.png, re-run tool if needed]");
+  // Human turn 1's image must stay protected (2 human turns total, not 3).
+  EXPECT_EQ(res->messages[0], history[0]);
+
+  // Second pass with masked tool image already in place must still classify it
+  // as synthetic and preserve human turn 1's image.
+  auto res2 = CompactContext(res->messages, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  EXPECT_FALSE(res2->compacted);
+  EXPECT_EQ(res2->isolated_synthetic_turns, 1u);
+  EXPECT_EQ(res2->messages[0], history[0]);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

@@ -120,6 +120,11 @@ bool IsSyntheticUserMessage(const json& message,
   const std::string_view trimmed = absl::StripAsciiWhitespace(text);
   if (trimmed.empty()) return false;
 
+  if (absl::StartsWithIgnoreCase(trimmed, kToolImageAttachmentPrefix) ||
+      absl::StartsWithIgnoreCase(trimmed, kMaskedToolImagePrefix)) {
+    return true;
+  }
+
   if (!config.synthetic_user_prefixes.empty()) {
     for (const auto& prefix : config.synthetic_user_prefixes) {
       if (!prefix.empty() && absl::StartsWith(trimmed, prefix)) {
@@ -134,8 +139,7 @@ bool IsSyntheticUserMessage(const json& message,
   static constexpr std::string_view kBuiltinPrefixes[] = {
       "[async_event",         "[async event",  "[system_event",
       "[system event",        "<async_event",  "<system_event",
-      "async_event:",         "[tool image attachment",
-      "[tool image masked",
+      "async_event:",
   };
   for (std::string_view prefix : kBuiltinPrefixes) {
     if (absl::StartsWith(lower, prefix)) return true;

@@ -57,7 +57,7 @@
 
 - 不修改 `ToOpenAiMessages`（`message_map.cc`）的 `attached_images` 生成格式与 4 图上限。
 - 不修改 `openai_chat_backend.cc` 的 `SendAsync` 主流程、`image_ref_resolver` 契约或 20 图会话上限逻辑（经调研，现有 `CompactContext` 后重跑 `SubstituteImageRefs` → `ContainsImageUrl` 链路已天然闭环）。
-- 不新增 `ContextCompactionConfig` 公共配置字段，完全复用既有 `enable_observation_masking` 与 `protect_recent_tool_batches`。
+- 除 `ContextCompactionConfig::protect_recent_user_image_turns`（默认 `2`）外，不新增其余公共配置字段，复用既有 `enable_observation_masking` 与 `protect_recent_tool_batches`。
 - 不修改任何上游 MCP 工具或下游业务服务代码；框架层不硬编码任何业务字段名或业务工具名。
 
 ### 2.3 硬约束与工程规范

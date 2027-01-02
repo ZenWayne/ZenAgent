@@ -55,12 +55,23 @@ std::string CanonicalizeArguments(std::string_view args_raw) {
   return CollapseWhitespace(args_raw);
 }
 
+bool IsImagePart(const json& part) {
+  if (!part.is_object()) return false;
+  const std::string_view type = JsonStringView(part, "type");
+  if (type == "image_ref") {
+    auto key = JsonStringOpt(part, "key");
+    return key.has_value() && !absl::StripAsciiWhitespace(*key).empty();
+  }
+  return type == "image_url";
+}
+
 std::optional<std::string> ExtractImagePartRef(const json& part) {
   if (!part.is_object()) return std::nullopt;
   const std::string_view type = JsonStringView(part, "type");
   if (type == "image_ref") {
-    if (auto key = JsonStringOpt(part, "key"); key && !key->empty()) {
-      return std::string(*key);
+    if (auto key = JsonStringOpt(part, "key")) {
+      const std::string_view trimmed = absl::StripAsciiWhitespace(*key);
+      if (!trimmed.empty()) return std::string(trimmed);
     }
     return std::nullopt;
   }
@@ -81,9 +92,7 @@ std::optional<std::string> ExtractImagePartRef(const json& part) {
 bool HasImagePart(const json& msg) {
   const json* content = JsonArrayPtr(msg, "content");
   if (content == nullptr || content->empty()) return false;
-  return std::any_of(content->begin(), content->end(), [](const json& part) {
-    return ExtractImagePartRef(part).has_value();
-  });
+  return std::any_of(content->begin(), content->end(), IsImagePart);
 }
 
 // Strict content check for synthetic user messages emitted by
@@ -101,7 +110,7 @@ bool IsToolAttachedImageMessage(const json& msg) {
     if (!part.is_object()) return false;
     const std::string_view type = JsonStringView(part, "type");
     if (type == "image_ref" || type == "image_url") {
-      if (!ExtractImagePartRef(part).has_value()) return false;
+      if (!IsImagePart(part)) return false;
       has_image = true;
     } else if (type == "text") {
       const std::string_view trimmed =
@@ -267,8 +276,19 @@ MaskingScan ScanMaskingCandidates(const std::vector<json>& body,
           scan.tool_infos.back().msg_index == i - 1 &&
           IsToolAttachedImageMessage(msg)) {
         const auto& prev_tool = scan.tool_infos.back();
+        std::string batch_tool_name = prev_tool.tool_name;
+        if (prev_tool.has_batch && !batch_tool_name.empty()) {
+          for (std::size_t k = scan.tool_infos.size(); k > 0; --k) {
+            const auto& ti = scan.tool_infos[k - 1];
+            if (!ti.has_batch || ti.batch_index != prev_tool.batch_index) break;
+            if (ti.tool_name != batch_tool_name) {
+              batch_tool_name.clear();
+              break;
+            }
+          }
+        }
         scan.tool_image_infos.push_back({i, prev_tool.batch_index,
-                                         prev_tool.tool_name,
+                                         std::move(batch_tool_name),
                                          prev_tool.has_batch,
                                          EstimateMessageTokens(msg)});
         continue;
