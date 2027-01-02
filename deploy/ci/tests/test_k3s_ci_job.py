@@ -103,6 +103,7 @@ class K3sCiJobTests(unittest.TestCase):
         self.assertNotIn("CI_COORDINATION_DIR", env_map)
         self.assertIn("nightly.lcov", ci_task["command"][2])
         self.assertIn("--instrumentation_filter=^//agentflow[/:]", ci_task["command"][2])
+        self.assertIn("compile.lock", ci_task["command"][2])
         no_proxy_entries = env_map["NO_PROXY"].split(",")
         self.assertEqual(no_proxy_entries, env_map["no_proxy"].split(","))
         for expected_host in kcj.DIRECT_NO_PROXY_DOMAINS:

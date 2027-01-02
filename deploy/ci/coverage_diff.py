@@ -75,6 +75,52 @@ def parse_lcov(path: Path, repo_root: Path | None = None) -> dict[str, dict[int,
     return parse_lcov_text(path.read_text(encoding="utf-8", errors="replace"), repo_root=repo_root)
 
 
+def parse_lcov_functions_text(text: str, repo_root: Path | None = None) -> dict[str, dict[str, int]]:
+    """Parse LCOV function coverage records into {repo_relative_path: {func_name: max_hits}}."""
+    functions: dict[str, dict[str, int]] = {}
+    current_file: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("SF:"):
+            current_file = normalize_lcov_path(line[3:], repo_root=repo_root)
+            functions.setdefault(current_file, {})
+        elif line == "end_of_record":
+            current_file = None
+        elif line.startswith("FN:") and current_file is not None:
+            # Support both LCOV 1.x (`FN:<start>,<name>`) and LCOV 2.x (`FN:<start>,<end>,<name>`).
+            payload = line[3:]
+            parts = payload.split(",", 2)
+            if len(parts) < 2:
+                continue
+            try:
+                int(parts[0])
+            except ValueError:
+                continue
+            if len(parts) == 3 and parts[1].isdigit():
+                func_name = parts[2]
+            else:
+                func_name = payload.split(",", 1)[1]
+            if not func_name:
+                continue
+            functions[current_file].setdefault(func_name, 0)
+        elif line.startswith("FNDA:") and current_file is not None:
+            parts = line[5:].split(",", 1)
+            if len(parts) < 2 or not parts[1]:
+                continue
+            try:
+                hits = int(parts[0])
+            except ValueError:
+                continue
+            func_name = parts[1]
+            prev = functions[current_file].get(func_name, -1)
+            functions[current_file][func_name] = max(prev, hits)
+    return functions
+
+
+def parse_lcov_functions(path: Path, repo_root: Path | None = None) -> dict[str, dict[str, int]]:
+    return parse_lcov_functions_text(path.read_text(encoding="utf-8", errors="replace"), repo_root=repo_root)
+
+
 def parse_diff_added_lines(diff_text: str) -> dict[str, set[int]]:
     """Parse `git diff -U0 --no-renames` output into {path: {added_or_modified_lines}}."""
     result: dict[str, set[int]] = {}

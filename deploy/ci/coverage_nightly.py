@@ -30,7 +30,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from deploy.ci.coverage_diff import is_business_cpp_path, parse_lcov  # noqa: E402
+from deploy.ci.coverage_diff import (  # noqa: E402
+    is_business_cpp_path,
+    parse_lcov,
+    parse_lcov_functions,
+)
 
 
 def classify_module(path: str) -> str:
@@ -40,9 +44,14 @@ def classify_module(path: str) -> str:
     return "other"
 
 
-def aggregate_lcov_coverage(lcov_data: dict[str, dict[int, int]]) -> dict[str, Any]:
+def aggregate_lcov_coverage(
+    lcov_data: dict[str, dict[int, int]],
+    lcov_functions: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
     total_exec = 0
     total_cov = 0
+    total_fn_exec = 0
+    total_fn_cov = 0
     module_stats: dict[str, list[int]] = {}
 
     for path, lines in sorted(lcov_data.items()):
@@ -53,24 +62,45 @@ def aggregate_lcov_coverage(lcov_data: dict[str, dict[int, int]]) -> dict[str, A
         total_exec += exec_cnt
         total_cov += cov_cnt
         mod = classify_module(path)
-        bucket = module_stats.setdefault(mod, [0, 0])
+        bucket = module_stats.setdefault(mod, [0, 0, 0, 0])
         bucket[0] += cov_cnt
         bucket[1] += exec_cnt
 
+    if lcov_functions:
+        for path, funcs in sorted(lcov_functions.items()):
+            if not is_business_cpp_path(path):
+                continue
+            fn_exec = len(funcs)
+            fn_cov = sum(1 for hits in funcs.values() if hits > 0)
+            total_fn_exec += fn_exec
+            total_fn_cov += fn_cov
+            mod = classify_module(path)
+            bucket = module_stats.setdefault(mod, [0, 0, 0, 0])
+            bucket[2] += fn_cov
+            bucket[3] += fn_exec
+
     total_pct = 0.0 if total_exec == 0 else round((total_cov * 100.0) / total_exec, 2)
+    total_fn_pct = 0.0 if total_fn_exec == 0 else round((total_fn_cov * 100.0) / total_fn_exec, 2)
     modules: dict[str, dict[str, Any]] = {}
-    for mod, (cov_cnt, exec_cnt) in sorted(module_stats.items()):
+    for mod, (cov_cnt, exec_cnt, fn_cov, fn_exec) in sorted(module_stats.items()):
         pct = 0.0 if exec_cnt == 0 else round((cov_cnt * 100.0) / exec_cnt, 2)
+        fn_pct = 0.0 if fn_exec == 0 else round((fn_cov * 100.0) / fn_exec, 2)
         modules[mod] = {
             "covered_lines": cov_cnt,
             "executable_lines": exec_cnt,
             "coverage_pct": pct,
+            "covered_functions": fn_cov,
+            "executable_functions": fn_exec,
+            "function_coverage_pct": fn_pct,
         }
 
     return {
         "covered_lines": total_cov,
         "executable_lines": total_exec,
         "coverage_pct": total_pct,
+        "covered_functions": total_fn_cov,
+        "executable_functions": total_fn_exec,
+        "function_coverage_pct": total_fn_pct,
         "modules": modules,
     }
 
@@ -216,21 +246,55 @@ def send_feishu_alert(webhook_url: str, title: str, markdown_body: str, secret: 
 
 
 def render_summary_md(entry: dict[str, Any], regressions: list[dict[str, Any]]) -> str:
+    exec_fn = int(entry.get("executable_functions", 0))
+    cov_fn = int(entry.get("covered_functions", 0))
+    fn_pct = float(entry.get("function_coverage_pct", 0.0))
+    fn_line = (
+        f"- Overall Function Coverage: **{fn_pct:.2f}%** (`{cov_fn}/{exec_fn}`)"
+        if exec_fn > 0
+        else "- Overall Function Coverage: `n/a`"
+    )
+    has_fn_col = exec_fn > 0 or any(
+        int(info.get("executable_functions", 0)) > 0
+        for info in (entry.get("modules") or {}).values()
+    )
     lines = [
         f"# ZenAgent Nightly Full Coverage ({entry['sha'][:12]})",
         "",
         f"- Timestamp: `{entry['timestamp']}`",
         f"- Branch: `{entry['branch']}`",
         f"- Overall Line Coverage: **{entry['coverage_pct']:.2f}%** (`{entry['covered_lines']}/{entry['executable_lines']}`)",
+        fn_line,
         f"- Run URL: {entry['run_url'] or 'n/a'}",
         "",
-        "| Module | Covered / Executable | Coverage |",
-        "| --- | ---: | ---: |",
     ]
-    for mod, info in sorted((entry.get("modules") or {}).items()):
-        lines.append(
-            f"| `{mod}` | {info['covered_lines']}/{info['executable_lines']} | {info['coverage_pct']:.2f}% |"
+    if has_fn_col:
+        lines.extend(
+            [
+                "| Module | Covered / Executable | Line Coverage | Functions | Function Coverage |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
         )
+        for mod, info in sorted((entry.get("modules") or {}).items()):
+            m_fn_cov = int(info.get("covered_functions", 0))
+            m_fn_exec = int(info.get("executable_functions", 0))
+            m_fn_pct = float(info.get("function_coverage_pct", 0.0))
+            fn_cell = f"{m_fn_pct:.2f}%" if m_fn_exec > 0 else "n/a"
+            lines.append(
+                f"| `{mod}` | {info['covered_lines']}/{info['executable_lines']} | {info['coverage_pct']:.2f}% "
+                f"| {m_fn_cov}/{m_fn_exec} | {fn_cell} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| Module | Covered / Executable | Coverage |",
+                "| --- | ---: | ---: |",
+            ]
+        )
+        for mod, info in sorted((entry.get("modules") or {}).items()):
+            lines.append(
+                f"| `{mod}` | {info['covered_lines']}/{info['executable_lines']} | {info['coverage_pct']:.2f}% |"
+            )
     if regressions:
         lines.extend(["", "## Regressions Detected", ""])
         for reg in regressions:
@@ -267,7 +331,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     lcov_data = parse_lcov(args.lcov, repo_root=args.repo_root)
-    agg = aggregate_lcov_coverage(lcov_data)
+    lcov_functions = parse_lcov_functions(args.lcov, repo_root=args.repo_root)
+    agg = aggregate_lcov_coverage(lcov_data, lcov_functions=lcov_functions)
     entry: dict[str, Any] = {
         "schema_version": 1,
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

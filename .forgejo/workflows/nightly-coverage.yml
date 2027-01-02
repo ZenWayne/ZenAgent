@@ -2,10 +2,10 @@ name: Nightly Full Coverage
 run-name: nightly-coverage · ${{ inputs.source_ref || github.sha }}
 
 on:
-  # Temporarily disabled:
-  # schedule:
-  #   # 03:00 Asia/Shanghai (UTC+8) = 19:00 UTC (pipeline-standard §4.2)
-  #   - cron: '0 19 * * *'
+  schedule:
+    # 03:00 Asia/Shanghai (UTC+8) = 19:00 UTC (pipeline-standard §4.2)
+    # Dedicated k3s-cpp pool; staggered from daytime quality runs and future zen_chat_service nightly runs.
+    - cron: '0 19 * * *'
   workflow_dispatch:
     inputs:
       runner:
@@ -129,5 +129,6 @@ jobs:
             results/nightly-summary.md
             results/nightly-alert.md
             results/nightly.lcov
+            results/remote-cache-status.json
           retention-days: 30
           if-no-files-found: warn
