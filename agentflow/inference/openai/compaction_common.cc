@@ -135,6 +135,7 @@ bool IsSyntheticUserMessage(const json& message,
       "[async_event",         "[async event",  "[system_event",
       "[system event",        "<async_event",  "<system_event",
       "async_event:",         "[tool image attachment",
+      "[tool image masked",
   };
   for (std::string_view prefix : kBuiltinPrefixes) {
     if (absl::StartsWith(lower, prefix)) return true;

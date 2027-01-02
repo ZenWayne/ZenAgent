@@ -17,7 +17,7 @@ namespace agentflow::openai::compaction_internal {
 
 struct MaskedOriginalContent {
   std::size_t msg_index = 0;
-  std::string original_content;
+  nlohmann::json original_content;
 };
 
 struct MaskingOutcome {
