@@ -1284,5 +1284,355 @@ TEST(ContextCompactorTest,
   EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
 }
 
+TEST(ContextCompactorTest,
+     ObservationMaskingDegradesOldToolImagesAndProtectsRecentBatches) {
+  auto make_tool_img = [](const std::string& label, const std::string& key) {
+    return json{{"role", "user"},
+                {"content",
+                 json::array({{{"type", "text"},
+                               {"text", "[Tool image attachment: " + label + "]"}},
+                              {{"type", "image_ref"}, {"key", key}}})}};
+  };
+
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "Inspect all three rendered frames"}},
+      MakeToolCallMsg("c0", "read", R"({"path":"b0.png"})"),
+      MakeToolResultMsg("c0", R"({"ok":true})"),
+      make_tool_img("b0.png", "assets/b0.png"),
+      {{"role", "assistant"}, {"content", "Checked b0."}},
+      MakeToolCallMsg("c1", "read", R"({"path":"b1.png"})"),
+      MakeToolResultMsg("c1", R"({"ok":true})"),
+      make_tool_img("b1.png", "assets/b1.png"),
+      {{"role", "assistant"}, {"content", "Checked b1."}},
+      MakeToolCallMsg("c2", "read", R"({"path":"b2.png"})"),
+      MakeToolResultMsg("c2", R"({"ok":true})"),
+      make_tool_img("b2.png", "assets/b2.png"),
+      {{"role", "assistant"}, {"content", "Checked b2."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+  cfg.enable_observation_masking = true;
+  cfg.protect_recent_tool_batches = 2;
+  // Intentionally high text budgets to verify tool images follow
+  // protect_recent_tool_batches rather than text-only budgets.
+  cfg.protect_recent_tool_tokens = 32000;
+  cfg.min_tool_prune_tokens = 16000;
+
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->compacted_message_count, 0u);
+  EXPECT_EQ(res->masked_tool_messages, 1u);
+  EXPECT_GT(res->masked_tokens_saved, 0);
+  EXPECT_EQ(res->isolated_synthetic_turns, 3u);
+  EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
+
+  ASSERT_TRUE(res->messages[3]["content"].is_string());
+  EXPECT_EQ(res->messages[3]["content"].get<std::string>(),
+            "[Tool image masked: assets/b0.png, call read() again if needed]");
+  // Recent 2 batches retain original image_ref arrays verbatim.
+  EXPECT_EQ(res->messages[7], history[7]);
+  EXPECT_EQ(res->messages[11], history[11]);
+
+  EXPECT_EQ(CollectImageRefKeys(res->messages),
+            (std::vector<std::string>{"assets/b1.png", "assets/b2.png"}));
+
+  // Idempotent on subsequent compaction pass.
+  auto res2 = CompactContext(res->messages, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  EXPECT_FALSE(res2->compacted);
+}
+
+TEST(ContextCompactorTest,
+     ObservationMaskingPreservesRecentUserImagesAndArchivesOlderUserImages) {
+  auto make_user_img = [](const std::string& prompt, const std::string& key) {
+    return json{{"role", "user"},
+                {"content",
+                 json::array({{{"type", "text"}, {"text", prompt}},
+                              {{"type", "image_ref"}, {"key", key}}})}};
+  };
+
+  std::vector<json> history = {
+      make_user_img("Inspect shot 1", "user/u0.png"),
+      {{"role", "assistant"}, {"content", "Shot 1 looks good."}},
+      make_user_img("Inspect shot 2", "user/u1.png"),
+      {{"role", "assistant"}, {"content", "Shot 2 looks bright."}},
+      make_user_img("Inspect shot 3", "user/u2.png"),
+      {{"role", "assistant"}, {"content", "Shot 3 looks sharp."}},
+      {{"role", "user"}, {"content", "Now give me a text summary."}},
+      {{"role", "assistant"}, {"content", "Here is the summary."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;  // Stage 1 only
+  cfg.enable_observation_masking = true;
+  cfg.protect_recent_user_image_turns = 2;  // Protects Turn 2 & Turn 3.
+  cfg.min_tool_prune_tokens = 16000;
+
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->compacted_message_count, 0u);
+  EXPECT_EQ(res->masked_tool_messages, 2u);
+  EXPECT_EQ(res->isolated_synthetic_turns, 0u);
+  EXPECT_TRUE(ValidateForkableHistory(res->messages).ok());
+
+  ASSERT_TRUE(res->messages[0]["content"].is_string());
+  EXPECT_EQ(res->messages[0]["content"].get<std::string>(),
+            "Inspect shot 1\n[User image archived: user/u0.png, call read() "
+            "if you need to re-inspect pixels]");
+  ASSERT_TRUE(res->messages[2]["content"].is_string());
+  EXPECT_EQ(res->messages[2]["content"].get<std::string>(),
+            "Inspect shot 2\n[User image archived: user/u1.png, call read() "
+            "if you need to re-inspect pixels]");
+  // Turn 2 is within the recent 2 human turns and keeps its original image_ref.
+  EXPECT_EQ(res->messages[4], history[4]);
+  EXPECT_EQ(CollectImageRefKeys(res->messages),
+            (std::vector<std::string>{"user/u2.png"}));
+
+  // Verify after Turn 2 ages out (protect_recent_user_image_turns = 1), zero
+  // image_ref/image_url blocks remain.
+  cfg.protect_recent_user_image_turns = 1;
+  auto res2 = CompactContext(res->messages, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  ASSERT_TRUE(res2->compacted);
+  EXPECT_TRUE(CollectImageRefKeys(res2->messages).empty());
+  const std::vector<json> wire =
+      SubstituteImageRefs(res2->messages, {{"user/u2.png", "https://x/u2"}},
+                          nullptr);
+  for (const auto& m : wire) {
+    EXPECT_TRUE(m["content"].is_string());
+  }
+}
+
+TEST(ContextCompactorTest,
+     ObservationMaskingTwoFactorGuardDistinguishesToolAndUserImages) {
+  std::vector<json> history = {
+      {{"role", "user"}, {"content", "Start session"}},
+      {{"role", "assistant"}, {"content", "Ready."}},
+      // Even though text mimics the attachment prefix, it follows an assistant
+      // message (not a tool message) and must NOT be masked as a tool image.
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
+                     {{"type", "image_ref"}, {"key", "user/mimic.png"}}})}},
+      MakeToolCallMsg("c0", "read", R"({"path":"t0.png"})"),
+      MakeToolResultMsg("c0", R"({"ok":true})"),
+      // Genuine synthetic tool attachment immediately following tool result.
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"},
+                      {"text", "[Tool image attachment: t0.png]"}},
+                     {{"type", "image_ref"}, {"key", "tool/t0.png"}}})}},
+      MakeToolCallMsg("c1", "read", R"({"path":"x.txt"})"),
+      MakeToolResultMsg("c1", R"({"ok":true})"),
+      // Human turn 1: follows a tool message, but carries free-form human text.
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "My own uploaded photo"}},
+                     {{"type", "image_ref"}, {"key", "user/own.png"}}})}},
+      {{"role", "assistant"}, {"content", "Got it."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 4;
+  cfg.enable_observation_masking = true;
+  cfg.protect_recent_tool_batches = 0;       // Mask all tool images.
+  cfg.protect_recent_user_image_turns = 2;   // Keep both human turns.
+
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->masked_tool_messages, 1u);
+  EXPECT_EQ(res->messages[2], history[2]);
+  ASSERT_TRUE(res->messages[5]["content"].is_string());
+  EXPECT_EQ(res->messages[5]["content"].get<std::string>(),
+            "[Tool image masked: tool/t0.png, call read() again if needed]");
+  EXPECT_EQ(res->messages[8], history[8]);
+}
+
+TEST(ContextCompactorTest,
+     ObservationMaskingSanitizesDataUrlAndRestoresArraysOnStage2Archive) {
+  std::vector<json> history = {
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "Old user pic"}},
+                     {{"type", "image_url"},
+                      {"image_url",
+                       {{"url", "data:image/png;base64,AAAASECRETBASE64"}}}}})}},
+      MakeToolCallMsg("c0", "read", R"({"path":"multi.png"})"),
+      MakeToolResultMsg("c0", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"},
+                      {"text", "[Tool image attachment: first.png]"}},
+                     {{"type", "image_ref"}, {"key", "assets/first.png"}},
+                     {{"type", "text"},
+                      {"text", "[Tool image attachment: second.png]"}},
+                     {{"type", "image_url"},
+                      {"image_url",
+                       {{"url", "data:image/jpeg;base64,BBBBSECRETBASE64"}}}}})}},
+      {{"role", "assistant"}, {"content", "Analyzed both."}},
+      {{"role", "user"}, {"content", "Second human turn"}},
+      {{"role", "assistant"}, {"content", "Reply 2"}},
+      {{"role", "user"}, {"content", "Third human turn"}},
+      {{"role", "assistant"}, {"content", "Reply 3"}},
+  };
+
+  // Stage 1 only: verify base64 is never leaked into placeholders.
+  ContextCompactionConfig s1_cfg;
+  s1_cfg.max_context_tokens = 2000;
+  s1_cfg.soft_threshold_ratio = 0.6;
+  s1_cfg.keep_recent_turns = 4;
+  s1_cfg.protect_recent_tool_batches = 0;
+  s1_cfg.protect_recent_user_image_turns = 2;
+
+  auto s1 = CompactContext(history, s1_cfg, nullptr, nullptr,
+                           /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(s1.ok()) << s1.status();
+  ASSERT_TRUE(s1->compacted);
+  EXPECT_EQ(s1->messages[0]["content"].get<std::string>(),
+            "Old user pic\n[User image archived: image_url, call read() if "
+            "you need to re-inspect pixels]");
+  EXPECT_EQ(s1->messages[3]["content"].get<std::string>(),
+            "[Tool image masked: assets/first.png, call read() again if "
+            "needed]\n[Tool image masked: image_url, call read() again if "
+            "needed]");
+  EXPECT_EQ(s1->messages[0]["content"].get<std::string>().find("SECRETBASE64"),
+            std::string::npos);
+  EXPECT_EQ(s1->messages[3]["content"].get<std::string>().find("SECRETBASE64"),
+            std::string::npos);
+
+  // Stage 1 + Stage 2 archiving: archived_messages must restore original JSON
+  // content arrays losslessly.
+  ContextCompactionConfig s2_cfg = s1_cfg;
+  s2_cfg.keep_recent_turns = 1;
+  std::vector<json> archived_capture;
+  auto s2 = CompactContext(
+      history, s2_cfg,
+      [&](const std::vector<json>& archived) {
+        archived_capture = archived;
+        return std::string("archive://img-test");
+      },
+      nullptr, /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(s2.ok()) << s2.status();
+  ASSERT_TRUE(s2->compacted);
+  ASSERT_GE(archived_capture.size(), 4u);
+  EXPECT_EQ(archived_capture[0]["content"], history[0]["content"]);
+  EXPECT_EQ(archived_capture[3]["content"], history[3]["content"]);
+}
+
+TEST(ContextCompactorTest,
+     ObservationMaskingBelowSoftThresholdLeavesToolAndUserImagesUntouched) {
+  std::vector<json> history = {
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "Turn 1"}},
+                     {{"type", "image_ref"}, {"key", "user/u0.png"}}})}},
+      MakeToolCallMsg("c0", "read", R"({"path":"t0.png"})"),
+      MakeToolResultMsg("c0", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
+                     {{"type", "image_ref"}, {"key", "tool/t0.png"}}})}},
+      {{"role", "assistant"}, {"content", "Done 1"}},
+      {{"role", "user"}, {"content", "Turn 2"}},
+      {{"role", "assistant"}, {"content", "Done 2"}},
+      {{"role", "user"}, {"content", "Turn 3"}},
+      {{"role", "assistant"}, {"content", "Done 3"}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 10000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+  cfg.protect_recent_tool_batches = 0;
+  cfg.protect_recent_user_image_turns = 1;
+
+  auto res = CompactContext(history, cfg);
+  ASSERT_TRUE(res.ok()) << res.status();
+  EXPECT_FALSE(res->compacted);
+  EXPECT_EQ(res->messages, history);
+}
+
+TEST(ContextCompactorTest,
+     ObservationMaskingCustomSyntheticPrefixesAndMixedBatchFallback) {
+  // Parallel batch with two distinct tools (read + bash) followed by a tool
+  // image attachment: placeholder must fall back to generic "re-run tool if
+  // needed" instead of misattributing to bash().
+  const json mixed_batch_call = {
+      {"role", "assistant"},
+      {"content", ""},
+      {"tool_calls",
+       json::array(
+           {{{"id", "c_read"},
+             {"type", "function"},
+             {"function",
+              {{"name", "read"}, {"arguments", R"({"path":"a.png"})"}}}},
+            {{"id", "c_bash"},
+             {"type", "function"},
+             {"function",
+              {{"name", "bash"}, {"arguments", R"({"cmd":"ls"})"}}}}})}};
+
+  std::vector<json> history = {
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "Human turn 1"}},
+                     {{"type", "image_ref"}, {"key", "user/keep.png"}}})}},
+      mixed_batch_call,
+      MakeToolResultMsg("c_read", R"({"ok":true})"),
+      MakeToolResultMsg("c_bash", R"({"ok":true})"),
+      {{"role", "user"},
+       {"content",
+        json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
+                     {{"type", "image_ref"}, {"key", "assets/mixed.png"}}})}},
+      {{"role", "assistant"}, {"content", "Checked."}},
+      {{"role", "user"}, {"content", "Human turn 2"}},
+      {{"role", "assistant"}, {"content", "Done."}},
+  };
+
+  ContextCompactionConfig cfg;
+  cfg.max_context_tokens = 2000;
+  cfg.soft_threshold_ratio = 0.6;
+  cfg.keep_recent_turns = 2;
+  cfg.enable_observation_masking = true;
+  cfg.protect_recent_tool_batches = 0;
+  cfg.protect_recent_user_image_turns = 2;
+  // Custom synthetic prefixes must NOT break framework-internal tool image
+  // attachment/masked classification.
+  cfg.synthetic_user_prefixes = {"[custom_event]"};
+
+  auto res = CompactContext(history, cfg, nullptr, nullptr,
+                            /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res.ok()) << res.status();
+  ASSERT_TRUE(res->compacted);
+  EXPECT_EQ(res->isolated_synthetic_turns, 1u);
+  EXPECT_EQ(res->messages[4]["content"].get<std::string>(),
+            "[Tool image masked: assets/mixed.png, re-run tool if needed]");
+  // Human turn 1's image must stay protected (2 human turns total, not 3).
+  EXPECT_EQ(res->messages[0], history[0]);
+
+  // Second pass with masked tool image already in place must still classify it
+  // as synthetic and preserve human turn 1's image.
+  auto res2 = CompactContext(res->messages, cfg, nullptr, nullptr,
+                             /*observed_prompt_tokens=*/1500);
+  ASSERT_TRUE(res2.ok()) << res2.status();
+  EXPECT_FALSE(res2->compacted);
+  EXPECT_EQ(res2->isolated_synthetic_turns, 1u);
+  EXPECT_EQ(res2->messages[0], history[0]);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

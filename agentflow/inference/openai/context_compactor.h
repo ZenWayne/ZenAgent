@@ -51,6 +51,13 @@ struct ContextCompactionConfig {
   // tool_calls plus its paired tool results) unconditionally protected verbatim.
   std::size_t protect_recent_tool_batches = 2;
 
+  // Number of most recent human `user` turns whose uploaded images (`image_ref`
+  // / `image_url`) are kept verbatim during Stage 1 Observation Masking. Older
+  // human `user` turns outside this window have their image blocks degraded to
+  // lightweight text placeholders (`[User image archived: ...]`) so subsequent
+  // text-only turns can exit `vision_fallback` and save vision tokens.
+  std::size_t protect_recent_user_image_turns = 2;
+
   // Minimum cumulative reclaimable tokens from stale/superseded tool outputs
   // required before triggering a batch mask, preventing frequent small prefix
   // mutations that would invalidate Prompt / Prefix KV Cache.

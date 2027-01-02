@@ -2251,5 +2251,108 @@ TEST(OpenAiChatBackendTest, AppendToolResultsAcceptsTrailingAttachedImages) {
   EXPECT_EQ(msgs[3]["content"][1]["key"], "assets/a.png");
 }
 
+TEST(OpenAiChatBackendTest,
+     ObservationMaskingExitsVisionFallbackAfterToolAndUserImagesAgeOut) {
+  asio::io_context io;
+  testing::FakeHttpClient http({
+      // Turn 1: user uploads image -> model calls read()
+      {.frames = {ToolCallFrame("call_r0", "read")}},
+      // Turn 1 tool result with attached image -> vision response
+      {.frames = {TextFrame("Saw both images.")}},
+      // Turn 2: text-only user turn -> model calls read() (text-only result)
+      {.frames = {ToolCallFrame("call_r1", "read")}},
+      // Turn 2 tool result (text-only) -> user/u1 still in recent 2 turns
+      {.frames = {TextFrame("Read text file.")}},
+      // Turn 3: text-only user turn -> triggers compaction; both old tool image
+      // and Turn 1 user image age out -> exits vision_fallback to default model
+      {.frames = {TextFrame("Pure text reply on default model.")}},
+  });
+
+  auto opts = TestOptions();
+  opts.model = "deepseek-chat";
+  opts.model_family = ModelFamily::kDeepSeek;
+  opts.vision_model = "gemini-vision-fallback";
+  opts.vision_model_family = ModelFamily::kGeneric;
+  opts.context_compaction.max_context_tokens = 200;  // soft threshold = 120
+  opts.context_compaction.soft_threshold_ratio = 0.6;
+  opts.context_compaction.keep_recent_turns = 4;  // Stage 1 only
+  opts.context_compaction.enable_observation_masking = true;
+  opts.context_compaction.protect_recent_tool_batches = 1;
+  opts.context_compaction.protect_recent_user_image_turns = 2;
+  opts.context_compaction.min_tool_prune_tokens = 16000;
+  auto backend = OpenAiChatBackend::Create(opts, http);
+
+  ChatConversationOptions conv_opts;
+  conv_opts.image_ref_resolver =
+      [](std::vector<std::string> keys)
+      -> asio::awaitable<absl::StatusOr<std::map<std::string, std::string>>> {
+    std::map<std::string, std::string> out;
+    for (const auto& k : keys) out[k] = "https://cdn.example.com/" + k;
+    co_return out;
+  };
+  auto conv = backend->CreateConversation(std::move(conv_opts));
+  CancelSource cancel;
+
+  // Turn 1: user uploads image -> vision_fallback.
+  const std::string turn1_user = R"({
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Inspect this user frame"},
+      {"type": "image_ref", "key": "user/u1.png"}
+    ]
+  })";
+  ASSERT_TRUE(Send(*conv, turn1_user, io, cancel.Token()).response.ok());
+  EXPECT_EQ(json::parse(http.requests()[0].body)["model"],
+            "gemini-vision-fallback");
+
+  // Turn 1 tool batch 0 returns an attached image -> vision_fallback.
+  const std::string tool0 = R"({
+    "role": "tool",
+    "content": [{"id": "call_r0", "name": "read", "response": {"value": "{\"ok\":true}"}}],
+    "attached_images": [{"key": "tool/t0.png", "label": "t0.png"}]
+  })";
+  ASSERT_TRUE(Send(*conv, tool0, io, cancel.Token()).response.ok());
+  EXPECT_EQ(json::parse(http.requests()[1].body)["model"],
+            "gemini-vision-fallback");
+
+  // Turn 2: text-only user turn + text-only tool batch 1.
+  // Turn 1's user/u1.png is still within protect_recent_user_image_turns = 2,
+  // so Turn 2 stays on vision_fallback.
+  ASSERT_TRUE(
+      Send(*conv, R"({"role":"user","content":"Now read the config file"})", io,
+           cancel.Token())
+          .response.ok());
+  const std::string tool1 = R"({
+    "role": "tool",
+    "content": [{"id": "call_r1", "name": "read", "response": {"value": "{\"ok\":true,\"note\":\"short\"}"}}]
+  })";
+  ASSERT_TRUE(Send(*conv, tool1, io, cancel.Token()).response.ok());
+  EXPECT_EQ(json::parse(http.requests()[3].body)["model"],
+            "gemini-vision-fallback");
+
+  // Turn 3: text-only user turn pushes Turn 1 outside recent 2 human turns and
+  // exceeds soft threshold (120 tokens). Both tool/t0.png and user/u1.png are
+  // masked/archived to text placeholders, so request 5 exits vision_fallback.
+  const std::string turn3_user =
+      json{{"role", "user"},
+           {"content", "Summarize all findings clearly in plain text. " +
+                           std::string(200, 'x')}}
+          .dump();
+  ASSERT_TRUE(Send(*conv, turn3_user, io, cancel.Token()).response.ok());
+  ASSERT_EQ(http.requests().size(), 5u);
+
+  const json req5 = json::parse(http.requests()[4].body);
+  EXPECT_EQ(req5["model"], "deepseek-chat");
+  for (const auto& m : req5["messages"]) {
+    EXPECT_TRUE(m["content"].is_string());
+  }
+  EXPECT_NE(req5["messages"][0]["content"].get<std::string>().find(
+                "[User image archived: user/u1.png"),
+            std::string::npos);
+  EXPECT_NE(req5["messages"][3]["content"].get<std::string>().find(
+                "[Tool image masked: tool/t0.png, call read() again if needed]"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace agentflow::openai

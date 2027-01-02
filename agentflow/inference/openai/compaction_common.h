@@ -20,6 +20,12 @@ namespace agentflow::openai::compaction_internal {
 
 inline constexpr std::string_view kSummaryHeader =
     "[Compacted Conversation Summary]";
+inline constexpr std::string_view kToolImageAttachmentPrefix =
+    "[Tool image attachment";
+inline constexpr std::string_view kMaskedToolImagePrefix =
+    "[Tool image masked";
+inline constexpr std::string_view kArchivedUserImagePrefix =
+    "[User image archived";
 
 std::string_view FirstNonEmptyLine(std::string_view text);
 std::string CollapseWhitespace(std::string_view text);
