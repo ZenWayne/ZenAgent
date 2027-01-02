@@ -1417,8 +1417,10 @@ TEST(ContextCompactorTest,
 TEST(ContextCompactorTest,
      ObservationMaskingTwoFactorGuardDistinguishesToolAndUserImages) {
   std::vector<json> history = {
-      // Human turn 0: even though text mimics the attachment prefix, it does
-      // not follow a tool message and must stay protected as a human turn.
+      {{"role", "user"}, {"content", "Start session"}},
+      {{"role", "assistant"}, {"content", "Ready."}},
+      // Even though text mimics the attachment prefix, it follows an assistant
+      // message (not a tool message) and must NOT be masked as a tool image.
       {{"role", "user"},
        {"content",
         json::array({{{"type", "text"}, {"text", "[Tool image attachment]"}},
@@ -1454,10 +1456,11 @@ TEST(ContextCompactorTest,
   ASSERT_TRUE(res.ok()) << res.status();
   ASSERT_TRUE(res->compacted);
   EXPECT_EQ(res->masked_tool_messages, 1u);
-  EXPECT_EQ(res->messages[0], history[0]);
-  EXPECT_EQ(res->messages[3]["content"].get<std::string>(),
+  EXPECT_EQ(res->messages[2], history[2]);
+  ASSERT_TRUE(res->messages[5]["content"].is_string());
+  EXPECT_EQ(res->messages[5]["content"].get<std::string>(),
             "[Tool image masked: tool/t0.png, call read() again if needed]");
-  EXPECT_EQ(res->messages[6], history[6]);
+  EXPECT_EQ(res->messages[8], history[8]);
 }
 
 TEST(ContextCompactorTest,

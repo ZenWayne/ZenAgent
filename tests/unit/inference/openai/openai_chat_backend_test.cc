@@ -2272,7 +2272,7 @@ TEST(OpenAiChatBackendTest,
   opts.model = "deepseek-chat";
   opts.model_family = ModelFamily::kDeepSeek;
   opts.vision_model = "gemini-vision-fallback";
-  opts.vision_model_family = ModelFamily::kGemini4;
+  opts.vision_model_family = ModelFamily::kGeneric;
   opts.context_compaction.max_context_tokens = 200;  // soft threshold = 120
   opts.context_compaction.soft_threshold_ratio = 0.6;
   opts.context_compaction.keep_recent_turns = 4;  // Stage 1 only
